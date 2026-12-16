@@ -149,7 +149,9 @@ def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  br=$(__shade_git_branch)\n"
   s = s + "  __sp_out=\"\"\n"
   s = s + "  __sp_prev=\"\"\n"
-  s = s + "  __shade_seg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+  if cfgmod.cfg_show_logo_prompt(cfg)
+    s = s + "  __shade_seg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+  end
   s = s + "  __shade_seg '#{c_dir}' '#{c_fg}' 1 \"${di} ${wd}\"\n"
   s = s + "  if [[ -n \"$br\" ]]; then\n"
   s = s + "    __shade_seg '#{c_git}' '#{c_dark}' 1 \"#{git_icon} ${br}\"\n"
@@ -258,7 +260,9 @@ def write_zsh_zdotdir(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  local br=$(__shade_git_branch)\n"
   s = s + "  __sp_out=\"\"\n"
   s = s + "  __sp_prev=\"\"\n"
-  s = s + "  __shade_zseg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+  if cfgmod.cfg_show_logo_prompt(cfg)
+    s = s + "  __shade_zseg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+  end
   s = s + "  __shade_zseg '#{c_dir}' '#{c_fg}' 1 \"#{dir_icon} %3~\"\n"
   s = s + "  [[ -n \"$br\" ]] && __shade_zseg '#{c_git}' '#{c_dark}' 1 \"#{git_icon} ${br}\"\n"
   s = s + "  if [[ '#{w_cpu}' == '1' ]]; then\n"

@@ -3,6 +3,6 @@ version = 1
 
 [[package]]
 name = "hlwin"
-url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.1.tar.gz"
-sha256 = "b6032184013cf52e6927eb647ade9dd18686dbf4fc957385d4d8d5527132a9f0"
+url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.2.tar.gz"
+sha256 = "3f699c9f7bf8a0bd2901a75c5d501a137a69183aac341d652437eeb92e2edea2"
 subdir = "hlwin"

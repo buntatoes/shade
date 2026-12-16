@@ -173,6 +173,8 @@ struct DispPixelBuffer
   logical_w: I32
   logical_h: I32
   scale_x120: I32
+  buf_idx: I32
+  buf_gen: U32
 end
 
 struct DispInput
@@ -638,6 +640,7 @@ struct WlDisp
   mapped_once: Bool
   fs_retries: U8
   needs_redraw: Bool
+  surface_invalid: Bool
   shm_dirty: Bool
   next_id: U32
 
@@ -689,6 +692,7 @@ struct WlDisp
   buf_ids: StaticArray[U32, 2]
   buf_busy: StaticArray[Bool, 2]
   back_idx: Usize
+  buf_gen: U32
   shm_fd: I32
   shm_size: Usize
   shm_slot_bytes: Usize
@@ -743,7 +747,7 @@ struct WlDisp
   recv_len: Usize
   recv_fds: StaticArray[I32, 16]
   recv_fd_count: Usize
-  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
   err_obj: U32
   err_code: U32
@@ -761,6 +765,14 @@ def wl_disp_empty() -> WlDisp
   w.repeat_rate = 25
   w.repeat_delay = 400
   w
+end
+
+@[nogc]
+def wl_disp_ensure_clip_buf(w: Ptr[WlDisp]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = d_calloc(4096, 1)
+  end
+  w.clipboard_buf
 end
 
 @[nogc]
@@ -837,6 +849,7 @@ def wl_disp_apply_scale(w: Ptr[WlDisp], new_scale_x120: I32) -> Void
     w.scale_x120 = sc
     w.shm_dirty = true
     w.needs_redraw = true
+    w.surface_invalid = true
     wl_disp_sync_pointer_phys(w)
   end
 end
@@ -937,7 +950,7 @@ def wl_disp_ensure_data_device(w: Ptr[WlDisp]) -> Void
     return
   end
   w.data_device_id = wl_disp_alloc_id(w)
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   s = d_msg_begin(&m, w.data_device_mgr_id, 1)
   d_msg_u32(&m, w.data_device_id)
   d_msg_u32(&m, w.seat_id)
@@ -975,7 +988,7 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
     return false
   end
 
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   bi: Usize = 0
   while bi < 2
     if w.buf_ids[bi] != 0
@@ -1021,6 +1034,8 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
   w.phys_w = phys_w
   w.phys_h = phys_h
   w.back_idx = 0
+  w.buf_gen = w.buf_gen + 1
+  w.surface_invalid = true
 
   pool_id = wl_disp_alloc_id(w)
   b0_id = wl_disp_alloc_id(w)
@@ -1031,7 +1046,7 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
   w.buf_busy[0] = false
   w.buf_busy[1] = false
 
-  mp = d_msg_init()
+  mp = DMsgBuf.zero()
   sp = d_msg_begin(&mp, w.shm_id, 0)
   d_msg_u32(&mp, pool_id)
   d_msg_u32(&mp, total_sz.to_u32)
@@ -1044,14 +1059,14 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
     return false
   end
 
-  mb = d_msg_init()
+  mb = DMsgBuf.zero()
   s0 = d_msg_begin(&mb, pool_id, 0)
   d_msg_u32(&mb, b0_id)
   d_msg_u32(&mb, 0)
   d_msg_u32(&mb, phys_w.to_u32)
   d_msg_u32(&mb, phys_h.to_u32)
   d_msg_u32(&mb, stride.to_u32)
-  d_msg_u32(&mb, 1) # XRGB8888
+  d_msg_u32(&mb, 0) # ARGB8888 (premultiplied alpha)
   d_msg_end(&mb, s0, 0)
 
   s2 = d_msg_begin(&mb, pool_id, 0)
@@ -1060,7 +1075,7 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
   d_msg_u32(&mb, phys_w.to_u32)
   d_msg_u32(&mb, phys_h.to_u32)
   d_msg_u32(&mb, stride.to_u32)
-  d_msg_u32(&mb, 1) # XRGB8888
+  d_msg_u32(&mb, 0) # ARGB8888 (premultiplied alpha)
   d_msg_end(&mb, s2, 0)
 
   if !d_send_msg(w.fd, &mb, -1)
@@ -1141,7 +1156,7 @@ def wl_disp_apply_cursor(w: Ptr[WlDisp], shape: hlev.CursorShape) -> Void
   if !w.connected or w.cursor_shape_dev_id == 0 or w.pointer_enter_serial == 0
     return
   end
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   s = d_msg_begin(&m, w.cursor_shape_dev_id, 1)
   d_msg_u32(&m, w.pointer_enter_serial)
   d_msg_u32(&m, hlev.win_cursor_wayland_shape(shape))
@@ -1222,7 +1237,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     end
 
     if bind_id != 0
-      m = d_msg_init()
+      m = DMsgBuf.zero()
       s = d_msg_begin(&m, w.registry_id, 0)
       d_msg_u32(&m, name)
       d_msg_str(&m, iface_ptr)
@@ -1331,7 +1346,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
   # xdg_wm_base.ping (opcode 0)
   if obj_id == w.xdg_wm_base_id and w.xdg_wm_base_id != 0 and opcode == 0 and plen >= 4
     serial = d_get_u32(payload, 0)
-    m = d_msg_init()
+    m = DMsgBuf.zero()
     s = d_msg_begin(&m, w.xdg_wm_base_id, 3)
     d_msg_u32(&m, serial)
     d_msg_end(&m, s, 3)
@@ -1381,7 +1396,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
   # xdg_surface.configure (opcode 0)
   if obj_id == w.xdg_surface_id and w.xdg_surface_id != 0 and opcode == 0 and plen >= 4
     serial = d_get_u32(payload, 0)
-    m = d_msg_init()
+    m = DMsgBuf.zero()
     s = d_msg_begin(&m, w.xdg_surface_id, 4)
     d_msg_u32(&m, serial)
     d_msg_end(&m, s, 4)
@@ -1399,6 +1414,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     end
     w.configured = true
     w.needs_redraw = true
+    w.surface_invalid = true
     return
   end
 
@@ -1407,7 +1423,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     caps = d_get_u32(payload, 0)
     if (caps & 1) != 0 and w.pointer_id == 0
       w.pointer_id = wl_disp_alloc_id(w)
-      m = d_msg_init()
+      m = DMsgBuf.zero()
       s = d_msg_begin(&m, w.seat_id, 0)
       d_msg_u32(&m, w.pointer_id)
       d_msg_end(&m, s, 0)
@@ -1422,7 +1438,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     end
     if (caps & 2) != 0 and w.keyboard_id == 0
       w.keyboard_id = wl_disp_alloc_id(w)
-      m = d_msg_init()
+      m = DMsgBuf.zero()
       s = d_msg_begin(&m, w.seat_id, 1)
       d_msg_u32(&m, w.keyboard_id)
       d_msg_end(&m, s, 1)
@@ -1441,15 +1457,12 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
       w.input.mouse_inside = true
       wl_disp_sync_pointer_phys(w)
       wl_disp_apply_cursor(w, w.current_cursor)
-      w.needs_redraw = true
     elsif opcode == 1 # leave
       w.input.mouse_inside = false
-      w.needs_redraw = true
     elsif opcode == 2 and plen >= 12 # motion
       w.pointer_surf_x_fixed = bitcast[I32](d_get_u32(payload, 4))
       w.pointer_surf_y_fixed = bitcast[I32](d_get_u32(payload, 8))
       wl_disp_sync_pointer_phys(w)
-      w.needs_redraw = true
     elsif opcode == 3 and plen >= 16 # button
       w.last_input_serial = d_get_u32(payload, 0)
       btn = d_get_u32(payload, 8)
@@ -1534,7 +1547,7 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     elsif opcode == 5 and plen >= 4
       offer_id = d_get_u32(payload, 0)
       if w.sel_offer_id != 0 and w.sel_offer_id != offer_id and w.connected and w.fd >= 0
-        md = d_msg_init()
+        md = DMsgBuf.zero()
         sd = d_msg_begin(&md, w.sel_offer_id, 2)
         d_msg_end(&md, sd, 2)
         _ = d_send_msg(w.fd, &md, -1)
@@ -1578,19 +1591,23 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     if opcode == 1
       send_fd = wl_disp_pop_fd(w)
       if send_fd >= 0
-        written: Usize = 0
-        while written < w.clipboard_len
-          nw = d_write(send_fd, &w.clipboard_buf[written], w.clipboard_len - written)
-          if nw <= 0
-            break
+        cb_opt = w.clipboard_buf
+        if cb_opt != nil
+          cb: Ptr[U8] = cb_opt
+          written: Usize = 0
+          while written < w.clipboard_len
+            nw = d_write(send_fd, &cb[written], w.clipboard_len - written)
+            if nw <= 0
+              break
+            end
+            written = written + nw.to_usize
           end
-          written = written + nw.to_usize
         end
         _ = d_close(send_fd)
       end
     elsif opcode == 2
       if w.connected and w.fd >= 0
-        md = d_msg_init()
+        md = DMsgBuf.zero()
         sd = d_msg_begin(&md, w.data_source_id, 1)
         d_msg_end(&md, sd, 1)
         _ = d_send_msg(w.fd, &md, -1)
@@ -1813,7 +1830,7 @@ def wl_disp_send_fullscreen(w: Ptr[WlDisp], enable: Bool) -> Void
   if !w.connected or w.fd < 0 or w.xdg_toplevel_id == 0
     return
   end
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   if enable
     s = d_msg_begin(&m, w.xdg_toplevel_id, 11)
     d_msg_u32(&m, 0)
@@ -1834,7 +1851,7 @@ def wl_disp_set_title(w: Ptr[WlDisp], title: Ptr[U8]) -> Void
   if !w.connected or w.fd < 0 or w.xdg_toplevel_id == 0
     return
   end
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   s = d_msg_begin(&m, w.xdg_toplevel_id, 2)
   d_msg_str(&m, title)
   d_msg_end(&m, s, 2)
@@ -1843,22 +1860,27 @@ end
 
 @[nogc]
 def wl_disp_set_clipboard(w: Ptr[WlDisp], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = wl_disp_ensure_clip_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    w.clipboard_buf[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  w.clipboard_buf[n] = 0
+  cb[n] = 0
   w.clipboard_len = n
 
   if w.connected and w.fd >= 0 and w.data_device_mgr_id != 0
     wl_disp_ensure_data_device(w)
     if w.data_device_id != 0
-      m = d_msg_init()
+      m = DMsgBuf.zero()
       if w.data_source_id != 0
         wl_disp_retire_source(w, w.data_source_id)
         sd = d_msg_begin(&m, w.data_source_id, 1)
@@ -1889,46 +1911,55 @@ def wl_disp_get_clipboard(w: Ptr[WlDisp], out: Ptr[U8], cap: Usize) -> Usize
   if w.connected and w.fd >= 0 and w.sel_offer_id != 0 and w.sel_offer_has_utf8 and w.data_source_id == 0
     pfds = StaticArray[I32, 2].zero()
     if d_pipe(&pfds[0]) == 0
-      m = d_msg_init()
+      m = DMsgBuf.zero()
       s = d_msg_begin(&m, w.sel_offer_id, 1)
       d_msg_str(&m, wl_disp_mime_for_prio(w.sel_offer_mime))
       d_msg_end(&m, s, 1)
       sent = d_send_msg(w.fd, &m, pfds[1])
       _ = d_close(pfds[1])
       if sent
-        got: Usize = 0
-        polls: I32 = 0
-        eof = false
-        while got < 4095 and polls < 5
-          pfd = DispPollfd.new(pfds[0], disp_pollin, 0)
-          if d_poll(&pfd, 1, 15) <= 0
-            break
+        cb_opt = wl_disp_ensure_clip_buf(w)
+        if cb_opt != nil
+          cb: Ptr[U8] = cb_opt
+          got: Usize = 0
+          polls: I32 = 0
+          eof = false
+          while got < 4095 and polls < 5
+            pfd = DispPollfd.new(pfds[0], disp_pollin, 0)
+            if d_poll(&pfd, 1, 15) <= 0
+              break
+            end
+            nr = d_read(pfds[0], &cb[got], 4095 - got)
+            if nr == 0
+              eof = true
+              break
+            elsif nr < 0
+              break
+            end
+            got = got + nr.to_usize
+            polls += 1
           end
-          nr = d_read(pfds[0], &w.clipboard_buf[got], 4095 - got)
-          if nr == 0
-            eof = true
-            break
-          elsif nr < 0
-            break
+          if got > 0 or eof
+            cb[got] = 0
+            w.clipboard_len = got
           end
-          got = got + nr.to_usize
-          polls += 1
-        end
-        if got > 0 or eof
-          w.clipboard_buf[got] = 0
-          w.clipboard_len = got
         end
       end
       _ = d_close(pfds[0])
     end
   end
+  cb2_opt = w.clipboard_buf
+  if cb2_opt == nil
+    return 0
+  end
+  cb2: Ptr[U8] = cb2_opt
   copy_n = w.clipboard_len
   if copy_n > cap
     copy_n = cap
   end
   ci: Usize = 0
   while ci < copy_n
-    out[ci] = w.clipboard_buf[ci]
+    out[ci] = cb2[ci]
     ci += 1
   end
   copy_n
@@ -1937,7 +1968,7 @@ end
 @[nogc]
 def wl_disp_close(w: Ptr[WlDisp]) -> Void
   if w.connected and w.fd >= 0
-    m = d_msg_init()
+    m = DMsgBuf.zero()
     if w.viewport_id != 0
       sv = d_msg_begin(&m, w.viewport_id, 0)
       d_msg_end(&m, sv, 0)
@@ -1958,6 +1989,11 @@ def wl_disp_close(w: Ptr[WlDisp]) -> Void
     d_free(w.recv_buf)
     w.recv_buf = nil
   end
+  if w.clipboard_buf != nil
+    d_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   w.recv_len = 0
   if w.fd >= 0
     _ = d_close(w.fd)
@@ -2020,7 +2056,7 @@ def wl_disp_open(w: Ptr[WlDisp], title: Ptr[U8], app_id: Ptr[U8], width: I32, he
   # Roundtrip 1: enumerate and bind all compositor globals before surface creation
   w.registry_id = wl_disp_alloc_id(w)
   w.init_sync_id = wl_disp_alloc_id(w)
-  m = d_msg_init()
+  m = DMsgBuf.zero()
   s0 = d_msg_begin(&m, disp_wl_display_id, 1)
   d_msg_u32(&m, w.registry_id)
   d_msg_end(&m, s0, 1)
@@ -2044,7 +2080,7 @@ def wl_disp_open(w: Ptr[WlDisp], title: Ptr[U8], app_id: Ptr[U8], width: I32, he
 
   # Create surface, fractional scale, viewport, and xdg_toplevel in strict ID order
   w.surface_id = wl_disp_alloc_id(w)
-  mc = d_msg_init()
+  mc = DMsgBuf.zero()
   c0 = d_msg_begin(&mc, w.compositor_id, 0)
   d_msg_u32(&mc, w.surface_id)
   d_msg_end(&mc, c0, 0)
@@ -2134,6 +2170,7 @@ def wl_disp_open(w: Ptr[WlDisp], title: Ptr[U8], app_id: Ptr[U8], width: I32, he
     end
   end
   w.needs_redraw = true
+  w.surface_invalid = true
   true
 end
 
@@ -2152,18 +2189,18 @@ def wl_disp_pixel_buffer(w: Ptr[WlDisp]) -> DispPixelBuffer
   end
   p_opt = w.shm_ptr
   if p_opt == nil
-    return DispPixelBuffer.new(nil, 0, 0, w.logical_w, w.logical_h, sc)
+    return DispPixelBuffer.new(nil, 0, 0, w.logical_w, w.logical_h, sc, 0, w.buf_gen)
   end
   if w.buf_busy[w.back_idx] and !w.buf_busy[1 - w.back_idx]
     w.back_idx = 1 - w.back_idx
   end
   base: Ptr[U8] = p_opt
   slot_off = w.back_idx * w.shm_slot_bytes
-  DispPixelBuffer.new(bitcast[Ptr[U32]](&base[slot_off]), w.phys_w, w.phys_h, w.logical_w, w.logical_h, sc)
+  DispPixelBuffer.new(bitcast[Ptr[U32]](&base[slot_off]), w.phys_w, w.phys_h, w.logical_w, w.logical_h, sc, w.back_idx.to_i32, w.buf_gen)
 end
 
 @[nogc]
-def wl_disp_present(w: Ptr[WlDisp]) -> Bool
+def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, dmg_h: I32) -> Bool
   if !w.connected or w.surface_id == 0
     return false
   end
@@ -2173,7 +2210,39 @@ def wl_disp_present(w: Ptr[WlDisp]) -> Bool
     return false
   end
 
-  m = d_msg_init()
+  dx = dmg_x
+  dy = dmg_y
+  dw = dmg_w
+  dh = dmg_h
+  if dw <= 0 or dh <= 0
+    dx = 0
+    dy = 0
+    dw = w.phys_w
+    dh = w.phys_h
+  else
+    if dx < 0
+      dw = dw + dx
+      dx = 0
+    end
+    if dy < 0
+      dh = dh + dy
+      dy = 0
+    end
+    if dx + dw > w.phys_w
+      dw = w.phys_w - dx
+    end
+    if dy + dh > w.phys_h
+      dh = w.phys_h - dy
+    end
+    if dw <= 0 or dh <= 0
+      dx = 0
+      dy = 0
+      dw = w.phys_w
+      dh = w.phys_h
+    end
+  end
+
+  m = DMsgBuf.zero()
   # wl_surface.attach(buffer, 0, 0) -> opcode 1
   s0 = d_msg_begin(&m, w.surface_id, 1)
   d_msg_u32(&m, buf_id)
@@ -2208,17 +2277,42 @@ def wl_disp_present(w: Ptr[WlDisp]) -> Bool
   # wl_surface.damage_buffer (v4+, opcode 9) or wl_surface.damage (opcode 2)
   if w.compositor_ver >= 4
     sd = d_msg_begin(&m, w.surface_id, 9)
-    d_msg_u32(&m, 0)
-    d_msg_u32(&m, 0)
-    d_msg_u32(&m, w.phys_w.to_u32)
-    d_msg_u32(&m, w.phys_h.to_u32)
+    d_msg_u32(&m, dx.to_u32)
+    d_msg_u32(&m, dy.to_u32)
+    d_msg_u32(&m, dw.to_u32)
+    d_msg_u32(&m, dh.to_u32)
     d_msg_end(&m, sd, 9)
   else
+    sc_val = wl_disp_effective_scale_x120(w).to_i64
+    lx0 = ((dx.to_i64 * 120) / sc_val).to_i32
+    ly0 = ((dy.to_i64 * 120) / sc_val).to_i32
+    lx1 = (((dx + dw).to_i64 * 120 + sc_val - 1) / sc_val).to_i32
+    ly1 = (((dy + dh).to_i64 * 120 + sc_val - 1) / sc_val).to_i32
+    if lx0 < 0
+      lx0 = 0
+    end
+    if ly0 < 0
+      ly0 = 0
+    end
+    if lx1 > w.logical_w
+      lx1 = w.logical_w
+    end
+    if ly1 > w.logical_h
+      ly1 = w.logical_h
+    end
+    lw = lx1 - lx0
+    lh = ly1 - ly0
+    if lw <= 0 or lh <= 0
+      lx0 = 0
+      ly0 = 0
+      lw = w.logical_w
+      lh = w.logical_h
+    end
     sd = d_msg_begin(&m, w.surface_id, 2)
-    d_msg_u32(&m, 0)
-    d_msg_u32(&m, 0)
-    d_msg_u32(&m, w.logical_w.to_u32)
-    d_msg_u32(&m, w.logical_h.to_u32)
+    d_msg_u32(&m, lx0.to_u32)
+    d_msg_u32(&m, ly0.to_u32)
+    d_msg_u32(&m, lw.to_u32)
+    d_msg_u32(&m, lh.to_u32)
     d_msg_end(&m, sd, 2)
   end
 
@@ -2241,6 +2335,7 @@ def wl_disp_present(w: Ptr[WlDisp]) -> Bool
     w.back_idx = other
   end
   w.needs_redraw = false
+  w.surface_invalid = false
   sent = d_send_msg(w.fd, &m, -1)
   if sent and !w.mapped_once
     w.mapped_once = true
@@ -2250,6 +2345,11 @@ def wl_disp_present(w: Ptr[WlDisp]) -> Bool
     wl_disp_send_fullscreen(w, true)
   end
   sent
+end
+
+@[nogc]
+def wl_disp_present(w: Ptr[WlDisp]) -> Bool
+  wl_disp_present_damage(w, 0, 0, w.phys_w, w.phys_h)
 end
 
 # ---------------------------------------------------------------------------
@@ -2278,6 +2378,7 @@ struct X11Disp
   closed: Bool
   fullscreen: Bool
   needs_redraw: Bool
+  surface_invalid: Bool
   dl_handle: Ptr[U8]?
   display: Ptr[U8]?
   visual: Ptr[U8]?
@@ -2286,6 +2387,8 @@ struct X11Disp
   pixels: Ptr[U8]?
   root_id: U64
   win_id: U64
+  colormap: U64
+  buf_gen: U32
   wm_delete_atom: U64
   net_wm_state_atom: U64
   net_wm_state_fs_atom: U64
@@ -2302,7 +2405,7 @@ struct X11Disp
   active_xcursor: U64
   owns_clipboard: Bool
   clipboard_notify_done: Bool
-  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
 
   fn_open_display: Ptr[U8]?
@@ -2339,8 +2442,20 @@ struct X11Disp
   fn_convert_selection: Ptr[U8]?
   fn_get_window_property: Ptr[U8]?
   fn_delete_property: Ptr[U8]?
+  fn_match_visual_info: Ptr[U8]?
+  fn_create_colormap: Ptr[U8]?
+  fn_free_colormap: Ptr[U8]?
+  fn_create_window: Ptr[U8]?
 
   input: DispInput
+end
+
+@[nogc]
+def x11_disp_ensure_clip_buf(w: Ptr[X11Disp]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = d_calloc(4096, 1)
+  end
+  w.clipboard_buf
 end
 
 @[nogc]
@@ -2481,6 +2596,8 @@ def x11_disp_recreate_buf(w: Ptr[X11Disp], width: I32, height: I32) -> Bool
   w.ximage = img_opt
   w.width = width
   w.height = height
+  w.buf_gen = w.buf_gen + 1
+  w.surface_invalid = true
   true
 end
 
@@ -2507,6 +2624,11 @@ def x11_disp_close(w: Ptr[X11Disp]) -> Void
       _ = dw(dpy, w.win_id)
       w.win_id = 0
     end
+    if w.colormap != 0 and w.fn_free_colormap != nil
+      fcm = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_free_colormap)
+      _ = fcm(dpy, w.colormap)
+      w.colormap = 0
+    end
     if w.fn_close_display != nil
       cd = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_close_display)
       _ = cd(dpy)
@@ -2519,6 +2641,11 @@ def x11_disp_close(w: Ptr[X11Disp]) -> Void
     _ = d_dlclose(dl)
     w.dl_handle = nil
   end
+  if w.clipboard_buf != nil
+    d_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   w.conn_fd = -1
   w.connected = false
   w.closed = true
@@ -2554,6 +2681,7 @@ def x11_disp_set_fullscreen(w: Ptr[X11Disp], enable: Bool) -> Void
   _ = flush(dpy)
   w.fullscreen = enable
   w.needs_redraw = true
+  w.surface_invalid = true
 end
 
 @[nogc]
@@ -2611,6 +2739,9 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
     dl_opt = d_dlopen("/usr/local/lib/libX11.so.6", dx_rtld_lazy)
   end
   if dl_opt == nil
+    dl_opt = d_dlopen("/home/linuxbrew/.linuxbrew/lib/libX11.so.6", dx_rtld_lazy)
+  end
+  if dl_opt == nil
     dl_opt = d_dlopen("libX11.so", dx_rtld_lazy)
   end
   if dl_opt == nil
@@ -2653,6 +2784,10 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
   w.fn_convert_selection = d_dlsym(dl, "XConvertSelection")
   w.fn_get_window_property = d_dlsym(dl, "XGetWindowProperty")
   w.fn_delete_property = d_dlsym(dl, "XDeleteProperty")
+  w.fn_match_visual_info = d_dlsym(dl, "XMatchVisualInfo")
+  w.fn_create_colormap = d_dlsym(dl, "XCreateColormap")
+  w.fn_free_colormap = d_dlsym(dl, "XFreeColormap")
+  w.fn_create_window = d_dlsym(dl, "XCreateWindow")
 
   if w.fn_open_display == nil or w.fn_close_display == nil or w.fn_default_screen == nil or \
      w.fn_root_window == nil or w.fn_default_visual == nil or w.fn_default_depth == nil or \
@@ -2690,14 +2825,49 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
   scr = def_scr(dpy)
   root = root_win(dpy, scr)
   w.root_id = root
-  w.visual = def_vis(dpy, scr)
-  w.depth = def_dep(dpy, scr)
-  if w.visual == nil or w.depth < 24
-    x11_disp_close(w)
-    return false
+
+  # Prefer 32-bit TrueColor ARGB visual for native X11 compositor transparency
+  wid: U64 = 0
+  if w.fn_match_visual_info != nil and w.fn_create_colormap != nil and w.fn_create_window != nil
+    match_vis = bitcast[@[nogc] Fn(Ptr[U8], I32, I32, I32, Ptr[U8]) -> I32](w.fn_match_visual_info)
+    create_cmap = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8], I32) -> U64](w.fn_create_colormap)
+    create_win_ex = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, I32, U32, U32, U32, I32, U32, Ptr[U8], U64, Ptr[U8]) -> U64](w.fn_create_window)
+    vinfo = StaticArray[U8, 64].zero()
+    if match_vis(dpy, scr, 32, 4, &vinfo[0]) != 0
+      vptr_u64 = dx_read_u64(&vinfo[0], 0)
+      if vptr_u64 != 0
+        vis32 = bitcast[Ptr[U8]](vptr_u64)
+        cmap = create_cmap(dpy, root, vis32, 0)
+        if cmap != 0
+          attrs = StaticArray[U8, 112].zero()
+          dx_write_u64(&attrs[0], 8, 0)
+          dx_write_u64(&attrs[0], 24, 0)
+          dx_write_u64(&attrs[0], 72, bitcast[U64](dx_event_mask))
+          dx_write_u64(&attrs[0], 96, cmap)
+          w32 = create_win_ex(dpy, root, 0, 0, phys_w.to_u32, phys_h.to_u32, 0, 32, 1, vis32, 0x280A, &attrs[0])
+          if w32 != 0
+            w.visual = vis32
+            w.depth = 32
+            w.colormap = cmap
+            wid = w32
+          elsif w.fn_free_colormap != nil
+            fcm = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_free_colormap)
+            _ = fcm(dpy, cmap)
+          end
+        end
+      end
+    end
   end
 
-  wid = create_win(dpy, root, 0, 0, phys_w.to_u32, phys_h.to_u32, 0, 0, 0x0B0F17)
+  if wid == 0
+    w.visual = def_vis(dpy, scr)
+    w.depth = def_dep(dpy, scr)
+    if w.visual == nil or w.depth < 24
+      x11_disp_close(w)
+      return false
+    end
+    wid = create_win(dpy, root, 0, 0, phys_w.to_u32, phys_h.to_u32, 0, 0, 0x0B0F17)
+  end
   if wid == 0
     x11_disp_close(w)
     return false
@@ -2748,6 +2918,7 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
     x11_disp_set_fullscreen(w, true)
   end
   w.needs_redraw = true
+  w.surface_invalid = true
   true
 end
 
@@ -2777,8 +2948,12 @@ def x11_disp_handle_sel_req(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
       _ = chg_prop(dpy, requestor, prop, 4, 32, 0, bitcast[Ptr[U8]](&atoms[0]), 2)
       reply_prop = prop
     elsif (target == w.utf8_string_atom and w.utf8_string_atom != 0) or target == 31
-      _ = chg_prop(dpy, requestor, prop, target, 8, 0, &w.clipboard_buf[0], w.clipboard_len.to_i32)
-      reply_prop = prop
+      cb_opt = w.clipboard_buf
+      if cb_opt != nil
+        cb: Ptr[U8] = cb_opt
+        _ = chg_prop(dpy, requestor, prop, target, 8, 0, cb, w.clipboard_len.to_i32)
+        reply_prop = prop
+      end
     end
   end
   if w.fn_send_event != nil
@@ -2820,13 +2995,17 @@ def x11_disp_handle_sel_notify(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Vo
     if n > 4095
       n = 4095
     end
-    i: Usize = 0
-    while i < n
-      w.clipboard_buf[i] = dp[i]
-      i += 1
+    cb_opt = x11_disp_ensure_clip_buf(w)
+    if cb_opt != nil
+      cb: Ptr[U8] = cb_opt
+      i: Usize = 0
+      while i < n
+        cb[i] = dp[i]
+        i += 1
+      end
+      cb[n] = 0
+      w.clipboard_len = n
     end
-    w.clipboard_buf[n] = 0
-    w.clipboard_len = n
     if w.fn_xfree != nil
       xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_xfree)
       _ = xf(dp)
@@ -2871,10 +3050,8 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
       w.input.mouse_x = dx_read_i32(&ev[0], 64)
       w.input.mouse_y = dx_read_i32(&ev[0], 68)
       x11_disp_update_mods(&w.input, dx_read_u32(&ev[0], 96))
-      w.needs_redraw = true
     elsif etype == dx_ev_leave_notify
       w.input.mouse_inside = false
-      w.needs_redraw = true
     elsif etype == dx_ev_motion_notify
       mx = dx_read_i32(&ev[0], 64)
       my = dx_read_i32(&ev[0], 68)
@@ -2884,7 +3061,6 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
         w.input.mouse_moved = true
       end
       x11_disp_update_mods(&w.input, dx_read_u32(&ev[0], 80))
-      w.needs_redraw = true
     elsif etype == dx_ev_button_press or etype == dx_ev_button_release
       down = etype == dx_ev_button_press
       w.input.mouse_x = dx_read_i32(&ev[0], 64)
@@ -2953,12 +3129,14 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
       x11_disp_update_mods(&w.input, dx_read_u32(&ev[0], 80))
     elsif etype == dx_ev_expose
       w.needs_redraw = true
+      w.surface_invalid = true
     elsif etype == dx_ev_configure_notify
       nw = dx_read_i32(&ev[0], 56)
       nh = dx_read_i32(&ev[0], 60)
       if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
         _ = x11_disp_recreate_buf(w, nw, nh)
         w.needs_redraw = true
+        w.surface_invalid = true
       end
     elsif etype == dx_ev_selection_clear
       w.owns_clipboard = false
@@ -2981,15 +3159,15 @@ def x11_disp_pixel_buffer(w: Ptr[X11Disp]) -> DispPixelBuffer
   sc = scl.scale_clamp_x120(w.scale_x120)
   p_opt = w.pixels
   if p_opt == nil
-    return DispPixelBuffer.new(nil, 0, 0, 0, 0, sc)
+    return DispPixelBuffer.new(nil, 0, 0, 0, 0, sc, 0, w.buf_gen)
   end
   lw = ((w.width.to_i64 * 120 + (sc / 2).to_i64) / sc.to_i64).to_i32
   lh = ((w.height.to_i64 * 120 + (sc / 2).to_i64) / sc.to_i64).to_i32
-  DispPixelBuffer.new(bitcast[Ptr[U32]](p_opt), w.width, w.height, lw, lh, sc)
+  DispPixelBuffer.new(bitcast[Ptr[U32]](p_opt), w.width, w.height, lw, lh, sc, 0, w.buf_gen)
 end
 
 @[nogc]
-def x11_disp_present(w: Ptr[X11Disp]) -> Bool
+def x11_disp_present_damage(w: Ptr[X11Disp], dmg_x: I32, dmg_y: I32, dmg_w: I32, dmg_h: I32) -> Bool
   if !w.connected
     return false
   end
@@ -2999,29 +3177,71 @@ def x11_disp_present(w: Ptr[X11Disp]) -> Bool
   if dpy_opt == nil or gc_opt == nil or img_opt == nil or w.fn_put_image == nil or w.fn_flush == nil
     return false
   end
+  dx = dmg_x
+  dy = dmg_y
+  dw = dmg_w
+  dh = dmg_h
+  if dw <= 0 or dh <= 0
+    dx = 0
+    dy = 0
+    dw = w.width
+    dh = w.height
+  else
+    if dx < 0
+      dw = dw + dx
+      dx = 0
+    end
+    if dy < 0
+      dh = dh + dy
+      dy = 0
+    end
+    if dx + dw > w.width
+      dw = w.width - dx
+    end
+    if dy + dh > w.height
+      dh = w.height - dy
+    end
+    if dw <= 0 or dh <= 0
+      dx = 0
+      dy = 0
+      dw = w.width
+      dh = w.height
+    end
+  end
   dpy: Ptr[U8] = dpy_opt
   gc: Ptr[U8] = gc_opt
   img: Ptr[U8] = img_opt
   put_img = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8], Ptr[U8], I32, I32, I32, I32, U32, U32) -> I32](w.fn_put_image)
   flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_flush)
-  _ = put_img(dpy, w.win_id, gc, img, 0, 0, 0, 0, w.width.to_u32, w.height.to_u32)
+  _ = put_img(dpy, w.win_id, gc, img, dx, dy, dx, dy, dw.to_u32, dh.to_u32)
   _ = flush(dpy)
   w.needs_redraw = false
+  w.surface_invalid = false
   true
 end
 
 @[nogc]
+def x11_disp_present(w: Ptr[X11Disp]) -> Bool
+  x11_disp_present_damage(w, 0, 0, w.width, w.height)
+end
+
+@[nogc]
 def x11_disp_set_clipboard(w: Ptr[X11Disp], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = x11_disp_ensure_clip_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    w.clipboard_buf[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  w.clipboard_buf[n] = 0
+  cb[n] = 0
   w.clipboard_len = n
   w.owns_clipboard = true
   dpy_opt = w.display
@@ -3059,13 +3279,18 @@ def x11_disp_get_clipboard(w: Ptr[X11Disp], out: Ptr[U8], cap: Usize) -> Usize
       end
     end
   end
+  cb2_opt = w.clipboard_buf
+  if cb2_opt == nil
+    return 0
+  end
+  cb2: Ptr[U8] = cb2_opt
   copy_n = w.clipboard_len
   if copy_n > cap
     copy_n = cap
   end
   ci: Usize = 0
   while ci < copy_n
-    out[ci] = w.clipboard_buf[ci]
+    out[ci] = cb2[ci]
     ci += 1
   end
   copy_n
@@ -3161,6 +3386,28 @@ def disp_needs_redraw(w: Ptr[DispWindow]) -> Bool
 end
 
 @[nogc]
+def disp_surface_invalid(w: Ptr[DispWindow]) -> Bool
+  if w.backend == hlev.DisplayBackend.wayland
+    return w.wl.surface_invalid
+  elsif w.backend == hlev.DisplayBackend.x11
+    return w.x11.surface_invalid
+  elsif w.backend == hlev.DisplayBackend.win32
+    return hlwin.window_needs_redraw(&w.win32)
+  end
+  false
+end
+
+@[nogc]
+def disp_supports_alpha(w: Ptr[DispWindow]) -> Bool
+  if w.backend == hlev.DisplayBackend.wayland
+    return true
+  elsif w.backend == hlev.DisplayBackend.x11
+    return w.x11.depth == 32
+  end
+  false
+end
+
+@[nogc]
 def disp_begin_frame_input(w: Ptr[DispWindow]) -> Void
   if w.backend == hlev.DisplayBackend.wayland
     disp_input_clear_edges(&w.wl.input)
@@ -3192,9 +3439,9 @@ def disp_pixel_buffer(w: Ptr[DispWindow]) -> DispPixelBuffer
   elsif w.backend == hlev.DisplayBackend.win32
     pb = hlwin.window_pixel_buffer(&w.win32)
     sc = scl.scale_clamp_x120(pb.scale_x120)
-    return DispPixelBuffer.new(pb.pixels, pb.width, pb.height, pb.width, pb.height, sc)
+    return DispPixelBuffer.new(pb.pixels, pb.width, pb.height, pb.width, pb.height, sc, 0, 1)
   end
-  DispPixelBuffer.new(nil, 0, 0, 0, 0, scl.scale_base)
+  DispPixelBuffer.new(nil, 0, 0, 0, 0, scl.scale_base, 0, 0)
 end
 
 @[nogc]
@@ -3248,6 +3495,18 @@ def disp_input(w: Ptr[DispWindow]) -> DispInput
 end
 
 @[nogc]
+def disp_present_damage(w: Ptr[DispWindow], dx: I32, dy: I32, dw: I32, dh: I32) -> Bool
+  if w.backend == hlev.DisplayBackend.wayland
+    return wl_disp_present_damage(&w.wl, dx, dy, dw, dh)
+  elsif w.backend == hlev.DisplayBackend.x11
+    return x11_disp_present_damage(&w.x11, dx, dy, dw, dh)
+  elsif w.backend == hlev.DisplayBackend.win32
+    return hlwin.window_present(&w.win32)
+  end
+  false
+end
+
+@[nogc]
 def disp_present(w: Ptr[DispWindow]) -> Bool
   if w.backend == hlev.DisplayBackend.wayland
     return wl_disp_present(&w.wl)
@@ -3278,6 +3537,7 @@ def disp_set_fullscreen(w: Ptr[DispWindow], enable: Bool) -> Void
     w.wl.fullscreen = enable
     wl_disp_send_fullscreen(&w.wl, enable)
     w.wl.needs_redraw = true
+    w.wl.surface_invalid = true
   elsif w.backend == hlev.DisplayBackend.x11
     x11_disp_set_fullscreen(&w.x11, enable)
   elsif w.backend == hlev.DisplayBackend.win32

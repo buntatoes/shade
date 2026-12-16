@@ -12,6 +12,89 @@ import "telemetry" as telmod
 import "term" as termmod
 import "workspace" as wsmod
 
+struct DamageRect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+  valid: Bool
+end
+
+@[nogc]
+def damage_empty() -> DamageRect
+  DamageRect.new(0, 0, 0, 0, false)
+end
+
+@[nogc]
+def damage_union(d: Ptr[DamageRect], rx: I32, ry: I32, rw: I32, rh: I32) -> Void
+  if rw <= 0 or rh <= 0
+    return
+  end
+  if !d.valid
+    d.x = rx
+    d.y = ry
+    d.w = rw
+    d.h = rh
+    d.valid = true
+    return
+  end
+  x0 = d.x
+  if rx < x0
+    x0 = rx
+  end
+  y0 = d.y
+  if ry < y0
+    y0 = ry
+  end
+  x1 = d.x + d.w
+  if rx + rw > x1
+    x1 = rx + rw
+  end
+  y1 = d.y + d.h
+  if ry + rh > y1
+    y1 = ry + rh
+  end
+  d.x = x0
+  d.y = y0
+  d.w = x1 - x0
+  d.h = y1 - y0
+end
+
+@[nogc]
+def damage_clamp(d: Ptr[DamageRect], buf_w: I32, buf_h: I32) -> Void
+  if !d.valid
+    return
+  end
+  x0 = d.x
+  y0 = d.y
+  x1 = d.x + d.w
+  y1 = d.y + d.h
+  if x0 < 0
+    x0 = 0
+  end
+  if y0 < 0
+    y0 = 0
+  end
+  if x1 > buf_w
+    x1 = buf_w
+  end
+  if y1 > buf_h
+    y1 = buf_h
+  end
+  if x1 <= x0 or y1 <= y0
+    d.valid = false
+    d.x = 0
+    d.y = 0
+    d.w = 0
+    d.h = 0
+    return
+  end
+  d.x = x0
+  d.y = y0
+  d.w = x1 - x0
+  d.h = y1 - y0
+end
+
 def resolve_fg_rgb(col: U32, cfg: cfgmod.Config, flags: U8) -> U32
   if col == termmod.color_default
     return cfg.fg
@@ -51,11 +134,15 @@ def render_pane(
   buf_h: I32,
   pane: wsmod.Pane,
   cfg: cfgmod.Config,
+  bg_alpha: U32,
   scale_x120: I32,
   is_active: Bool,
   multi_pane: Bool,
-  cursor_blink_on: Bool
-) -> Void
+  cursor_blink_on: Bool,
+  buf_idx: I32,
+  force_full: Bool,
+  dmg: Ptr[DamageRect]
+) -> Bool
   px = pane.rect_x
   py = pane.rect_y
   pw = pane.rect_w
@@ -64,33 +151,78 @@ def render_pane(
   s2 = scl.scale_px(2, scale_x120)
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
-  fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, ph, cfg.bg)
-
-  # Subtle split border when multiple panes are visible
-  if multi_pane
-    bc = cfg.border_color
-    if is_active
-      bc = cfg.accent
-    end
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, s2, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py + ph - s1, pw, s1, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py, s1, ph, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - s1, py, s1, ph, bc)
-  end
 
   t = pane.term
+  buf_bit: U8 = 1
+  if buf_idx != 0
+    buf_bit = 2
+  end
+  clear_mask: U8 = 3 - buf_bit
+  do_full = force_full or ((t.full_dirty_mask & buf_bit) != 0)
+
+  if do_full
+    fnt.fill_rect_alpha(pixels, buf_w, buf_h, px, py, pw, ph, cfg.bg, bg_alpha)
+    # Subtle split border when multiple panes are visible
+    if multi_pane
+      bc = cfg.border_color
+      if is_active
+        bc = cfg.accent
+      end
+      fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, s2, bc)
+      fnt.fill_rect(pixels, buf_w, buf_h, px, py + ph - s1, pw, s1, bc)
+      fnt.fill_rect(pixels, buf_w, buf_h, px, py, s1, ph, bc)
+      fnt.fill_rect(pixels, buf_w, buf_h, px + pw - s1, py, s1, ph, bc)
+    end
+    damage_union(dmg, px, py, pw, ph)
+  end
+
   cw = fe.cell_w
   ch = fe.cell_h
   ox = px + pad_x
   oy = py + pad_y
+  row_clear_x = px
+  row_clear_w = pw
+  pane_bot_limit = py + ph
+  if multi_pane
+    row_clear_x = px + s1
+    row_clear_w = pw - s1 * 2
+    pane_bot_limit = py + ph - s1
+  end
 
+  any_row_drawn = false
+  drew_cursor_row = false
   y: I32 = 0
   while y < t.rows
-    row = termmod.term_visible_row(t, y)
+    is_row_dirty = do_full
+    if !is_row_dirty and y < t.row_dirty.len.to_i32
+      is_row_dirty = (t.row_dirty[y.to_usize] & buf_bit) != 0
+    end
+    if !is_row_dirty
+      y += 1
+      next
+    end
+
     cy = oy + y * ch
     if cy >= py + ph
       break
     end
+    if !do_full
+      clear_h = ch
+      if cy + clear_h > pane_bot_limit
+        clear_h = pane_bot_limit - cy
+      end
+      if clear_h > 0 and row_clear_w > 0
+        fnt.fill_rect_alpha(pixels, buf_w, buf_h, row_clear_x, cy, row_clear_w, clear_h, cfg.bg, bg_alpha)
+        damage_union(dmg, row_clear_x, cy, row_clear_w, clear_h)
+      end
+    end
+
+    any_row_drawn = true
+    if y == t.cur_y
+      drew_cursor_row = true
+    end
+
+    row = termmod.term_visible_row(t, y)
     x: I32 = 0
     limit_x = t.cols
     if row.len.to_i32 < limit_x
@@ -105,10 +237,12 @@ def render_pane(
 
       fg = resolve_fg_rgb(cell.fg, cfg, cell.flags)
       bg = resolve_bg_rgb(cell.bg, cfg)
+      bg_explicit = (cell.bg != termmod.color_default)
       if (cell.flags & termmod.attr_inverse) != 0
         tmp = fg
         fg = bg
         bg = tmp
+        bg_explicit = true
       end
       if (cell.flags & termmod.attr_dim) != 0
         fg = dim_rgb(fg)
@@ -118,6 +252,7 @@ def render_pane(
       if selected
         bg = cfg.sel_bg
         fg = cfg.sel_fg
+        bg_explicit = true
       end
 
       is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
@@ -125,9 +260,10 @@ def render_pane(
       if is_cursor and cursor_blink_on and cfg.cursor_style == cfgmod.cursor_block
         bg = cfg.cursor_bg
         fg = cfg.cursor_fg
+        bg_explicit = true
       end
 
-      if bg != cfg.bg
+      if bg_explicit or bg != cfg.bg
         fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, cw, ch, bg)
       end
 
@@ -165,11 +301,18 @@ def render_pane(
 
       x += 1
     end
+    if y < t.row_dirty.len.to_i32
+      t.row_dirty[y.to_usize] = t.row_dirty[y.to_usize] & clear_mask
+    end
     y += 1
   end
 
+  if do_full
+    t.full_dirty_mask = t.full_dirty_mask & clear_mask
+  end
+
   # Scrollbar thumb when viewing scrollback
-  if t.view_offset > 0 and t.scrollback.len > 0 and ph > 0
+  if (do_full or any_row_drawn) and t.view_offset > 0 and t.scrollback.len > 0 and ph > 0
     sb_len = t.scrollback.len.to_i32
     total_lines = sb_len + t.rows
     thumb_h = (ph * t.rows) / total_lines
@@ -193,8 +336,13 @@ def render_pane(
     end
     sb_w = scl.scale_px(3, scale_x120)
     sb_margin = scl.scale_px(2, scale_x120)
-    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - sb_w - sb_margin, thumb_y, sb_w, thumb_h, cfg.accent)
+    sb_x = px + pw - sb_w - sb_margin
+    fnt.fill_rect(pixels, buf_w, buf_h, sb_x, thumb_y, sb_w, thumb_h, cfg.accent)
+    if !do_full
+      damage_union(dmg, sb_x, thumb_y, sb_w, thumb_h)
+    end
   end
+  drew_cursor_row
 end
 
 # Draw a Powerline pill segment: [bg_col | icon + text ]> transitioning into next_bg
@@ -212,6 +360,7 @@ def draw_pill(
   pill_bg: U32,
   pill_fg: U32,
   next_bg: U32,
+  next_alpha: U32,
   bold: Bool
 ) -> I32
   cw = fe.cell_w
@@ -245,7 +394,7 @@ def draw_pill(
   if tri_w < min_tri
     tri_w = min_tri
   end
-  fnt.fill_rect(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, next_bg)
+  fnt.fill_rect_alpha(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, next_bg, next_alpha)
   fnt.draw_powerline_tri(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, pill_bg, true)
   x0 + seg_w + tri_w
 end
@@ -257,6 +406,7 @@ def render_tab_bar(
   buf_h: I32,
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
+  bg_alpha: U32,
   os_id: sp.OsIdentity,
   bar_h: I32,
   scale_x120: I32
@@ -269,7 +419,7 @@ def render_tab_bar(
   s8 = scl.scale_px(8, scale_x120)
   s10 = scl.scale_px(10, scale_x120)
   s12 = scl.scale_px(12, scale_x120)
-  fnt.fill_rect(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg)
+  fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg, bg_alpha)
   fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_h - s1, buf_w, s1, cfg.border_color)
 
   cw = fe.cell_w
@@ -290,23 +440,22 @@ def render_tab_bar(
     if label.len > 26
       label = label.slice(0, 26).to_string
     end
-    tw = s10 + cw + s4 + label.len.to_i32 * cw + s12
+    tw = s10 + label.len.to_i32 * cw + s12
     tbg = cfg.bar_bg
     tfg = cfg.palette[8]
     if active
       tbg = cfg.bg
       tfg = cfg.fg
     end
-    fnt.fill_rect(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg)
+    fnt.fill_rect_alpha(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg, bg_alpha)
     if active
-      fnt.fill_rect(pixels, buf_w, buf_h, x, 0, tw, s2, os_id.accent_rgb)
+      fnt.fill_rect(pixels, buf_w, buf_h, x, 0, tw, s2, cfg.accent)
     end
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, x + s8, ty, os_id.icon_cp, os_id.accent_rgb, 0)
     tst: U8 = 0
     if active
       tst = 1
     end
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, x + s8 + cw + s4, ty, label.cstr, label.len, tfg, tst)
+    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, x + s10, ty, label.cstr, label.len, tfg, tst)
     x += tw + s4
     i += 1
   end
@@ -517,6 +666,7 @@ def render_status_bar(
   bar_h: I32,
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
+  bg_alpha: U32,
   os_id: sp.OsIdentity,
   tel: telmod.Telemetry,
   scale_x120: I32,
@@ -531,7 +681,7 @@ def render_status_bar(
   s14 = scl.scale_px(14, scale_x120)
   s16 = scl.scale_px(16, scale_x120)
 
-  fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, bar_h, cfg.bar_bg)
+  fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, bar_y, buf_w, bar_h, cfg.bar_bg, bg_alpha)
   if bar_y > 0
     fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, s1, cfg.border_color)
   else
@@ -572,24 +722,31 @@ def render_status_bar(
   end
 
   after_dir_bg = cfg.bar_bg
+  after_dir_a = bg_alpha
   if git_text.len > 0
     after_dir_bg = git_bg
+    after_dir_a = 255
   elsif proj_text.len > 0
     after_dir_bg = proj_bg
+    after_dir_a = 255
   end
   after_git_bg = cfg.bar_bg
+  after_git_a = bg_alpha
   if proj_text.len > 0
     after_git_bg = proj_bg
+    after_git_a = 255
   end
 
   x: I32 = 0
-  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, os_id.icon_cp, os_id.label, os_bg, os_fg, dir_bg, true)
-  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, dir_icon, cwd_text, dir_bg, dir_fg, after_dir_bg, false)
+  if cfgmod.cfg_show_logo_bar(cfg)
+    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, os_id.icon_cp, os_id.label, os_bg, os_fg, dir_bg, 255, true)
+  end
+  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, dir_icon, cwd_text, dir_bg, dir_fg, after_dir_bg, after_dir_a, false)
   if git_text.len > 0
-    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_git, git_text, git_bg, git_fg, after_git_bg, true)
+    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_git, git_text, git_bg, git_fg, after_git_bg, after_git_a, true)
   end
   if proj_text.len > 0
-    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_code, proj_text, proj_bg, proj_fg, cfg.bar_bg, true)
+    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_code, proj_text, proj_bg, proj_fg, cfg.bar_bg, bg_alpha, true)
   end
 
   cw = fe.cell_w
@@ -654,26 +811,38 @@ def render_status_bar(
   end
 end
 
-def render_frame(
+def render_frame_dirty(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
   buf_h: I32,
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
+  bg_alpha: U32,
   os_id: sp.OsIdentity,
   tel: telmod.Telemetry,
   cursor_blink_on: Bool,
   scale_x120: I32,
-  logical_font_px: I32
-) -> Void
-  fnt.fill_rect(pixels, buf_w, buf_h, 0, 0, buf_w, buf_h, cfg.bg)
+  logical_font_px: I32,
+  buf_idx: I32,
+  force_full: Bool,
+  redraw_chrome: Bool
+) -> DamageRect
+  dmg = damage_empty()
+  draw_chrome = redraw_chrome or force_full
+  if force_full
+    fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, 0, buf_w, buf_h, cfg.bg, bg_alpha)
+    damage_union(&dmg, 0, 0, buf_w, buf_h)
+  end
   bar_pad = scl.scale_px(10, scale_x120)
 
   tab_h: I32 = 0
   if ws.tabs.len > 1
     tab_h = fe.cell_h + bar_pad
-    render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, os_id, tab_h, scale_x120)
+    if draw_chrome
+      render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tab_h, scale_x120)
+      damage_union(&dmg, 0, 0, buf_w, tab_h)
+    end
   end
 
   status_h: I32 = 0
@@ -693,15 +862,17 @@ def render_frame(
     multi = (t.panes.len > 1 and !t.zoomed)
     if t.zoomed and t.active_idx >= 0 and t.active_idx < t.panes.len.to_i32
       ap = t.panes[t.active_idx.to_usize]
-      render_pane(fe, pixels, buf_w, buf_h, ap, cfg, scale_x120, true, false, cursor_blink_on)
-      render_prompt_widgets(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120)
+      drew_cur = render_pane(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, &dmg)
+      if drew_cur or force_full
+        render_prompt_widgets(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120)
+      end
     else
       i: I32 = 0
       while i < t.panes.len.to_i32
         p = t.panes[i.to_usize]
         act = (i == t.active_idx)
-        render_pane(fe, pixels, buf_w, buf_h, p, cfg, scale_x120, act, multi, cursor_blink_on)
-        if act
+        drew_cur = render_pane(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, &dmg)
+        if act and (drew_cur or force_full)
           render_prompt_widgets(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120)
         end
         i += 1
@@ -709,7 +880,27 @@ def render_frame(
     end
   end
 
-  if status_h > 0
-    render_status_bar(fe, pixels, buf_w, buf_h, status_y, status_h, ws, cfg, os_id, tel, scale_x120, logical_font_px)
+  if status_h > 0 and draw_chrome
+    render_status_bar(fe, pixels, buf_w, buf_h, status_y, status_h, ws, cfg, bg_alpha, os_id, tel, scale_x120, logical_font_px)
+    damage_union(&dmg, 0, status_y, buf_w, status_h)
   end
+
+  damage_clamp(&dmg, buf_w, buf_h)
+  dmg
+end
+
+def render_frame(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  os_id: sp.OsIdentity,
+  tel: telmod.Telemetry,
+  cursor_blink_on: Bool,
+  scale_x120: I32,
+  logical_font_px: I32
+) -> Void
+  _ = render_frame_dirty(fe, pixels, buf_w, buf_h, ws, cfg, cfgmod.cfg_bg_alpha(cfg), os_id, tel, cursor_blink_on, scale_x120, logical_font_px, 0, true, true)
 end

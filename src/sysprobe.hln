@@ -11,19 +11,40 @@ import "std/str" as str
 
 extern "C" def sp_readlink(p: Ptr[U8], buf: Ptr[U8], sz: Usize) -> Isize = "readlink"
 
-# Well-known Nerd Font codepoints (with clean fallback rendering in font.hln)
-const icon_arch: U32 = 0xF303       # nf-linux-archlinux
-const icon_freebsd: U32 = 0xF30C    # nf-linux-freebsd
-const icon_linux: U32 = 0xF31A      # nf-linux-tux
-const icon_fedora: U32 = 0xF30A     # nf-linux-fedora
-const icon_ubuntu: U32 = 0xF31B     # nf-linux-ubuntu
-const icon_debian: U32 = 0xF306     # nf-linux-debian
-const icon_nixos: U32 = 0xF313      # nf-linux-nixos
-const icon_gentoo: U32 = 0xF30D     # nf-linux-gentoo
+# Well-known Nerd Font v3 codepoints (with clean fallback rendering in font.hln)
 const icon_alpine: U32 = 0xF300     # nf-linux-alpine
+const icon_arch: U32 = 0xF303       # nf-linux-archlinux
+const icon_centos: U32 = 0xF304     # nf-linux-centos
+const icon_debian: U32 = 0xF306     # nf-linux-debian
+const icon_devuan: U32 = 0xF307     # nf-linux-devuan
+const icon_elementary: U32 = 0xF309 # nf-linux-elementary
+const icon_fedora: U32 = 0xF30A     # nf-linux-fedora
+const icon_freebsd: U32 = 0xF30C    # nf-linux-freebsd
+const icon_gentoo: U32 = 0xF30D     # nf-linux-gentoo
+const icon_mint: U32 = 0xF30E       # nf-linux-linuxmint
+const icon_mageia: U32 = 0xF310     # nf-linux-mageia
 const icon_manjaro: U32 = 0xF312    # nf-linux-manjaro
+const icon_nixos: U32 = 0xF313      # nf-linux-nixos
 const icon_opensuse: U32 = 0xF314   # nf-linux-opensuse
+const icon_raspbian: U32 = 0xF315   # nf-linux-raspberry_pi
+const icon_redhat: U32 = 0xF316     # nf-linux-redhat
+const icon_slackware: U32 = 0xF318  # nf-linux-slackware
+const icon_linux: U32 = 0xF31A      # nf-linux-tux
+const icon_ubuntu: U32 = 0xF31B     # nf-linux-ubuntu
+const icon_alma: U32 = 0xF31D       # nf-linux-almalinux
+const icon_artix: U32 = 0xF31F      # nf-linux-artix
+const icon_endeavour: U32 = 0xF322  # nf-linux-endeavour
+const icon_kali: U32 = 0xF327       # nf-linux-kali_linux
+const icon_openbsd: U32 = 0xF328    # nf-linux-openbsd
+const icon_parrot: U32 = 0xF329     # nf-linux-parrot
+const icon_popos: U32 = 0xF32A      # nf-linux-pop_os
+const icon_rocky: U32 = 0xF32B      # nf-linux-rocky_linux
+const icon_solus: U32 = 0xF32D      # nf-linux-solus
+const icon_void: U32 = 0xF32E       # nf-linux-void
+const icon_zorin: U32 = 0xF32F      # nf-linux-zorin
+const icon_garuda: U32 = 0xF337     # nf-linux-garuda
 const icon_apple: U32 = 0xF179      # nf-fa-apple
+const icon_windows: U32 = 0xF17A    # nf-fa-windows
 const icon_folder: U32 = 0xF07C     # nf-fa-folder_open
 const icon_home: U32 = 0xF015       # nf-fa-home
 const icon_git: U32 = 0xE0A0        # nf-pl-branch (also U+E725)
@@ -77,28 +98,44 @@ def strip_quotes(s: String) -> String
   t
 end
 
-def detect_os_identity() -> OsIdentity
+def parse_os_release_identity(os_name: String, raw: String) -> OsIdentity
   id = OsIdentity.new()
-  os_n = env.os_name()
+  os_n = str.to_lower(os_name)
   if os_n == "freebsd"
     id.distro_id = "freebsd"
     id.label = "freebsd"
     id.icon_cp = icon_freebsd
     id.accent_rgb = 0xAB2B28
     return id
-  elsif os_n == "macos"
+  elsif os_n == "openbsd"
+    id.distro_id = "openbsd"
+    id.label = "openbsd"
+    id.icon_cp = icon_openbsd
+    id.accent_rgb = 0xF2CA30
+    return id
+  elsif os_n == "netbsd"
+    id.distro_id = "netbsd"
+    id.label = "netbsd"
+    id.icon_cp = icon_linux
+    id.accent_rgb = 0xFF6600
+    return id
+  elsif os_n == "macos" or os_n == "darwin"
     id.distro_id = "macos"
     id.label = "macos"
     id.icon_cp = icon_apple
     id.accent_rgb = 0xA9B1D6
     return id
-  end
-
-  raw_opt = fs.read_file("/etc/os-release")
-  if raw_opt == nil
+  elsif os_n == "windows"
+    id.distro_id = "windows"
+    id.label = "windows"
+    id.icon_cp = icon_windows
+    id.accent_rgb = 0x00A4EF
     return id
   end
-  raw: String = raw_opt
+
+  if raw.len == 0
+    return id
+  end
 
   parsed_id = ""
   parsed_like = ""
@@ -112,32 +149,117 @@ def detect_os_identity() -> OsIdentity
     end
   end
 
-  if parsed_id == "arch" or parsed_id == "omarchy" or parsed_id == "cachyos" or parsed_id == "endeavouros" or str.contains(parsed_like, "arch")
-    id.distro_id = "arch"
-    id.label = "arch"
-    if parsed_id == "omarchy"
-      id.label = "omarchy"
+  # Exact distro matches first so derivatives do not get shadowed by ID_LIKE
+  if parsed_id == "solus"
+    id.distro_id = "solus"
+    id.label = "solus"
+    id.icon_cp = icon_solus
+    id.accent_rgb = 0x5294E2
+  elsif str.starts_with(parsed_id, "opensuse") or parsed_id == "sles" or parsed_id == "sled" or parsed_id == "suse"
+    id.distro_id = "opensuse"
+    id.label = "opensuse"
+    if str.contains(parsed_id, "tumbleweed")
+      id.label = "tumbleweed"
+    elsif str.contains(parsed_id, "leap")
+      id.label = "leap"
+    elsif str.contains(parsed_id, "microos") or str.contains(parsed_id, "aeon") or str.contains(parsed_id, "kalpa")
+      id.label = "microos"
     end
-    id.icon_cp = icon_arch
-    id.accent_rgb = 0x1793D1
-  elsif parsed_id == "manjaro"
+    id.icon_cp = icon_opensuse
+    id.accent_rgb = 0x73BA25
+  elsif parsed_id == "void"
+    id.distro_id = "void"
+    id.label = "void"
+    id.icon_cp = icon_void
+    id.accent_rgb = 0x478061
+  elsif parsed_id == "manjaro" or parsed_id == "manjaro-arm"
     id.distro_id = "manjaro"
     id.label = "manjaro"
     id.icon_cp = icon_manjaro
     id.accent_rgb = 0x35BF5C
-  elsif parsed_id == "fedora"
-    id.distro_id = "fedora"
-    id.label = "fedora"
+  elsif parsed_id == "endeavouros"
+    id.distro_id = "endeavouros"
+    id.label = "endeavour"
+    id.icon_cp = icon_endeavour
+    id.accent_rgb = 0x7F7FFF
+  elsif parsed_id == "garuda"
+    id.distro_id = "garuda"
+    id.label = "garuda"
+    id.icon_cp = icon_garuda
+    id.accent_rgb = 0xE83E8C
+  elsif parsed_id == "artix"
+    id.distro_id = "artix"
+    id.label = "artix"
+    id.icon_cp = icon_artix
+    id.accent_rgb = 0x10A0CC
+  elsif parsed_id == "cachyos"
+    id.distro_id = "cachyos"
+    id.label = "cachyos"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x00CC99
+  elsif parsed_id == "omarchy"
+    id.distro_id = "omarchy"
+    id.label = "omarchy"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x1793D1
+  elsif parsed_id == "arch" or parsed_id == "archarm" or parsed_id == "archcraft"
+    id.distro_id = "arch"
+    id.label = "arch"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x1793D1
+  elsif parsed_id == "fedora" or parsed_id == "nobara" or parsed_id == "bazzite" or parsed_id == "ultramarine"
+    id.distro_id = parsed_id
+    id.label = parsed_id
     id.icon_cp = icon_fedora
     id.accent_rgb = 0x3C6EB4
-  elsif parsed_id == "ubuntu" or parsed_id == "pop"
-    id.distro_id = "ubuntu"
+  elsif parsed_id == "pop"
+    id.distro_id = "pop"
+    id.label = "pop"
+    id.icon_cp = icon_popos
+    id.accent_rgb = 0x48B9C7
+  elsif parsed_id == "linuxmint" or parsed_id == "mint"
+    id.distro_id = "linuxmint"
+    id.label = "mint"
+    id.icon_cp = icon_mint
+    id.accent_rgb = 0x87CF3E
+  elsif parsed_id == "elementary"
+    id.distro_id = "elementary"
+    id.label = "elementary"
+    id.icon_cp = icon_elementary
+    id.accent_rgb = 0x64BAFF
+  elsif parsed_id == "zorin"
+    id.distro_id = "zorin"
+    id.label = "zorin"
+    id.icon_cp = icon_zorin
+    id.accent_rgb = 0x15A6F0
+  elsif parsed_id == "ubuntu" or parsed_id == "kubuntu" or parsed_id == "xubuntu" or parsed_id == "lubuntu" or parsed_id == "neon"
+    id.distro_id = parsed_id
     id.label = parsed_id
     id.icon_cp = icon_ubuntu
     id.accent_rgb = 0xE95420
-  elsif parsed_id == "debian"
-    id.distro_id = "debian"
-    id.label = "debian"
+  elsif parsed_id == "kali"
+    id.distro_id = "kali"
+    id.label = "kali"
+    id.icon_cp = icon_kali
+    id.accent_rgb = 0x268BEE
+  elsif parsed_id == "parrot"
+    id.distro_id = "parrot"
+    id.label = "parrot"
+    id.icon_cp = icon_parrot
+    id.accent_rgb = 0x55DDFF
+  elsif parsed_id == "devuan"
+    id.distro_id = "devuan"
+    id.label = "devuan"
+    id.icon_cp = icon_devuan
+    id.accent_rgb = 0x6B7280
+  elsif parsed_id == "raspbian"
+    id.distro_id = "raspbian"
+    id.label = "raspbian"
+    id.icon_cp = icon_raspbian
+    id.accent_rgb = 0xC51A4A
+  elsif parsed_id == "debian" or parsed_id == "mx" or parsed_id == "antix"
+    id.distro_id = parsed_id
+    id.label = parsed_id
     id.icon_cp = icon_debian
     id.accent_rgb = 0xD70A53
   elsif parsed_id == "nixos"
@@ -145,26 +267,104 @@ def detect_os_identity() -> OsIdentity
     id.label = "nixos"
     id.icon_cp = icon_nixos
     id.accent_rgb = 0x5277C3
-  elsif parsed_id == "gentoo"
-    id.distro_id = "gentoo"
-    id.label = "gentoo"
-    id.icon_cp = icon_gentoo
-    id.accent_rgb = 0x54487A
-  elsif parsed_id == "alpine"
-    id.distro_id = "alpine"
-    id.label = "alpine"
-    id.icon_cp = icon_alpine
-    id.accent_rgb = 0x0D597F
-  elsif str.starts_with(parsed_id, "opensuse")
-    id.distro_id = "opensuse"
-    id.label = "suse"
-    id.icon_cp = icon_opensuse
-    id.accent_rgb = 0x73BA25
-  elsif parsed_id.len > 0
+  elsif parsed_id == "gentoo" or parsed_id == "funtoo"
     id.distro_id = parsed_id
     id.label = parsed_id
+    id.icon_cp = icon_gentoo
+    id.accent_rgb = 0x54487A
+  elsif parsed_id == "alpine" or parsed_id == "postmarketos"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_alpine
+    id.accent_rgb = 0x0D597F
+  elsif parsed_id == "rocky"
+    id.distro_id = "rocky"
+    id.label = "rocky"
+    id.icon_cp = icon_rocky
+    id.accent_rgb = 0x10B981
+  elsif parsed_id == "almalinux"
+    id.distro_id = "almalinux"
+    id.label = "alma"
+    id.icon_cp = icon_alma
+    id.accent_rgb = 0x0069DA
+  elsif parsed_id == "centos"
+    id.distro_id = "centos"
+    id.label = "centos"
+    id.icon_cp = icon_centos
+    id.accent_rgb = 0x932279
+  elsif parsed_id == "rhel" or parsed_id == "redhat" or parsed_id == "ol"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_redhat
+    id.accent_rgb = 0xEE0000
+  elsif parsed_id == "slackware"
+    id.distro_id = "slackware"
+    id.label = "slackware"
+    id.icon_cp = icon_slackware
+    id.accent_rgb = 0x4B6B9B
+  elsif parsed_id == "mageia"
+    id.distro_id = "mageia"
+    id.label = "mageia"
+    id.icon_cp = icon_mageia
+    id.accent_rgb = 0x269BD5
+  elsif parsed_id == "freebsd"
+    id.distro_id = "freebsd"
+    id.label = "freebsd"
+    id.icon_cp = icon_freebsd
+    id.accent_rgb = 0xAB2B28
+  elsif parsed_id.len > 0
+    # Family fallback via ID_LIKE while preserving the user's actual distro label
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    if str.contains(parsed_like, "suse")
+      id.icon_cp = icon_opensuse
+      id.accent_rgb = 0x73BA25
+    elsif str.contains(parsed_like, "arch")
+      id.icon_cp = icon_arch
+      id.accent_rgb = 0x1793D1
+    elsif str.contains(parsed_like, "fedora")
+      id.icon_cp = icon_fedora
+      id.accent_rgb = 0x3C6EB4
+    elsif str.contains(parsed_like, "ubuntu")
+      id.icon_cp = icon_ubuntu
+      id.accent_rgb = 0xE95420
+    elsif str.contains(parsed_like, "debian")
+      id.icon_cp = icon_debian
+      id.accent_rgb = 0xD70A53
+    elsif str.contains(parsed_like, "rhel") or str.contains(parsed_like, "centos")
+      id.icon_cp = icon_redhat
+      id.accent_rgb = 0xEE0000
+    elsif str.contains(parsed_like, "alpine")
+      id.icon_cp = icon_alpine
+      id.accent_rgb = 0x0D597F
+    elsif str.contains(parsed_like, "gentoo")
+      id.icon_cp = icon_gentoo
+      id.accent_rgb = 0x54487A
+    elsif str.contains(parsed_like, "solus")
+      id.icon_cp = icon_solus
+      id.accent_rgb = 0x5294E2
+    elsif str.contains(parsed_like, "void")
+      id.icon_cp = icon_void
+      id.accent_rgb = 0x478061
+    elsif str.contains(parsed_like, "slackware")
+      id.icon_cp = icon_slackware
+      id.accent_rgb = 0x4B6B9B
+    end
   end
   id
+end
+
+def detect_os_identity() -> OsIdentity
+  os_n = env.os_name()
+  raw = ""
+  raw_opt = fs.read_file("/etc/os-release")
+  if raw_opt == nil
+    raw_opt = fs.read_file("/usr/lib/os-release")
+  end
+  if raw_opt != nil
+    raw = raw_opt
+  end
+  parse_os_release_identity(os_n, raw)
 end
 
 def shorten_path(full_path: String, home_dir: String) -> String

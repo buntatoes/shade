@@ -400,19 +400,28 @@ def ws_reap_dead(ws: Workspace) -> Bool
   changed
 end
 
-def ws_refresh_probes(ws: Workspace, home_dir: String) -> Void
+def ws_refresh_probes(ws: Workspace, home_dir: String) -> Bool
+  changed = false
   ti: Usize = 0
   while ti < ws.tabs.len
     t = ws.tabs[ti]
     pi: Usize = 0
     while pi < t.panes.len
       p = t.panes[pi]
+      old_cwd = p.probe.cwd_short
+      old_git = p.probe.git_branch
+      old_proc = p.probe.proc_name
+      old_proj = p.probe.project_badge
       fg_pid = ptymod.pty_fg_pid(p.pty)
       sp.refresh_pane_probe(p.probe, p.term.osc7_cwd, fg_pid, p.pty.child_pid, home_dir)
+      if p.probe.cwd_short != old_cwd or p.probe.git_branch != old_git or p.probe.proc_name != old_proc or p.probe.project_badge != old_proj
+        changed = true
+      end
       pi += 1
     end
     ti += 1
   end
+  changed
 end
 
 def ws_close_all(ws: Workspace) -> Void
