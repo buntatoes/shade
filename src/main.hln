@@ -8,11 +8,12 @@ import "std/env" as env
 import "std/str" as str
 import "std/time" as time
 import "hlwin/events" as ev
-import "hlwin/window" as win
 import "config" as cfgmod
+import "display" as disp
 import "font" as fnt
 import "pty" as ptymod
 import "render" as rnd
+import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
@@ -28,7 +29,7 @@ def print_help() -> Void
   puts("Options:")
   puts("  --config=<path>        Load custom Ghostty-style config file")
   puts("  --theme=<name>         Theme preset (auto, tokyo-night, catppuccin-mocha, gruvbox-dark, dracula, nord)")
-  puts("  --font-size=<px>       Initial font size in pixels (9..36)")
+  puts("  --font-size=<px>       Initial font size in pixels (8..40)")
   puts("  --shell=<path>         Shell executable override")
   puts("  --dir=<path>           Initial working directory")
   puts("  --title=<text>         Initial window title")
@@ -41,25 +42,37 @@ def print_help() -> Void
   puts("  -h, --help             Show this help")
 end
 
-def compute_pane_area(buf_w: I32, buf_h: I32, cell_h: I32, tab_count: Usize, bar_mode: I32, out_y: Ptr[I32], out_h: Ptr[I32]) -> Void
-  tab_h: I32 = 0
-  if tab_count > 1
-    tab_h = cell_h + 10
+def relayout_workspace(
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  fe: Ptr[fnt.TermFont],
+  buf_w: I32,
+  buf_h: I32,
+  scale_x120: I32
+) -> Void
+  ay: I32 = 0
+  ah: I32 = buf_h
+  scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
+  pad_x = scl.scale_px(cfg.padding_x, scale_x120)
+  pad_y = scl.scale_px(cfg.padding_y, scale_x120)
+  wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, pad_x, pad_y, scale_x120)
+end
+
+def apply_logical_font_size(
+  fe: Ptr[fnt.TermFont],
+  logical_px: Ptr[I32],
+  requested_px: I32,
+  scale_x120: I32
+) -> Void
+  lp = requested_px
+  if lp < 8
+    lp = 8
+  elsif lp > 40
+    lp = 40
   end
-  bar_h: I32 = 0
-  if bar_mode != cfgmod.bar_none
-    bar_h = cell_h + 10
-  end
-  if bar_mode == cfgmod.bar_top
-    out_y.* = tab_h + bar_h
-    out_h.* = buf_h - tab_h - bar_h
-  else
-    out_y.* = tab_h
-    out_h.* = buf_h - tab_h - bar_h
-  end
-  if out_h.* < 40
-    out_h.* = 40
-  end
+  logical_px.* = lp
+  phys_px = scl.scale_px(lp, scale_x120)
+  fnt.sf_apply_pixel_size(fe, phys_px)
 end
 
 def pty_write_esc(p: ptymod.Pty, suffix: String) -> Void
@@ -68,25 +81,103 @@ def pty_write_esc(p: ptymod.Pty, suffix: String) -> Void
   _ = ptymod.pty_write_str(p, suffix)
 end
 
-def handle_input(
-  w: Ptr[win.Window],
-  ws: wsmod.Workspace,
+def handle_wheel_scroll(
+  pane: wsmod.Pane,
   cfg: cfgmod.Config,
   fe: Ptr[fnt.TermFont],
-  inp: ev.WinInput,
-  buf_w: I32,
-  buf_h: I32
+  inp: disp.DispInput,
+  scale_x120: I32
 ) -> Bool
-  need_relayout = false
-  need_redraw = false
+  pad_x = scl.scale_px(cfg.padding_x, scale_x120)
+  pad_y = scl.scale_px(cfg.padding_y, scale_x120)
+  raw_cx = scl.scale_pixel_to_cell(inp.mouse_x, pane.rect_x + pad_x, fe.cell_w)
+  raw_cy = scl.scale_pixel_to_cell(inp.mouse_y, pane.rect_y + pad_y, fe.cell_h)
+  mcx = scl.scale_clamp_cell(raw_cx, pane.term.cols)
+  mcy = scl.scale_clamp_cell(raw_cy, pane.term.rows)
 
-  # Fullscreen toggle (F11)
-  if inp.f11_pressed
-    win.window_set_fullscreen(w, !win.window_is_fullscreen(w))
+  # Mode 1: Application mouse reporting (?1000h/?1002h/?1003h) unless Shift bypasses it
+  if pane.term.mouse_reporting and !inp.shift_down
+    notches = scl.scroll_accum_feed(&pane.mouse_wheel_accum, inp.scroll_v120_y, scl.wheel_notch_v120, inp.scroll_stop_y)
+    if notches == 0
+      return false
+    end
+    btn: I32 = 65 # wheel down
+    cnt = notches
+    if notches < 0
+      btn = 64 # wheel up
+      cnt = -notches
+    end
+    if cnt > 32
+      cnt = 32
+    end
+    seq = termmod.term_encode_mouse_event(pane.term, btn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+    i: I32 = 0
+    while i < cnt
+      _ = ptymod.pty_write_str(pane.pty, seq)
+      i += 1
+    end
     return true
   end
 
-  # Ctrl+Shift / Ctrl shortcuts
+  unit = scl.scroll_lines_unit_v120(cfg.scroll_lines)
+  steps = scl.scroll_accum_feed(&pane.scroll_accum, inp.scroll_v120_y, unit, inp.scroll_stop_y)
+  if steps == 0
+    return false
+  end
+
+  # Mode 2: Alternate screen without mouse reporting (e.g. less, man, git log)
+  if pane.term.in_alt_screen
+    if !pane.term.alt_scroll
+      return false
+    end
+    up = (steps < 0)
+    cnt = steps
+    if cnt < 0
+      cnt = -cnt
+    end
+    if cnt > 64
+      cnt = 64
+    end
+    seq = termmod.term_encode_alt_scroll(pane.term, up)
+    i: I32 = 0
+    while i < cnt
+      _ = ptymod.pty_write_str(pane.pty, seq)
+      i += 1
+    end
+    return true
+  end
+
+  # Mode 3: Primary screen scrollback.
+  # Negative v120 (wheel up) increases view_offset (+lines into history);
+  # positive v120 (wheel down) decreases view_offset (-lines toward live prompt).
+  before = pane.term.view_offset
+  termmod.term_scroll_view(pane.term, -steps)
+  pane.term.view_offset != before
+end
+
+def handle_input(
+  w: Ptr[disp.DispWindow],
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  fe: Ptr[fnt.TermFont],
+  logical_font_px: Ptr[I32],
+  inp: disp.DispInput,
+  buf_w: I32,
+  buf_h: I32,
+  scale_x120: I32
+) -> Bool
+  need_relayout = false
+  need_redraw = false
+  pad_x = scl.scale_px(cfg.padding_x, scale_x120)
+  pad_y = scl.scale_px(cfg.padding_y, scale_x120)
+
+  # Fullscreen toggle (F11)
+  if inp.f11_pressed
+    disp.disp_set_fullscreen(w, !disp.disp_is_fullscreen(w))
+    return true
+  end
+
+  # Ctrl+Shift shortcuts
   if inp.ctrl_down and inp.shift_down
     ck = inp.ctrl_key
     if ck == 84 or ck == 116 # Ctrl+Shift+T: new tab
@@ -95,7 +186,13 @@ def handle_input(
       if ap != nil
         cwd = ap.probe.cwd_full
       end
-      wsmod.ws_new_tab(ws, cwd, 80, 24, buf_w, buf_h, false)
+      ay: I32 = 0
+      ah: I32 = buf_h
+      scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len + 1, cfg.status_bar, &ay, &ah)
+      ic: I32 = 80
+      ir: I32 = 24
+      scl.scale_compute_grid(buf_w, ah, pad_x, pad_y, fe.cell_w, fe.cell_h, &ic, &ir)
+      wsmod.ws_new_tab(ws, cwd, ic, ir, buf_w, ah, false)
       need_relayout = true
       need_redraw = true
     elsif ck == 87 or ck == 119 # Ctrl+Shift+W: close pane/tab
@@ -105,14 +202,14 @@ def handle_input(
     elsif ck == 68 or ck == 100 # Ctrl+Shift+D: split right
       ay: I32 = 0
       ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_split_active(ws, wsmod.split_horizontal, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
+      wsmod.ws_split_active(ws, wsmod.split_horizontal, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, pad_x, pad_y, scale_x120)
       need_redraw = true
     elsif ck == 69 or ck == 101 # Ctrl+Shift+E: split down
       ay: I32 = 0
       ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_split_active(ws, wsmod.split_vertical, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
+      wsmod.ws_split_active(ws, wsmod.split_vertical, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, pad_x, pad_y, scale_x120)
       need_redraw = true
     elsif ck == 90 or ck == 122 # Ctrl+Shift+Z: zoom/unzoom active pane
       at_opt = wsmod.ws_active_tab(ws)
@@ -128,7 +225,7 @@ def handle_input(
         ap: wsmod.Pane = ap_opt
         txt = termmod.term_selected_text(ap.term)
         if txt.len > 0
-          _ = win.window_set_clipboard(w, txt)
+          _ = disp.disp_set_clipboard(w, txt)
         end
       end
       return true
@@ -136,7 +233,7 @@ def handle_input(
       ap_opt = wsmod.ws_active_pane(ws)
       if ap_opt != nil
         ap: wsmod.Pane = ap_opt
-        clip = win.window_get_clipboard(w)
+        clip = disp.disp_get_clipboard(w)
         if clip.len > 0
           if ap.term.bracketed_paste
             pty_write_esc(ap.pty, "[200~")
@@ -145,10 +242,11 @@ def handle_input(
           else
             _ = ptymod.pty_write_str(ap.pty, clip)
           end
+          ap.term.view_offset = 0
         end
       end
       return true
-    elsif ck == 44 # Ctrl+Shift+,: reload config & theme
+    elsif ck == 44 or ck == 60 # Ctrl+Shift+,: reload config & theme
       reloaded = cfgmod.load_config(cfg.config_path)
       cfg.bg = reloaded.bg
       cfg.fg = reloaded.fg
@@ -164,6 +262,7 @@ def handle_input(
       cfg.cursor_style = reloaded.cursor_style
       cfg.cursor_blink = reloaded.cursor_blink
       cfg.status_bar = reloaded.status_bar
+      cfg.scroll_lines = reloaded.scroll_lines
       cfg.widget_position = reloaded.widget_position
       cfg.widget_cpu = reloaded.widget_cpu
       cfg.widget_ram = reloaded.widget_ram
@@ -172,9 +271,17 @@ def handle_input(
       cfg.widget_sparkline = reloaded.widget_sparkline
       need_relayout = true
       need_redraw = true
-    elsif ck == 72 or ck == 104 # Ctrl+Shift+H: cycle widget position (prompt -> both -> bar -> none)
+    elsif ck == 72 or ck == 104 # Ctrl+Shift+H: cycle widget position
       cfg.widget_position = (cfg.widget_position + 1) % 4
       need_redraw = true
+    elsif ck == 43 or ck == 61 # Ctrl+Shift++: zoom in
+      apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      return true
+    elsif ck == 45 or ck == 95 # Ctrl+Shift+-: zoom out
+      apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      return true
     end
 
     if inp.key_left or inp.key_up
@@ -198,17 +305,14 @@ def handle_input(
     end
 
     if need_relayout
-      ay: I32 = 0
-      ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
     end
     if need_redraw
       return true
     end
   end
 
-  # Font size zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+  # Font size zoom & tab cycle: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+Tab
   if inp.ctrl_down and !inp.shift_down
     if inp.key_tab and ws.tabs.len > 1
       ws.active_tab = (ws.active_tab + 1) % ws.tabs.len.to_i32
@@ -216,25 +320,16 @@ def handle_input(
     end
     ck = inp.ctrl_key
     if ck == 61 or ck == 43 # '=' / '+'
-      fnt.sf_apply_pixel_size(fe, fe.px_size + 1)
-      ay: I32 = 0
-      ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
       return true
     elsif ck == 45 # '-'
-      fnt.sf_apply_pixel_size(fe, fe.px_size - 1)
-      ay: I32 = 0
-      ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
       return true
     elsif ck == 48 # '0'
-      fnt.sf_apply_pixel_size(fe, cfg.font_size)
-      ay: I32 = 0
-      ah: I32 = buf_h
-      compute_pane_area(buf_w, buf_h, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-      wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, cfg.padding_x, cfg.padding_y)
+      apply_logical_font_size(fe, logical_font_px, cfg.font_size, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
       return true
     end
   end
@@ -257,14 +352,45 @@ def handle_input(
   end
   ap: wsmod.Pane = ap_opt
 
-  # Mouse click focus / selection + scrollback wheel
-  if inp.scroll_y != 0
-    termmod.term_scroll_view(ap.term, inp.scroll_y * 3)
-    need_redraw = true
+  # Keyboard scrollback: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End
+  if inp.shift_down and !inp.ctrl_down and !inp.alt_down and !ap.term.in_alt_screen
+    if inp.key_page_up
+      page = ap.term.rows - 1
+      if page < 1
+        page = 1
+      end
+      termmod.term_scroll_view(ap.term, page)
+      return true
+    elsif inp.key_page_down
+      page = ap.term.rows - 1
+      if page < 1
+        page = 1
+      end
+      termmod.term_scroll_view(ap.term, -page)
+      return true
+    elsif inp.key_home
+      termmod.term_scroll_to_top(ap.term)
+      return true
+    elsif inp.key_end
+      termmod.term_scroll_to_bottom(ap.term)
+      return true
+    end
   end
 
-  if inp.mouse_pressed
-    # Focus clicked pane if in multi-pane split
+  # Mouse wheel / touchpad scroll (routed to hovered pane in multi-pane splits)
+  if inp.scroll_v120_y != 0 or inp.scroll_stop_y
+    target = ap
+    hp_opt = wsmod.ws_pane_at_point(ws, inp.mouse_x, inp.mouse_y)
+    if hp_opt != nil
+      target = hp_opt
+    end
+    if handle_wheel_scroll(target, cfg, fe, inp, scale_x120)
+      need_redraw = true
+    end
+  end
+
+  # Focus clicked pane in multi-pane split
+  if inp.mouse_pressed or inp.middle_pressed or inp.right_pressed
     at_opt = wsmod.ws_active_tab(ws)
     if at_opt != nil
       at: wsmod.Tab = at_opt
@@ -273,47 +399,96 @@ def handle_input(
         while pi < at.panes.len.to_i32
           p = at.panes[pi.to_usize]
           if inp.mouse_x >= p.rect_x and inp.mouse_x < p.rect_x + p.rect_w and inp.mouse_y >= p.rect_y and inp.mouse_y < p.rect_y + p.rect_h
-            at.active_idx = pi
+            if at.active_idx != pi
+              at.active_idx = pi
+              need_redraw = true
+            end
             ap = p
-            need_redraw = true
             break
           end
           pi += 1
         end
       end
     end
-    cx = (inp.mouse_x - ap.rect_x - cfg.padding_x) / fe.cell_w
-    cy = (inp.mouse_y - ap.rect_y - cfg.padding_y) / fe.cell_h
-    if cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
-      ap.term.sel_start_x = cx
-      ap.term.sel_start_y = cy
-      ap.term.sel_end_x = cx
-      ap.term.sel_end_y = cy
-      ap.term.sel_dragging = true
-      ap.term.sel_active = false
-      need_redraw = true
+  end
+
+  # Mouse button / drag handling: forward to PTY if mouse_reporting active (unless Shift held)
+  if ap.term.mouse_reporting and !inp.shift_down
+    raw_cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
+    raw_cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
+    mcx = scl.scale_clamp_cell(raw_cx, ap.term.cols)
+    mcy = scl.scale_clamp_cell(raw_cy, ap.term.rows)
+    if inp.mouse_pressed
+      seq = termmod.term_encode_mouse_event(ap.term, 0, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
+      ap.last_mouse_cell_x = mcx
+      ap.last_mouse_cell_y = mcy
+    elsif inp.mouse_released
+      seq = termmod.term_encode_mouse_event(ap.term, 0, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
     end
-  elsif inp.mouse_down and ap.term.sel_dragging
-    cx = (inp.mouse_x - ap.rect_x - cfg.padding_x) / fe.cell_w
-    cy = (inp.mouse_y - ap.rect_y - cfg.padding_y) / fe.cell_h
-    if cx < 0
-      cx = 0
-    elsif cx >= ap.term.cols
-      cx = ap.term.cols - 1
+    if inp.middle_pressed
+      seq = termmod.term_encode_mouse_event(ap.term, 1, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
+      ap.last_mouse_cell_x = mcx
+      ap.last_mouse_cell_y = mcy
+    elsif inp.middle_released
+      seq = termmod.term_encode_mouse_event(ap.term, 1, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
     end
-    if cy < 0
-      cy = 0
-    elsif cy >= ap.term.rows
-      cy = ap.term.rows - 1
+    if inp.right_pressed
+      seq = termmod.term_encode_mouse_event(ap.term, 2, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
+      ap.last_mouse_cell_x = mcx
+      ap.last_mouse_cell_y = mcy
+    elsif inp.right_released
+      seq = termmod.term_encode_mouse_event(ap.term, 2, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      _ = ptymod.pty_write_str(ap.pty, seq)
     end
-    if cx != ap.term.sel_end_x or cy != ap.term.sel_end_y
-      ap.term.sel_end_x = cx
-      ap.term.sel_end_y = cy
-      ap.term.sel_active = true
-      need_redraw = true
+    if ap.term.mouse_motion and inp.mouse_moved and (inp.mouse_down or inp.middle_down or inp.right_down)
+      if mcx != ap.last_mouse_cell_x or mcy != ap.last_mouse_cell_y
+        mbtn: I32 = 32
+        if inp.middle_down
+          mbtn = 33
+        elsif inp.right_down
+          mbtn = 34
+        end
+        seq = termmod.term_encode_mouse_event(ap.term, mbtn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+        _ = ptymod.pty_write_str(ap.pty, seq)
+        ap.last_mouse_cell_x = mcx
+        ap.last_mouse_cell_y = mcy
+      end
     end
-  elsif inp.mouse_released and ap.term.sel_dragging
-    ap.term.sel_dragging = false
+  else
+    # Local text selection in physical pixel coordinates
+    if inp.mouse_pressed
+      cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
+      cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
+      if cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
+        ap.term.sel_start_x = cx
+        ap.term.sel_start_y = cy
+        ap.term.sel_end_x = cx
+        ap.term.sel_end_y = cy
+        ap.term.sel_dragging = true
+        ap.term.sel_active = false
+        need_redraw = true
+      elsif ap.term.sel_active
+        ap.term.sel_active = false
+        ap.term.sel_dragging = false
+        need_redraw = true
+      end
+    elsif inp.mouse_down and ap.term.sel_dragging
+      cx = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w), ap.term.cols)
+      cy = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h), ap.term.rows)
+      if cx != ap.term.sel_end_x or cy != ap.term.sel_end_y
+        ap.term.sel_end_x = cx
+        ap.term.sel_end_y = cy
+        ap.term.sel_active = true
+        need_redraw = true
+      end
+    elsif inp.mouse_released and ap.term.sel_dragging
+      ap.term.sel_dragging = false
+    end
   end
 
   # Forward keyboard input to active pane's PTY
@@ -321,18 +496,29 @@ def handle_input(
   if inp.ctrl_down and inp.ctrl_key != 0
     ck = inp.ctrl_key
     code: U8 = 0
+    send_nul = false
     if ck >= 97 and ck <= 122
       code = (ck - 96).to_u8
     elsif ck >= 65 and ck <= 90
       code = (ck - 64).to_u8
-    elsif ck == 91
+    elsif ck == 91 # Ctrl+[
       code = 27
-    elsif ck == 92
+    elsif ck == 92 # Ctrl+\
       code = 28
-    elsif ck == 93
+    elsif ck == 93 # Ctrl+]
       code = 29
+    elsif ck == 94 or ck == 54 # Ctrl+^ / Ctrl+6
+      code = 30
+    elsif ck == 95 or ck == 47 # Ctrl+_ / Ctrl+/
+      code = 31
+    elsif ck == 32 or ck == 50 or ck == 64 # Ctrl+Space / Ctrl+@
+      send_nul = true
     end
-    if code != 0
+    if send_nul
+      nul: U8 = 0
+      _ = ptymod.pty_write_bytes(ap.pty, &nul, 1)
+      sent_key = true
+    elsif code != 0
       _ = ptymod.pty_write_bytes(ap.pty, &code, 1)
       sent_key = true
     end
@@ -366,6 +552,26 @@ def handle_input(
   end
   if inp.key_delete
     pty_write_esc(ap.pty, "[3~")
+    sent_key = true
+  end
+  if inp.key_insert
+    pty_write_esc(ap.pty, "[2~")
+    sent_key = true
+  end
+  if inp.key_page_up
+    if inp.shift_down
+      pty_write_esc(ap.pty, "[5;2~")
+    else
+      pty_write_esc(ap.pty, "[5~")
+    end
+    sent_key = true
+  end
+  if inp.key_page_down
+    if inp.shift_down
+      pty_write_esc(ap.pty, "[6;2~")
+    else
+      pty_write_esc(ap.pty, "[6~")
+    end
     sent_key = true
   end
   if inp.key_tab
@@ -415,17 +621,30 @@ def handle_input(
     sent_key = true
   end
   if inp.key_home
-    pty_write_esc(ap.pty, "[H")
+    if inp.shift_down
+      pty_write_esc(ap.pty, "[1;2H")
+    elsif ap.term.app_cursor_keys
+      pty_write_esc(ap.pty, "OH")
+    else
+      pty_write_esc(ap.pty, "[H")
+    end
     sent_key = true
   end
   if inp.key_end
-    pty_write_esc(ap.pty, "[F")
+    if inp.shift_down
+      pty_write_esc(ap.pty, "[1;2F")
+    elsif ap.term.app_cursor_keys
+      pty_write_esc(ap.pty, "OF")
+    else
+      pty_write_esc(ap.pty, "[F")
+    end
     sent_key = true
   end
 
   if sent_key
     ap.term.view_offset = 0
     ap.term.sel_active = false
+    ap.term.sel_dragging = false
     need_redraw = true
   end
   need_redraw
@@ -444,7 +663,6 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
   ws = wsmod.Workspace.new("/bin/sh", "printf '\\033[1;36mshade-ok\\033[0m\\n'; exit 0", cfg.scrollback_limit, os_id, cfg)
   wsmod.ws_new_tab(ws, "", 80, 24, 960, 600, true)
 
-  # Poll PTY briefly for output
   i: I32 = 0
   while i < 40
     _ = wsmod.ws_poll_io(ws)
@@ -455,13 +673,9 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
   home = env.get("HOME") ?? ""
   wsmod.ws_refresh_probes(ws, home)
 
-  # Render into an offscreen pixel buffer to verify zero-crash rendering
   bw: I32 = 960
   bh: I32 = 600
-  ay: I32 = 0
-  ah: I32 = bh
-  compute_pane_area(bw, bh, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-  wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, bw, ah, cfg.padding_x, cfg.padding_y)
+  relayout_workspace(ws, cfg, &fe, bw, bh, scl.scale_base)
 
   px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
   if px_opt == nil
@@ -470,9 +684,8 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
     return 1
   end
   pixels = bitcast[Ptr[U32]](px_opt)
-  rnd.render_frame(&fe, pixels, bw, bh, ws, cfg, os_id, tel, true)
+  rnd.render_frame(&fe, pixels, bw, bh, ws, cfg, os_id, tel, true, scl.scale_base, cfg.font_size)
 
-  # Verify non-uniform pixels were drawn (status bar + text + prompt HUD)
   first_px = pixels[0]
   diff_count: I32 = 0
   pi: I32 = 0
@@ -501,6 +714,7 @@ def main() -> I32
   shell_override = ""
   init_dir = ""
   init_title = "shade"
+  app_id = "shade"
   cmd_arg = ""
   backend_name = "auto"
   bar_override = ""
@@ -529,14 +743,17 @@ def main() -> I32
     elsif str.starts_with(a, "--title=")
       init_title = a.slice(8, a.len).to_string
     elsif str.starts_with(a, "--app-id=")
-      # Accepted for xdg-terminal-exec / compositor app-id compatibility
+      aid = a.slice(9, a.len).to_string
+      if aid.len > 0
+        app_id = aid
+      end
     elsif str.starts_with(a, "--backend=")
       backend_name = a.slice(10, a.len).to_string
     elsif str.starts_with(a, "--status-bar=")
       bar_override = a.slice(13, a.len).to_string
     elsif str.starts_with(a, "--font-size=")
       n_opt = str.parse_i64(a.slice(12, a.len).to_string)
-      if n_opt != nil and n_opt >= 9 and n_opt <= 36
+      if n_opt != nil and n_opt >= 8 and n_opt <= 40
         font_override = n_opt.to_i32
       end
     elsif (a == "-e" or a == "--") and i + 1 < args.len
@@ -576,54 +793,83 @@ def main() -> I32
   time.sleep_ms(30)
   telmod.telemetry_refresh(tel)
   telmod.telemetry_write_env(tel)
-  fe = fnt.TermFont.zero()
-  _ = fnt.term_font_init(&fe, cfg.font_family, cfg.font_size)
 
-  w = win.window_empty()
-  req_backend = win.parse_backend_name(backend_name)
-  if !win.window_open(&w, init_title.cstr, 1180, 740, req_backend)
+  # Open display first so compositor tiling dimensions and HiDPI scale are known before PTY spawn
+  w = disp.disp_empty()
+  req_backend = disp.disp_parse_backend(backend_name)
+  if !disp.disp_open(&w, init_title.cstr, app_id.cstr, 1180, 740, req_backend, time.now_ms())
     puts("shade: unable to open display window (set WAYLAND_DISPLAY or DISPLAY)")
-    fnt.term_font_close(&fe)
     return 1
   end
-  win.window_set_cursor(&w, ev.CursorShape.text)
+  disp.disp_set_cursor(&w, ev.CursorShape.text)
+
+  init_pb = disp.disp_pixel_buffer(&w)
+  cur_scale = scl.scale_clamp_x120(init_pb.scale_x120)
+  logical_font_px = cfg.font_size
+  fe = fnt.TermFont.zero()
+  _ = fnt.term_font_init(&fe, cfg.font_family, scl.scale_px(logical_font_px, cur_scale))
+
+  init_w = init_pb.width
+  init_h = init_pb.height
+  if init_w <= 0
+    init_w = scl.scale_logical_to_phys_dim(1180, cur_scale)
+  end
+  if init_h <= 0
+    init_h = scl.scale_logical_to_phys_dim(740, cur_scale)
+  end
+  init_ay: I32 = 0
+  init_ah: I32 = init_h
+  scl.scale_compute_pane_area(init_w, init_h, fe.cell_h, cur_scale, 1, cfg.status_bar, &init_ay, &init_ah)
+  init_px = scl.scale_px(cfg.padding_x, cur_scale)
+  init_py = scl.scale_px(cfg.padding_y, cur_scale)
+  init_cols: I32 = 80
+  init_rows: I32 = 24
+  scl.scale_compute_grid(init_w, init_ah, init_px, init_py, fe.cell_w, fe.cell_h, &init_cols, &init_rows)
 
   home = env.get("HOME") ?? ""
   ws = wsmod.Workspace.new(cfg.shell, cmd_arg, cfg.scrollback_limit, os_id, cfg)
-  wsmod.ws_new_tab(ws, init_dir, 120, 36, 1180, 740, true)
+  wsmod.ws_new_tab(ws, init_dir, init_cols, init_rows, init_w, init_ah, true)
+  relayout_workspace(ws, cfg, &fe, init_w, init_h, cur_scale)
   wsmod.ws_refresh_probes(ws, home)
 
-  last_w: I32 = 0
-  last_h: I32 = 0
+  last_w = init_w
+  last_h = init_h
+  last_scale = cur_scale
+  last_title = init_title
   needs_draw = true
   last_blink_ms = time.now_ms()
   last_probe_ms = time.now_ms()
   last_tel_ms = time.now_ms()
   blink_on = true
 
-  while !win.window_is_closed(&w)
-    win.window_begin_frame_input(&w)
-    _ = win.window_pump_events(&w, 8)
-    if win.window_is_closed(&w)
+  while !disp.disp_is_closed(&w)
+    disp.disp_begin_frame_input(&w)
+    _ = disp.disp_pump_events(&w, 8, time.now_ms())
+    if disp.disp_is_closed(&w)
       break
     end
 
-    pb = win.window_pixel_buffer(&w)
+    pb = disp.disp_pixel_buffer(&w)
     px_opt = pb.pixels
     if px_opt != nil and pb.width > 0 and pb.height > 0
       px_ptr: Ptr[U32] = px_opt
-      if pb.width != last_w or pb.height != last_h
+      pb_scale = scl.scale_clamp_x120(pb.scale_x120)
+      if pb_scale != last_scale
+        last_scale = pb_scale
+        fnt.sf_apply_pixel_size(&fe, scl.scale_px(logical_font_px, pb_scale))
         last_w = pb.width
         last_h = pb.height
-        ay: I32 = 0
-        ah: I32 = pb.height
-        compute_pane_area(pb.width, pb.height, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-        wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, pb.width, ah, cfg.padding_x, cfg.padding_y)
+        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
+        needs_draw = true
+      elsif pb.width != last_w or pb.height != last_h
+        last_w = pb.width
+        last_h = pb.height
+        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
         needs_draw = true
       end
 
-      inp = win.window_input(&w)
-      if handle_input(&w, ws, cfg, &fe, inp, pb.width, pb.height)
+      inp = disp.disp_input(&w)
+      if handle_input(&w, ws, cfg, &fe, &logical_font_px, inp, pb.width, pb.height, pb_scale)
         needs_draw = true
         blink_on = true
         last_blink_ms = time.now_ms()
@@ -633,14 +879,20 @@ def main() -> I32
         needs_draw = true
       end
 
+      ap_title_opt = wsmod.ws_active_pane(ws)
+      if ap_title_opt != nil
+        ap_t: wsmod.Pane = ap_title_opt
+        if ap_t.term.title.len > 0 and ap_t.term.title != last_title
+          last_title = ap_t.term.title
+          disp.disp_set_title(&w, last_title)
+        end
+      end
+
       if wsmod.ws_reap_dead(ws)
         if ws.tabs.len == 0
           break
         end
-        ay: I32 = 0
-        ah: I32 = pb.height
-        compute_pane_area(pb.width, pb.height, fe.cell_h, ws.tabs.len, cfg.status_bar, &ay, &ah)
-        wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, pb.width, ah, cfg.padding_x, cfg.padding_y)
+        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
         needs_draw = true
       end
 
@@ -664,16 +916,16 @@ def main() -> I32
         needs_draw = true
       end
 
-      if needs_draw or win.window_needs_redraw(&w)
-        rnd.render_frame(&fe, px_ptr, pb.width, pb.height, ws, cfg, os_id, tel, blink_on)
-        _ = win.window_present(&w)
+      if needs_draw or disp.disp_needs_redraw(&w)
+        rnd.render_frame(&fe, px_ptr, pb.width, pb.height, ws, cfg, os_id, tel, blink_on, pb_scale, logical_font_px)
+        _ = disp.disp_present(&w)
         needs_draw = false
       end
     end
   end
 
   wsmod.ws_close_all(ws)
-  win.window_close(&w)
+  disp.disp_close(&w)
   fnt.term_font_close(&fe)
   0
 end

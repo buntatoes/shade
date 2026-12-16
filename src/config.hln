@@ -28,6 +28,7 @@ class Config
   padding_x: I32
   padding_y: I32
   scrollback_limit: I32
+  scroll_lines: I32
   cursor_style: I32
   cursor_blink: Bool
   status_bar: I32
@@ -60,6 +61,7 @@ class Config
     @padding_x = 10
     @padding_y = 8
     @scrollback_limit = 10000
+    @scroll_lines = 3
     @cursor_style = cursor_block
     @cursor_blink = true
     @status_bar = bar_bottom
@@ -390,6 +392,11 @@ def apply_config_text(cfg: Config, text: String) -> Void
       n_opt = str.parse_i64(v)
       if n_opt != nil and n_opt >= 0 and n_opt <= 200000
         cfg.scrollback_limit = n_opt.to_i32
+      end
+    elsif k == "scroll-lines" or k == "mouse-scroll-multiplier"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 1 and n_opt <= 20
+        cfg.scroll_lines = n_opt.to_i32
       end
     elsif k == "cursor-style"
       low = str.to_lower(v)

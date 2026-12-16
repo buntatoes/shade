@@ -2,11 +2,14 @@
 # Copyright (c) 2026 buntatoes
 #
 # Unit and integration tests for shade: VT100/ANSI/truecolor/UTF-8/OSC 7/133,
-# scrollback, Ghostty config parsing, OS/CWD/git probe, and PTY execution.
+# scrollback bounds, wheel accumulation, alt-screen/mouse forwarding, HiDPI
+# physical-vs-logical scaling, Ghostty config parsing, OS/CWD/git probe, telemetry.
 
 import "std/test" as test
 import "config" as cfgmod
+import "font" as fnt
 import "pty" as ptymod
+import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
@@ -73,11 +76,222 @@ def test_scrollback_and_selection() -> Void
   test.assert_eq_str(termmod.term_selected_text(t), "line1", "selection extraction")
 end
 
+def test_scrollback_bounds_pinning_and_resize() -> Void
+  t = termmod.Terminal.new(20, 3, 50)
+  termmod.term_feed_str(t, "L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6")
+  # 3 rows visible (L4, L5, L6), 3 lines in scrollback (L1, L2, L3)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 3, "exact scrollback count")
+
+  # Cannot scroll below 0
+  termmod.term_scroll_view(t, -10)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "clamped at bottom 0")
+
+  # Cannot overscroll past scrollback length into blank lines
+  termmod.term_scroll_view(t, 999)
+  test.assert_eq_i64(t.view_offset.to_i64, 3, "clamped to scrollback.len")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[1].cp.to_i64, 49, "top row is L1")
+
+  # Pinning while scrolled up: new live output keeps viewport on L1
+  termmod.term_feed_str(t, "\r\nL7")
+  test.assert_eq_i64(t.scrollback.len.to_i64, 4, "scrollback grew to 4")
+  test.assert_eq_i64(t.view_offset.to_i64, 4, "view_offset pinned to L1")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[1].cp.to_i64, 49, "still viewing L1")
+
+  # Selection stays anchored to same text while scrolling
+  t.sel_start_x = 0
+  t.sel_start_y = 1
+  t.sel_end_x = 1
+  t.sel_end_y = 1
+  t.sel_active = true
+  test.assert_eq_str(termmod.term_selected_text(t), "L2", "initial selection L2")
+  termmod.term_scroll_view(t, -2)
+  test.assert_eq_i64(t.view_offset.to_i64, 2, "scrolled down 2 lines")
+  test.assert_eq_str(termmod.term_selected_text(t), "L2", "selection stayed on L2 after scroll")
+
+  # Jump to top / bottom helpers
+  termmod.term_scroll_to_top(t)
+  test.assert_eq_i64(t.view_offset.to_i64, 4, "scroll to top")
+  termmod.term_scroll_to_bottom(t)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "scroll to bottom")
+
+  # Resize shrink pushes top screen line into scrollback and preserves bottom prompt L7
+  termmod.term_resize(t, 20, 2)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 5, "shrink pushed top line to scrollback")
+  test.assert_eq_i64(termmod.term_visible_row(t, 1)[1].cp.to_i64, 55, "bottom row preserved L7")
+
+  # Resize grow pulls line back from scrollback cleanly
+  termmod.term_resize(t, 20, 4)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 3, "grow restored 2 lines from scrollback")
+  test.assert_eq_i64(termmod.term_visible_row(t, 3)[1].cp.to_i64, 55, "L7 shifted to row 3")
+
+  # CSI 2 J preserves visible content to scrollback; CSI 3 J clears scrollback
+  feed_esc(t, "[2J")
+  test.assert(t.scrollback.len >= 7, "CSI 2 J preserved screen lines in scrollback")
+  feed_esc(t, "[3J")
+  test.assert_eq_i64(t.scrollback.len.to_i64, 0, "CSI 3 J cleared scrollback")
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "CSI 3 J reset view_offset")
+end
+
+def test_wheel_delta_accumulation() -> Void
+  # Standard notched wheel: 120 units = 3 lines (unit = 40)
+  unit = scl.scroll_lines_unit_v120(3)
+  test.assert_eq_i64(unit.to_i64, 40, "3 lines/notch => 40 v120/line")
+  acc = scl.scroll_accum_zero()
+
+  # Wheel UP (-120) -> -3 steps -> caller applies -steps (+3 lines into scrollback)
+  s_up = scl.scroll_accum_feed(&acc, -120, unit, false)
+  test.assert_eq_i64(s_up.to_i64, -3, "standard notch up")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "no remainder after full notch")
+
+  # Wheel DOWN (+120) -> +3 steps -> caller applies -steps (-3 lines toward bottom)
+  s_dn = scl.scroll_accum_feed(&acc, 120, unit, false)
+  test.assert_eq_i64(s_dn.to_i64, 3, "standard notch down")
+
+  # High-resolution wheel: 8 micro-steps of -15 accumulate to exact -3 lines
+  tot: I32 = 0
+  i: I32 = 0
+  while i < 8
+    tot += scl.scroll_accum_feed(&acc, -15, unit, false)
+    i += 1
+  end
+  test.assert_eq_i64(tot.to_i64, -3, "8x(-15) hi-res steps = -3 lines")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "hi-res remainder 0 after 120")
+
+  # Direction reversal resets opposite-sign remainder cleanly
+  _ = scl.scroll_accum_feed(&acc, -30, unit, false)
+  test.assert_eq_i64(acc.rem.to_i64, -30, "partial negative remainder")
+  rev = scl.scroll_accum_feed(&acc, 40, unit, false)
+  test.assert_eq_i64(rev.to_i64, 1, "immediate step on direction reversal")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "remainder cleared on reversal")
+
+  # axis_stop resets fractional remainder
+  _ = scl.scroll_accum_feed(&acc, -25, unit, false)
+  _ = scl.scroll_accum_feed(&acc, 0, unit, true)
+  test.assert_eq_i64(acc.rem.to_i64, 0, "axis_stop clears remainder")
+
+  # Continuous Wayland 24.8 fixed-point conversion (15.0px = 3840 fixed = 120 v120)
+  frem: I32 = 0
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -3840).to_i64, -120, "-15.0px => -120 v120")
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -16).to_i64, 0, "sub-unit fixed held in rem")
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -16).to_i64, -1, "two -16 fixed => -1 v120")
+
+  # Mouse-reporting notch unit (120): 8x(-15) yields exactly 1 notch (-1)
+  macc = scl.scroll_accum_zero()
+  mtot: I32 = 0
+  mi: I32 = 0
+  while mi < 8
+    mtot += scl.scroll_accum_feed(&macc, -15, scl.wheel_notch_v120, false)
+    mi += 1
+  end
+  test.assert_eq_i64(mtot.to_i64, -1, "8x(-15) => 1 mouse-reporting notch")
+end
+
+def test_alt_screen_and_mouse_scroll_behavior() -> Void
+  t = termmod.Terminal.new(40, 10, 50)
+  termmod.term_feed_str(t, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl")
+  test.assert(t.scrollback.len >= 2, "primary has scrollback")
+  test.assert(t.alt_scroll, "alt_scroll enabled by default")
+
+  # Enter alt screen: scrollback view_offset must stay 0
+  feed_esc(t, "[?1049h")
+  termmod.term_scroll_view(t, 5)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "alt screen blocks view_offset scrollback")
+
+  # Alt-scroll key sequences respect normal vs application cursor keys
+  up_norm = termmod.term_encode_alt_scroll(t, true)
+  dn_norm = termmod.term_encode_alt_scroll(t, false)
+  test.assert_eq_i64(up_norm.len.to_i64, 3, "CSI up length")
+  test.assert_eq_i64(up_norm[1].to_i64, 91, "CSI '['")
+  test.assert_eq_i64(up_norm[2].to_i64, 65, "CSI 'A'")
+  test.assert_eq_i64(dn_norm[2].to_i64, 66, "CSI 'B'")
+
+  feed_esc(t, "[?1h")
+  up_app = termmod.term_encode_alt_scroll(t, true)
+  test.assert_eq_i64(up_app[1].to_i64, 79, "SS3 'O' in app cursor mode")
+  test.assert_eq_i64(up_app[2].to_i64, 65, "SS3 'A'")
+
+  # DEC private mode ?1007 toggles alt_scroll
+  feed_esc(t, "[?1007l")
+  test.assert(!t.alt_scroll, "?1007l disables alt_scroll")
+  feed_esc(t, "[?1007h")
+  test.assert(t.alt_scroll, "?1007h enables alt_scroll")
+
+  # SGR mouse reporting (?1000h + ?1006h) encodes wheel up/down and release
+  feed_esc(t, "[?1000;1006h")
+  test.assert(t.mouse_reporting, "mouse reporting enabled")
+  test.assert(t.mouse_sgr, "SGR mouse enabled")
+  sgr_up = termmod.term_encode_mouse_event(t, 64, 4, 2, true, false, false, false)
+  test.assert_eq_str(sgr_up.slice(1, sgr_up.len).to_string, "[<64;5;3M", "SGR wheel up")
+  sgr_dn = termmod.term_encode_mouse_event(t, 65, 99, 99, true, false, false, false)
+  test.assert_eq_str(sgr_dn.slice(1, sgr_dn.len).to_string, "[<65;40;10M", "SGR wheel down clamped")
+  sgr_rel = termmod.term_encode_mouse_event(t, 0, 0, 0, false, false, false, false)
+  test.assert_eq_str(sgr_rel.slice(1, sgr_rel.len).to_string, "[<0;1;1m", "SGR left release")
+
+  # X10 fallback encoding when ?1006l
+  feed_esc(t, "[?1006l")
+  x10_up = termmod.term_encode_mouse_event(t, 64, 4, 2, true, false, false, false)
+  test.assert_eq_i64(x10_up.len.to_i64, 6, "X10 sequence length")
+  test.assert_eq_i64(x10_up[3].to_i64, 96, "X10 wheel up button byte")
+  test.assert_eq_i64(x10_up[4].to_i64, 37, "X10 col byte 32+5")
+  test.assert_eq_i64(x10_up[5].to_i64, 35, "X10 row byte 32+3")
+end
+
+def test_hidpi_scaling_and_grid_math() -> Void
+  # 4K 2x (scale_x120 = 240) and 1080p 1x (scale_x120 = 120) and fractional 1.5x (180) / 1.25x (150)
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1920, 240).to_i64, 3840, "4K width at 2x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1080, 240).to_i64, 2160, "4K height at 2x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1920, 120).to_i64, 1920, "1080p width at 1x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1000, 180).to_i64, 1500, "fractional 1.5x width")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1000, 150).to_i64, 1250, "fractional 1.25x width")
+  test.assert_eq_i64(scl.scale_int_factor(120).to_i64, 1, "int scale 1x")
+  test.assert_eq_i64(scl.scale_int_factor(180).to_i64, 2, "int scale 1.5x -> 2")
+  test.assert_eq_i64(scl.scale_int_factor(240).to_i64, 2, "int scale 2x")
+
+  # Wayland 24.8 fixed-point surface coords -> physical pixels
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25728, 240).to_i64, 201, "100.5 logical @2x => 201px")
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25600, 180).to_i64, 150, "100.0 logical @1.5x => 150px")
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25600, 120).to_i64, 100, "100.0 logical @1x => 100px")
+
+  # Pixel-to-cell hit-testing handles negative margin without truncating to 0
+  test.assert_eq_i64(scl.scale_pixel_to_cell(17, 20, 18).to_i64, -1, "left padding margin => -1")
+  test.assert_eq_i64(scl.scale_pixel_to_cell(20, 20, 18).to_i64, 0, "origin => cell 0")
+  test.assert_eq_i64(scl.scale_pixel_to_cell(115, 20, 18).to_i64, 5, "offset 95 / 18 => cell 5")
+
+  # Mixed-DPI parity: tiled half-screen logical 940x1020 yields identical cols/rows on 1x and 2x
+  ay1: I32 = 0
+  ah1: I32 = 0
+  scl.scale_compute_pane_area(940, 1020, 21, 120, 1, cfgmod.bar_bottom, &ay1, &ah1)
+  c1: I32 = 0
+  r1: I32 = 0
+  scl.scale_compute_grid(940, ah1, scl.scale_px(10, 120), scl.scale_px(8, 120), 9, 21, &c1, &r1)
+
+  ay2: I32 = 0
+  ah2: I32 = 0
+  scl.scale_compute_pane_area(1880, 2040, 42, 240, 1, cfgmod.bar_bottom, &ay2, &ah2)
+  c2: I32 = 0
+  r2: I32 = 0
+  scl.scale_compute_grid(1880, ah2, scl.scale_px(10, 240), scl.scale_px(8, 240), 18, 42, &c2, &r2)
+
+  test.assert_eq_i64(c1.to_i64, c2.to_i64, "identical cols across 1x and 2x monitors")
+  test.assert_eq_i64(r1.to_i64, r2.to_i64, "identical rows across 1x and 2x monitors")
+
+  # Font physical pixel sizing scales cleanly without clamping HiDPI sizes (>36px)
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 15)
+  h15 = fe.cell_h
+  fnt.sf_apply_pixel_size(&fe, 30)
+  test.assert_eq_i64(fe.px_size.to_i64, 30, "30px physical size applied")
+  test.assert_eq_i64(fe.cell_h.to_i64, (h15 * 2).to_i64, "30px cell_h is exact 2x of 15px")
+  fnt.sf_apply_pixel_size(&fe, 48)
+  test.assert_eq_i64(fe.px_size.to_i64, 48, "48px physical size not clamped to 36")
+end
+
 def test_ghostty_config_parser() -> Void
   c = cfgmod.Config.new()
-  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\npalette = 4=#123456\n")
+  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\nscroll-lines = 5\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\npalette = 4=#123456\n")
   test.assert_eq_i64(c.bg.to_i64, 0x282A36, "dracula bg")
   test.assert_eq_i64(c.font_size.to_i64, 18, "font size")
+  test.assert_eq_i64(c.scroll_lines.to_i64, 5, "scroll lines")
   test.assert_eq_i64(c.cursor_style.to_i64, cfgmod.cursor_bar.to_i64, "cursor bar")
   test.assert(!c.cursor_blink, "blink disabled")
   test.assert_eq_i64(c.status_bar.to_i64, cfgmod.bar_top.to_i64, "status bar top")

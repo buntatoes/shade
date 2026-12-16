@@ -6,6 +6,7 @@
 
 import "config" as cfgmod
 import "font" as fnt
+import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
@@ -50,6 +51,7 @@ def render_pane(
   buf_h: I32,
   pane: wsmod.Pane,
   cfg: cfgmod.Config,
+  scale_x120: I32,
   is_active: Bool,
   multi_pane: Bool,
   cursor_blink_on: Bool
@@ -58,6 +60,10 @@ def render_pane(
   py = pane.rect_y
   pw = pane.rect_w
   ph = pane.rect_h
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  pad_x = scl.scale_px(cfg.padding_x, scale_x120)
+  pad_y = scl.scale_px(cfg.padding_y, scale_x120)
   fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, ph, cfg.bg)
 
   # Subtle split border when multiple panes are visible
@@ -66,17 +72,17 @@ def render_pane(
     if is_active
       bc = cfg.accent
     end
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, 2, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py + ph - 1, pw, 1, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px, py, 1, ph, bc)
-    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - 1, py, 1, ph, bc)
+    fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, s2, bc)
+    fnt.fill_rect(pixels, buf_w, buf_h, px, py + ph - s1, pw, s1, bc)
+    fnt.fill_rect(pixels, buf_w, buf_h, px, py, s1, ph, bc)
+    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - s1, py, s1, ph, bc)
   end
 
   t = pane.term
   cw = fe.cell_w
   ch = fe.cell_h
-  ox = px + cfg.padding_x
-  oy = py + cfg.padding_y
+  ox = px + pad_x
+  oy = py + pad_y
 
   y: I32 = 0
   while y < t.rows
@@ -114,7 +120,8 @@ def render_pane(
         fg = cfg.sel_fg
       end
 
-      is_cursor = is_active and t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
+      is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
+      is_cursor = is_active and is_cursor_cell
       if is_cursor and cursor_blink_on and cfg.cursor_style == cfgmod.cursor_block
         bg = cfg.cursor_bg
         fg = cfg.cursor_fg
@@ -136,24 +143,24 @@ def render_pane(
       end
 
       if (cell.flags & termmod.attr_underline) != 0
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - 2, cw, 1, fg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s2, cw, s1, fg)
       end
       if (cell.flags & termmod.attr_strike) != 0
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch / 2, cw, 1, fg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch / 2, cw, s1, fg)
       end
 
       if is_cursor and cursor_blink_on
         if cfg.cursor_style == cfgmod.cursor_bar
-          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + 1, 2, ch - 2, cfg.cursor_bg)
+          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + s1, s2, ch - s2, cfg.cursor_bg)
         elsif cfg.cursor_style == cfgmod.cursor_underline
-          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - 2, cw, 2, cfg.cursor_bg)
+          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s2, cw, s2, cfg.cursor_bg)
         end
-      elsif is_cursor and !is_active
+      elsif is_cursor_cell and !is_active
         # Unfocused hollow outline
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, cw, 1, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - 1, cw, 1, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, 1, ch, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx + cw - 1, cy, 1, ch, cfg.cursor_bg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, cw, s1, cfg.cursor_bg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s1, cw, s1, cfg.cursor_bg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, s1, ch, cfg.cursor_bg)
+        fnt.fill_rect(pixels, buf_w, buf_h, cx + cw - s1, cy, s1, ch, cfg.cursor_bg)
       end
 
       x += 1
@@ -162,15 +169,31 @@ def render_pane(
   end
 
   # Scrollbar thumb when viewing scrollback
-  if t.view_offset > 0 and t.scrollback.len > 0
-    total_lines = t.scrollback.len.to_i32 + t.rows
+  if t.view_offset > 0 and t.scrollback.len > 0 and ph > 0
+    sb_len = t.scrollback.len.to_i32
+    total_lines = sb_len + t.rows
     thumb_h = (ph * t.rows) / total_lines
-    if thumb_h < 20
-      thumb_h = 20
+    min_thumb = scl.scale_px(20, scale_x120)
+    if thumb_h < min_thumb
+      thumb_h = min_thumb
     end
-    frac_from_top = t.scrollback.len.to_i32 - t.view_offset
-    thumb_y = py + (frac_from_top * (ph - thumb_h)) / t.scrollback.len.to_i32
-    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - 5, thumb_y, 3, thumb_h, cfg.accent)
+    if thumb_h > ph
+      thumb_h = ph
+    end
+    frac_from_top = sb_len - t.view_offset
+    if frac_from_top < 0
+      frac_from_top = 0
+    elsif frac_from_top > sb_len
+      frac_from_top = sb_len
+    end
+    track_h = ph - thumb_h
+    thumb_y = py
+    if track_h > 0
+      thumb_y = py + (frac_from_top * track_h) / sb_len
+    end
+    sb_w = scl.scale_px(3, scale_x120)
+    sb_margin = scl.scale_px(2, scale_x120)
+    fnt.fill_rect(pixels, buf_w, buf_h, px + pw - sb_w - sb_margin, thumb_y, sb_w, thumb_h, cfg.accent)
   end
 end
 
@@ -183,6 +206,7 @@ def draw_pill(
   x0: I32,
   bar_y: I32,
   bar_h: I32,
+  scale_x120: I32,
   icon_cp: U32,
   text: String,
   pill_bg: U32,
@@ -193,10 +217,11 @@ def draw_pill(
   cw = fe.cell_w
   ch = fe.cell_h
   ty = bar_y + (bar_h - ch) / 2
-  pad: I32 = 8
+  pad = scl.scale_px(8, scale_x120)
+  icon_gap = scl.scale_px(6, scale_x120)
   icon_w: I32 = 0
   if icon_cp != 0
-    icon_w = cw + 6
+    icon_w = cw + icon_gap
   end
   text_w = text.len.to_i32 * cw
   seg_w = pad + icon_w + text_w + pad
@@ -216,8 +241,9 @@ def draw_pill(
   end
 
   tri_w = bar_h / 2
-  if tri_w < 8
-    tri_w = 8
+  min_tri = scl.scale_px(8, scale_x120)
+  if tri_w < min_tri
+    tri_w = min_tri
   end
   fnt.fill_rect(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, next_bg)
   fnt.draw_powerline_tri(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, pill_bg, true)
@@ -232,15 +258,24 @@ def render_tab_bar(
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
   os_id: sp.OsIdentity,
-  bar_h: I32
+  bar_h: I32,
+  scale_x120: I32
 ) -> Void
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s3 = scl.scale_px(3, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
+  s6 = scl.scale_px(6, scale_x120)
+  s8 = scl.scale_px(8, scale_x120)
+  s10 = scl.scale_px(10, scale_x120)
+  s12 = scl.scale_px(12, scale_x120)
   fnt.fill_rect(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg)
-  fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_h - 1, buf_w, 1, cfg.border_color)
+  fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_h - s1, buf_w, s1, cfg.border_color)
 
   cw = fe.cell_w
   ch = fe.cell_h
   ty = (bar_h - ch) / 2
-  x: I32 = 6
+  x = s6
   i: I32 = 0
   while i < ws.tabs.len.to_i32
     tab = ws.tabs[i.to_usize]
@@ -255,24 +290,24 @@ def render_tab_bar(
     if label.len > 26
       label = label.slice(0, 26).to_string
     end
-    tw = 10 + cw + 4 + label.len.to_i32 * cw + 12
+    tw = s10 + cw + s4 + label.len.to_i32 * cw + s12
     tbg = cfg.bar_bg
     tfg = cfg.palette[8]
     if active
       tbg = cfg.bg
       tfg = cfg.fg
     end
-    fnt.fill_rect(pixels, buf_w, buf_h, x, 2, tw, bar_h - 3, tbg)
+    fnt.fill_rect(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg)
     if active
-      fnt.fill_rect(pixels, buf_w, buf_h, x, 0, tw, 2, os_id.accent_rgb)
+      fnt.fill_rect(pixels, buf_w, buf_h, x, 0, tw, s2, os_id.accent_rgb)
     end
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, x + 8, ty, os_id.icon_cp, os_id.accent_rgb, 0)
+    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, x + s8, ty, os_id.icon_cp, os_id.accent_rgb, 0)
     tst: U8 = 0
     if active
       tst = 1
     end
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, x + 8 + cw + 4, ty, label.cstr, label.len, tfg, tst)
-    x += tw + 4
+    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, x + s8 + cw + s4, ty, label.cstr, label.len, tfg, tst)
+    x += tw + s4
     i += 1
   end
 end
@@ -304,6 +339,7 @@ def draw_widget_chip(
   x0: I32,
   y0: I32,
   h: I32,
+  scale_x120: I32,
   icon_cp: U32,
   text: String,
   accent: U32,
@@ -313,14 +349,16 @@ def draw_widget_chip(
   cw = fe.cell_w
   ch = fe.cell_h
   ty = y0 + (h - ch) / 2
-  pad: I32 = 6
+  pad = scl.scale_px(6, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
   icon_w: I32 = 0
   if icon_cp != 0
-    icon_w = cw + 4
+    icon_w = cw + s4
   end
   w = pad + icon_w + text.len.to_i32 * cw + pad
   fnt.fill_rect(pixels, buf_w, buf_h, x0, y0, w, h, chip_bg)
-  fnt.fill_rect(pixels, buf_w, buf_h, x0, y0, 2, h, accent)
+  fnt.fill_rect(pixels, buf_w, buf_h, x0, y0, s2, h, accent)
   cx = x0 + pad
   if icon_cp != 0
     fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, ty, icon_cp, accent, 0)
@@ -341,7 +379,8 @@ def render_prompt_widgets(
   buf_h: I32,
   pane: wsmod.Pane,
   cfg: cfgmod.Config,
-  tel: telmod.Telemetry
+  tel: telmod.Telemetry,
+  scale_x120: I32
 ) -> Void
   if cfg.widget_position != cfgmod.widget_right
     return
@@ -356,13 +395,17 @@ def render_prompt_widgets(
 
   cw = fe.cell_w
   ch = fe.cell_h
-  ox = pane.rect_x + cfg.padding_x
-  oy = pane.rect_y + cfg.padding_y
+  pad_x = scl.scale_px(cfg.padding_x, scale_x120)
+  pad_y = scl.scale_px(cfg.padding_y, scale_x120)
+  ox = pane.rect_x + pad_x
+  oy = pane.rect_y + pad_y
   cy = oy + t.cur_y * ch
 
   # Measure total width needed for enabled widgets
-  gap: I32 = 6
-  pad: I32 = 6
+  gap = scl.scale_px(6, scale_x120)
+  pad = scl.scale_px(6, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
   cpu_txt = "#{tel.cpu_pct}%"
   ram_txt = telmod.format_ram_short(tel.ram_used_mb)
   ct_txt = "#{tel.cpu_temp_c}C"
@@ -376,22 +419,22 @@ def render_prompt_widgets(
   total_w: I32 = 0
   chip_count: I32 = 0
   if cfg.widget_cpu
-    total_w += pad + (cw + 4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
+    total_w += pad + (cw + s4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
     if spark_cells > 0
-      total_w += 4
+      total_w += s4
     end
     chip_count += 1
   end
   if cfg.widget_ram and tel.ram_total_mb > 0
-    total_w += pad + (cw + 4) + ram_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + ram_txt.len.to_i32 * cw + pad
     chip_count += 1
   end
   if cfg.widget_cpu_temp and tel.cpu_temp_c > 0
-    total_w += pad + (cw + 4) + ct_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + ct_txt.len.to_i32 * cw + pad
     chip_count += 1
   end
   if cfg.widget_gpu_temp and tel.gpu_temp_c > 0
-    total_w += pad + (cw + 4) + gt_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + gt_txt.len.to_i32 * cw + pad
     chip_count += 1
   end
   if chip_count == 0
@@ -399,7 +442,7 @@ def render_prompt_widgets(
   end
   total_w += (chip_count - 1) * gap
 
-  hud_x = pane.rect_x + pane.rect_w - cfg.padding_x - total_w
+  hud_x = pane.rect_x + pane.rect_w - pad_x - total_w
   # Check collision with cursor and any non-space characters on the active row
   row = termmod.term_visible_row(t, t.cur_y)
   last_used_col = t.cur_x
@@ -423,17 +466,16 @@ def render_prompt_widgets(
   chip_bg = cfg.bar_pill_bg
   if cfg.widget_cpu
     acc = metric_color_pct(tel.cpu_pct, cfg)
-    w = pad + (cw + 4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
+    w = pad + (cw + s4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
     if spark_cells > 0
-      w += 4
+      w += s4
     end
     fnt.fill_rect(pixels, buf_w, buf_h, x, cy, w, ch, chip_bg)
-    fnt.fill_rect(pixels, buf_w, buf_h, x, cy, 2, ch, acc)
+    fnt.fill_rect(pixels, buf_w, buf_h, x, cy, s2, ch, acc)
     cx = x + pad
     fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, cy, telmod.icon_cpu, acc, 0)
-    cx += cw + 4
+    cx += cw + s4
     if spark_cells > 0
-      # Draw last 4 CPU history samples as crisp mini sparkline bars
       si: I32 = 0
       start_i = tel.cpu_hist_len - spark_cells
       while si < spark_cells
@@ -447,22 +489,22 @@ def render_prompt_widgets(
         cx += cw
         si += 1
       end
-      cx += 4
+      cx += s4
     end
     _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, cx, cy, cpu_txt.cstr, cpu_txt.len, cfg.fg, 0)
     x += w + gap
   end
   if cfg.widget_ram and tel.ram_total_mb > 0
     acc = metric_color_pct(tel.ram_pct, cfg)
-    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, telmod.icon_ram, ram_txt, acc, chip_bg, cfg.fg) + gap
+    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_ram, ram_txt, acc, chip_bg, cfg.fg) + gap
   end
   if cfg.widget_cpu_temp and tel.cpu_temp_c > 0
     acc = metric_color_temp(tel.cpu_temp_c, cfg)
-    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, telmod.icon_temp, ct_txt, acc, chip_bg, cfg.fg) + gap
+    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_temp, ct_txt, acc, chip_bg, cfg.fg) + gap
   end
   if cfg.widget_gpu_temp and tel.gpu_temp_c > 0
     acc = metric_color_temp(tel.gpu_temp_c, cfg)
-    _ = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, telmod.icon_gpu, gt_txt, acc, chip_bg, cfg.fg)
+    _ = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_gpu, gt_txt, acc, chip_bg, cfg.fg)
   end
 end
 
@@ -476,13 +518,24 @@ def render_status_bar(
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
   os_id: sp.OsIdentity,
-  tel: telmod.Telemetry
+  tel: telmod.Telemetry,
+  scale_x120: I32,
+  logical_font_px: I32
 ) -> Void
+  s1 = scl.scale_px(1, scale_x120)
+  s3 = scl.scale_px(3, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
+  s6 = scl.scale_px(6, scale_x120)
+  s8 = scl.scale_px(8, scale_x120)
+  s12 = scl.scale_px(12, scale_x120)
+  s14 = scl.scale_px(14, scale_x120)
+  s16 = scl.scale_px(16, scale_x120)
+
   fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, bar_h, cfg.bar_bg)
   if bar_y > 0
-    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, 1, cfg.border_color)
+    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, s1, cfg.border_color)
   else
-    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y + bar_h - 1, buf_w, 1, cfg.border_color)
+    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y + bar_h - s1, buf_w, s1, cfg.border_color)
   end
 
   ap_opt = wsmod.ws_active_pane(ws)
@@ -504,7 +557,6 @@ def render_status_bar(
     scroll_off = ap.term.view_offset
   end
 
-  # Pill colors derived from OS identity & active theme
   os_bg = os_id.accent_rgb
   os_fg: U32 = 0x111218
   dir_bg = cfg.bar_pill_bg
@@ -519,7 +571,6 @@ def render_status_bar(
     dir_icon = sp.icon_home
   end
 
-  # Determine next segment backgrounds so Powerline triangles blend seamlessly
   after_dir_bg = cfg.bar_bg
   if git_text.len > 0
     after_dir_bg = git_bg
@@ -532,20 +583,24 @@ def render_status_bar(
   end
 
   x: I32 = 0
-  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, os_id.icon_cp, os_id.label, os_bg, os_fg, dir_bg, true)
-  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, dir_icon, cwd_text, dir_bg, dir_fg, after_dir_bg, false)
+  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, os_id.icon_cp, os_id.label, os_bg, os_fg, dir_bg, true)
+  x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, dir_icon, cwd_text, dir_bg, dir_fg, after_dir_bg, false)
   if git_text.len > 0
-    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, sp.icon_git, git_text, git_bg, git_fg, after_git_bg, true)
+    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_git, git_text, git_bg, git_fg, after_git_bg, true)
   end
   if proj_text.len > 0
-    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, sp.icon_code, proj_text, proj_bg, proj_fg, cfg.bar_bg, true)
+    x = draw_pill(fe, pixels, buf_w, buf_h, x, bar_y, bar_h, scale_x120, sp.icon_code, proj_text, proj_bg, proj_fg, cfg.bar_bg, true)
   end
 
-  # Right side info chips: scrollback | splits | process | grid + font size
   cw = fe.cell_w
   ch = fe.cell_h
   ty = bar_y + (bar_h - ch) / 2
-  right_txt = "#{cols_i}x#{rows_i}  #{fe.px_size}px"
+  sc = scl.scale_clamp_x120(scale_x120)
+  right_txt = "#{cols_i}x#{rows_i}  #{logical_font_px}px"
+  if sc != scl.scale_base
+    pct = (sc * 100 + 60) / 120
+    right_txt = "#{right_txt}  #{pct}%"
+  end
   if scroll_off > 0
     right_txt = "SCROLL +#{scroll_off}  |  " + right_txt
   end
@@ -564,20 +619,18 @@ def render_status_bar(
   end
 
   proc_chip = "#{proc_text}"
-  right_w = (pane_info.len.to_i32 + right_txt.len.to_i32) * cw + 14
-  proc_w = (proc_chip.len.to_i32 + 2) * cw + 16
+  right_w = (pane_info.len.to_i32 + right_txt.len.to_i32) * cw + s14
+  proc_w = (proc_chip.len.to_i32 + 2) * cw + s16
   rx = buf_w - right_w
   left_of_right = rx
-  if rx > x + proc_w + 16
-    # Draw process chip just left of dimensions
-    px0 = rx - proc_w - 8
-    fnt.fill_rect(pixels, buf_w, buf_h, px0, bar_y + 3, proc_w, bar_h - 6, cfg.bar_pill_bg)
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, px0 + 6, ty, sp.icon_term, cfg.accent, 0)
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, px0 + 6 + cw + 4, ty, proc_chip.cstr, proc_chip.len, cfg.fg, 0)
-    left_of_right = px0 - 8
+  if rx > x + proc_w + s16
+    px0 = rx - proc_w - s8
+    fnt.fill_rect(pixels, buf_w, buf_h, px0, bar_y + s3, proc_w, bar_h - s6, cfg.bar_pill_bg)
+    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, px0 + s6, ty, sp.icon_term, cfg.accent, 0)
+    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, px0 + s6 + cw + s4, ty, proc_chip.cstr, proc_chip.len, cfg.fg, 0)
+    left_of_right = px0 - s8
   end
   if cfg.widget_position == cfgmod.widget_bar
-    # Optional compact hardware telemetry right in the status bar
     tel_str = "CPU #{tel.cpu_pct}%"
     if tel.ram_total_mb > 0
       tel_str = tel_str + "  RAM #{telmod.format_ram_short(tel.ram_used_mb)}"
@@ -588,14 +641,14 @@ def render_status_bar(
     if tel.gpu_temp_c > 0
       tel_str = tel_str + "  GPU #{tel.gpu_temp_c}C"
     end
-    tw = tel_str.len.to_i32 * cw + 16
-    if left_of_right - tw > x + 12
+    tw = tel_str.len.to_i32 * cw + s16
+    if left_of_right - tw > x + s12
       tx0 = left_of_right - tw
-      fnt.fill_rect(pixels, buf_w, buf_h, tx0, bar_y + 3, tw, bar_h - 6, cfg.bar_pill_bg)
-      _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, tx0 + 8, ty, tel_str.cstr, tel_str.len, metric_color_pct(tel.cpu_pct, cfg), 0)
+      fnt.fill_rect(pixels, buf_w, buf_h, tx0, bar_y + s3, tw, bar_h - s6, cfg.bar_pill_bg)
+      _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, tx0 + s8, ty, tel_str.cstr, tel_str.len, metric_color_pct(tel.cpu_pct, cfg), 0)
     end
   end
-  if rx > x + 8
+  if rx > x + s8
     full_r = pane_info + right_txt
     _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, rx, ty, full_r.cstr, full_r.len, cfg.palette[7], 0)
   end
@@ -610,20 +663,23 @@ def render_frame(
   cfg: cfgmod.Config,
   os_id: sp.OsIdentity,
   tel: telmod.Telemetry,
-  cursor_blink_on: Bool
+  cursor_blink_on: Bool,
+  scale_x120: I32,
+  logical_font_px: I32
 ) -> Void
   fnt.fill_rect(pixels, buf_w, buf_h, 0, 0, buf_w, buf_h, cfg.bg)
+  bar_pad = scl.scale_px(10, scale_x120)
 
   tab_h: I32 = 0
   if ws.tabs.len > 1
-    tab_h = fe.cell_h + 10
-    render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, os_id, tab_h)
+    tab_h = fe.cell_h + bar_pad
+    render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, os_id, tab_h, scale_x120)
   end
 
   status_h: I32 = 0
   status_y: I32 = 0
   if cfg.status_bar != cfgmod.bar_none
-    status_h = fe.cell_h + 10
+    status_h = fe.cell_h + bar_pad
     if cfg.status_bar == cfgmod.bar_top
       status_y = tab_h
     else
@@ -637,16 +693,16 @@ def render_frame(
     multi = (t.panes.len > 1 and !t.zoomed)
     if t.zoomed and t.active_idx >= 0 and t.active_idx < t.panes.len.to_i32
       ap = t.panes[t.active_idx.to_usize]
-      render_pane(fe, pixels, buf_w, buf_h, ap, cfg, true, false, cursor_blink_on)
-      render_prompt_widgets(fe, pixels, buf_w, buf_h, ap, cfg, tel)
+      render_pane(fe, pixels, buf_w, buf_h, ap, cfg, scale_x120, true, false, cursor_blink_on)
+      render_prompt_widgets(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120)
     else
       i: I32 = 0
       while i < t.panes.len.to_i32
         p = t.panes[i.to_usize]
         act = (i == t.active_idx)
-        render_pane(fe, pixels, buf_w, buf_h, p, cfg, act, multi, cursor_blink_on)
+        render_pane(fe, pixels, buf_w, buf_h, p, cfg, scale_x120, act, multi, cursor_blink_on)
         if act
-          render_prompt_widgets(fe, pixels, buf_w, buf_h, p, cfg, tel)
+          render_prompt_widgets(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120)
         end
         i += 1
       end
@@ -654,6 +710,6 @@ def render_frame(
   end
 
   if status_h > 0
-    render_status_bar(fe, pixels, buf_w, buf_h, status_y, status_h, ws, cfg, os_id, tel)
+    render_status_bar(fe, pixels, buf_w, buf_h, status_y, status_h, ws, cfg, os_id, tel, scale_x120, logical_font_px)
   end
 end

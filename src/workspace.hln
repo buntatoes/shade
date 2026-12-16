@@ -6,6 +6,7 @@
 
 import "config" as cfgmod
 import "pty" as ptymod
+import "scale" as scl
 import "sysprobe" as sp
 import "term" as termmod
 
@@ -21,8 +22,14 @@ class Pane
   rect_y: I32
   rect_w: I32
   rect_h: I32
+  last_pty_px_w: I32
+  last_pty_px_h: I32
+  scroll_accum: scl.ScrollAccum
+  mouse_wheel_accum: scl.ScrollAccum
+  last_mouse_cell_x: I32
+  last_mouse_cell_y: I32
 
-  def initialize(id: I32, cols: I32, rows: I32, sb_limit: I32, p: ptymod.Pty)
+  def initialize(id: I32, cols: I32, rows: I32, px_w: I32, px_h: I32, sb_limit: I32, p: ptymod.Pty)
     @id = id
     @pty = p
     @term = termmod.Terminal.new(cols, rows, sb_limit)
@@ -31,6 +38,12 @@ class Pane
     @rect_y = 0
     @rect_w = 0
     @rect_h = 0
+    @last_pty_px_w = px_w
+    @last_pty_px_h = px_h
+    @scroll_accum = scl.scroll_accum_zero()
+    @mouse_wheel_accum = scl.scroll_accum_zero()
+    @last_mouse_cell_x = -1
+    @last_mouse_cell_y = -1
   end
 end
 
@@ -95,6 +108,28 @@ def ws_active_pane(ws: Workspace) -> Pane?
   t.panes[t.active_idx.to_usize]
 end
 
+def ws_pane_at_point(ws: Workspace, mx: I32, my: I32) -> Pane?
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return nil
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return nil
+  end
+  if !t.zoomed and t.panes.len > 1
+    pi: I32 = 0
+    while pi < t.panes.len.to_i32
+      p = t.panes[pi.to_usize]
+      if mx >= p.rect_x and mx < p.rect_x + p.rect_w and my >= p.rect_y and my < p.rect_y + p.rect_h
+        return p
+      end
+      pi += 1
+    end
+  end
+  ws_active_pane(ws)
+end
+
 def ws_spawn_pane(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Pane
   cmd = ""
   if use_init_cmd
@@ -103,7 +138,7 @@ def ws_spawn_pane(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, p
   p = ptymod.pty_spawn(ws.shell_cmd, cmd, cwd, cols, rows, px_w, px_h, ws.os_id, ws.cfg)
   id = ws.next_pane_id
   ws.next_pane_id += 1
-  Pane.new(id, cols, rows, ws.scrollback_limit, p)
+  Pane.new(id, cols, rows, px_w, px_h, ws.scrollback_limit, p)
 end
 
 def ws_new_tab(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Void
@@ -115,7 +150,19 @@ def ws_new_tab(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h
   ws.active_tab = ws.tabs.len.to_i32 - 1
 end
 
-def ws_split_active(ws: Workspace, mode: I32, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32, area_w: I32, area_h: I32, pad_x: I32, pad_y: I32) -> Void
+def ws_split_active(
+  ws: Workspace,
+  mode: I32,
+  cell_w: I32,
+  cell_h: I32,
+  area_x: I32,
+  area_y: I32,
+  area_w: I32,
+  area_h: I32,
+  pad_x: I32,
+  pad_y: I32,
+  scale_x120: I32
+) -> Void
   t_opt = ws_active_tab(ws)
   if t_opt == nil
     return
@@ -132,10 +179,21 @@ def ws_split_active(ws: Workspace, mode: I32, cell_w: I32, cell_h: I32, area_x: 
   end
   t.split_mode = mode
   t.zoomed = false
-  pane = ws_spawn_pane(ws, cwd, 80, 24, area_w, area_h, false)
+  n_after = t.panes.len.to_i32 + 1
+  est_w = area_w
+  est_h = area_h
+  if mode == split_horizontal
+    est_w = area_w / n_after
+  else
+    est_h = area_h / n_after
+  end
+  ic: I32 = 80
+  ir: I32 = 24
+  scl.scale_compute_grid(est_w, est_h, pad_x, pad_y, cell_w, cell_h, &ic, &ir)
+  pane = ws_spawn_pane(ws, cwd, ic, ir, est_w, est_h, false)
   t.panes.push(pane)
   t.active_idx = t.panes.len.to_i32 - 1
-  ws_layout(ws, cell_w, cell_h, area_x, area_y, area_w, area_h, pad_x, pad_y)
+  ws_layout(ws, cell_w, cell_h, area_x, area_y, area_w, area_h, pad_x, pad_y, scale_x120)
 end
 
 def ws_close_active_pane(ws: Workspace) -> Bool
@@ -185,7 +243,38 @@ def ws_close_active_pane(ws: Workspace) -> Bool
   true
 end
 
-def ws_layout(ws: Workspace, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32, area_w: I32, area_h: I32, pad_x: I32, pad_y: I32) -> Void
+def ws_apply_pane_rect(p: Pane, rx: I32, ry: I32, rw: I32, rh: I32, pad_x: I32, pad_y: I32, cw: I32, ch: I32) -> Void
+  p.rect_x = rx
+  p.rect_y = ry
+  p.rect_w = rw
+  p.rect_h = rh
+  cols: I32 = 80
+  rows: I32 = 24
+  scl.scale_compute_grid(rw, rh, pad_x, pad_y, cw, ch, &cols, &rows)
+  grid_changed = (p.term.cols != cols or p.term.rows != rows)
+  px_changed = (p.last_pty_px_w != rw or p.last_pty_px_h != rh)
+  if grid_changed
+    termmod.term_resize(p.term, cols, rows)
+  end
+  if grid_changed or px_changed
+    ptymod.pty_resize(p.pty, cols, rows, rw, rh)
+    p.last_pty_px_w = rw
+    p.last_pty_px_h = rh
+  end
+end
+
+def ws_layout(
+  ws: Workspace,
+  cell_w: I32,
+  cell_h: I32,
+  area_x: I32,
+  area_y: I32,
+  area_w: I32,
+  area_h: I32,
+  pad_x: I32,
+  pad_y: I32,
+  scale_x120: I32
+) -> Void
   cw = cell_w
   ch = cell_h
   if cw < 4
@@ -194,6 +283,7 @@ def ws_layout(ws: Workspace, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32,
   if ch < 6
     ch = 16
   end
+  gap = scl.scale_px(2, scale_x120)
 
   ti: Usize = 0
   while ti < ws.tabs.len
@@ -206,81 +296,31 @@ def ws_layout(ws: Workspace, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32,
     if t.zoomed or n == 1
       pi: I32 = 0
       while pi < n
-        p = t.panes[pi.to_usize]
-        p.rect_x = area_x
-        p.rect_y = area_y
-        p.rect_w = area_w
-        p.rect_h = area_h
-        cols = (area_w - pad_x * 2) / cw
-        rows = (area_h - pad_y * 2) / ch
-        if cols < 4
-          cols = 4
-        end
-        if rows < 2
-          rows = 2
-        end
-        if p.term.cols != cols or p.term.rows != rows
-          termmod.term_resize(p.term, cols, rows)
-          ptymod.pty_resize(p.pty, cols, rows, area_w, area_h)
-        end
+        ws_apply_pane_rect(t.panes[pi.to_usize], area_x, area_y, area_w, area_h, pad_x, pad_y, cw, ch)
         pi += 1
       end
     elsif t.split_mode == split_horizontal
-      gap: I32 = 2
       each_w = (area_w - gap * (n - 1)) / n
       pi: I32 = 0
       while pi < n
-        p = t.panes[pi.to_usize]
         px = area_x + pi * (each_w + gap)
         pw = each_w
         if pi == n - 1
           pw = (area_x + area_w) - px
         end
-        p.rect_x = px
-        p.rect_y = area_y
-        p.rect_w = pw
-        p.rect_h = area_h
-        cols = (pw - pad_x * 2) / cw
-        rows = (area_h - pad_y * 2) / ch
-        if cols < 4
-          cols = 4
-        end
-        if rows < 2
-          rows = 2
-        end
-        if p.term.cols != cols or p.term.rows != rows
-          termmod.term_resize(p.term, cols, rows)
-          ptymod.pty_resize(p.pty, cols, rows, pw, area_h)
-        end
+        ws_apply_pane_rect(t.panes[pi.to_usize], px, area_y, pw, area_h, pad_x, pad_y, cw, ch)
         pi += 1
       end
     else
-      gap: I32 = 2
       each_h = (area_h - gap * (n - 1)) / n
       pi: I32 = 0
       while pi < n
-        p = t.panes[pi.to_usize]
         py = area_y + pi * (each_h + gap)
         ph = each_h
         if pi == n - 1
           ph = (area_y + area_h) - py
         end
-        p.rect_x = area_x
-        p.rect_y = py
-        p.rect_w = area_w
-        p.rect_h = ph
-        cols = (area_w - pad_x * 2) / cw
-        rows = (ph - pad_y * 2) / ch
-        if cols < 4
-          cols = 4
-        end
-        if rows < 2
-          rows = 2
-        end
-        if p.term.cols != cols or p.term.rows != rows
-          termmod.term_resize(p.term, cols, rows)
-          ptymod.pty_resize(p.pty, cols, rows, area_w, ph)
-        end
+        ws_apply_pane_rect(t.panes[pi.to_usize], area_x, py, area_w, ph, pad_x, pad_y, cw, ch)
         pi += 1
       end
     end
