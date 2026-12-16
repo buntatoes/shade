@@ -1,0 +1,770 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 buntatoes
+#
+# Monospace Nerd Font rasterizer powered by dlopen("libfreetype.so.6") with
+# Regular/Bold/Italic/Fallback faces, UTF-8 glyph cache, crisp Powerline &
+# box-drawing rasterizer, and built-in fallback icons (Arch, FreeBSD, folder, git).
+
+import "std/env" as env
+import "std/str" as str
+import "sysprobe" as sp
+
+extern "C" def sf_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+extern "C" def sf_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+extern "C" def sf_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+extern "C" def sf_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def sf_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def sf_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def sf_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def sf_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+
+const sf_rtld_lazy: I32 = 1
+const sf_load_render_light: I32 = 0x10004
+
+# x86_64 FreeType2 ABI offsets verified against <freetype/freetype.h>
+const sf_off_face_glyph: Usize = 152
+const sf_off_face_size: Usize = 160
+const sf_off_slot_advance: Usize = 128
+const sf_off_slot_bitmap: Usize = 152
+const sf_off_slot_left: Usize = 192
+const sf_off_slot_top: Usize = 196
+const sf_off_size_ascender: Usize = 48
+
+const sf_cache_cap: Usize = 2048
+const sf_pool_cap: Usize = 3145728
+
+struct GlyphEntry
+  used: Bool
+  key: U64
+  width: I32
+  rows: I32
+  left: I32
+  top: I32
+  advance: I32
+  pool_off: Usize
+end
+
+struct TermFont
+  ready: Bool
+  has_ft: Bool
+  dl_handle: Ptr[U8]?
+  ft_lib: Ptr[U8]?
+  face_reg: Ptr[U8]?
+  face_bold: Ptr[U8]?
+  face_italic: Ptr[U8]?
+  face_fallback: Ptr[U8]?
+  fn_init: Ptr[U8]?
+  fn_done: Ptr[U8]?
+  fn_new_face: Ptr[U8]?
+  fn_done_face: Ptr[U8]?
+  fn_set_sizes: Ptr[U8]?
+  fn_load_char: Ptr[U8]?
+  fn_char_index: Ptr[U8]?
+  alpha_pool: Ptr[U8]?
+  alpha_used: Usize
+  cache: Ptr[GlyphEntry]?
+  px_size: I32
+  cell_w: I32
+  cell_h: I32
+  baseline: I32
+  label: StaticArray[U8, 64]
+  label_len: Usize
+end
+
+@[nogc]
+def sf_read_ptr(base: Ptr[U8], off: Usize) -> Ptr[U8]?
+  p = bitcast[Ptr[Ptr[U8]?]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_i32(base: Ptr[U8], off: Usize) -> I32
+  p = bitcast[Ptr[I32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_u32(base: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_i64(base: Ptr[U8], off: Usize) -> I64
+  p = bitcast[Ptr[I64]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_copy_label(fe: Ptr[TermFont], s: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 63 and s[i] != 0
+    fe.label[i] = s[i]
+    i += 1
+  end
+  fe.label[i] = 0
+  fe.label_len = i
+end
+
+@[nogc]
+def sf_try_face(fe: Ptr[TermFont], path: Ptr[U8], out_face: Ptr[Ptr[U8]?]) -> Bool
+  if sf_access(path, 4) != 0
+    return false
+  end
+  lib_opt = fe.ft_lib
+  fn_opt = fe.fn_new_face
+  if lib_opt == nil or fn_opt == nil
+    return false
+  end
+  lib_p: Ptr[U8] = lib_opt
+  cb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I64, Ptr[Ptr[U8]?]) -> I32](fn_opt)
+  rc = cb(lib_p, path, 0, out_face)
+  rc == 0 and out_face.* != nil
+end
+
+def sf_open_candidate_list(fe: Ptr[TermFont], paths: Array[String], out_face: Ptr[Ptr[U8]?]) -> Bool
+  i: Usize = 0
+  while i < paths.len
+    if sf_try_face(fe, paths[i].cstr, out_face)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
+  p = px
+  if p < 9
+    p = 9
+  elsif p > 36
+    p = 36
+  end
+  fe.px_size = p
+  fe.alpha_used = 0
+  c_opt = fe.cache
+  if c_opt != nil
+    cp: Ptr[GlyphEntry] = c_opt
+    _ = sf_memset(bitcast[Ptr[U8]](cp), 0, sf_cache_cap * sizeof[GlyphEntry]())
+  end
+
+  sz_fn_opt = fe.fn_set_sizes
+  if !fe.has_ft or sz_fn_opt == nil
+    fe.cell_w = (p * 6) / 10
+    if fe.cell_w < 6
+      fe.cell_w = 6
+    end
+    fe.cell_h = (p * 13) / 10 + 2
+    fe.baseline = p
+    return
+  end
+
+  set_sz = bitcast[@[nogc] Fn(Ptr[U8], U32, U32) -> I32](sz_fn_opt)
+  fr_opt = fe.face_reg
+  if fr_opt != nil
+    fp: Ptr[U8] = fr_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  fb_opt = fe.face_bold
+  if fb_opt != nil
+    fp: Ptr[U8] = fb_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  fi_opt = fe.face_italic
+  if fi_opt != nil
+    fp: Ptr[U8] = fi_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  ff_opt = fe.face_fallback
+  if ff_opt != nil
+    fp: Ptr[U8] = ff_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+
+  # Measure 'M' advance and ascender for exact monospace grid metrics
+  adv: I32 = (p * 6) / 10
+  asc: I32 = (p * 82) / 100
+  lc_opt = fe.fn_load_char
+  if fr_opt != nil and lc_opt != nil
+    fp: Ptr[U8] = fr_opt
+    load_cb = bitcast[@[nogc] Fn(Ptr[U8], U64, I32) -> I32](lc_opt)
+    if load_cb(fp, 77, sf_load_render_light) == 0
+      slot_opt = sf_read_ptr(fp, sf_off_face_glyph)
+      if slot_opt != nil
+        slot: Ptr[U8] = slot_opt
+        a64 = sf_read_i64(slot, sf_off_slot_advance)
+        a_px = ((a64 + 32) >> 6).to_i32
+        if a_px >= 5 and a_px <= 48
+          adv = a_px
+        end
+      end
+    end
+    sz_opt = sf_read_ptr(fp, sf_off_face_size)
+    if sz_opt != nil
+      szp: Ptr[U8] = sz_opt
+      a2 = ((sf_read_i64(szp, sf_off_size_ascender) + 32) >> 6).to_i32
+      if a2 > 4 and a2 <= p + 8
+        asc = a2
+      end
+    end
+  end
+  fe.cell_w = adv
+  fe.cell_h = (p * 128) / 100 + 2
+  if fe.cell_h < p + 4
+    fe.cell_h = p + 4
+  end
+  fe.baseline = asc + 2
+end
+
+def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) -> Bool
+  fe.* = TermFont.zero()
+  sf_copy_label(fe, "Bitmap 8x16")
+  fe.ready = true
+
+  dl_opt = sf_dlopen("libfreetype.so.6", sf_rtld_lazy)
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/usr/local/lib/libfreetype.so.6", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  fe.dl_handle = dl
+
+  f_init = sf_dlsym(dl, "FT_Init_FreeType")
+  f_done = sf_dlsym(dl, "FT_Done_FreeType")
+  f_new = sf_dlsym(dl, "FT_New_Face")
+  f_done_face = sf_dlsym(dl, "FT_Done_Face")
+  f_sizes = sf_dlsym(dl, "FT_Set_Pixel_Sizes")
+  f_load = sf_dlsym(dl, "FT_Load_Char")
+  f_cidx = sf_dlsym(dl, "FT_Get_Char_Index")
+  if f_init == nil or f_done == nil or f_new == nil or f_done_face == nil or f_sizes == nil or f_load == nil
+    _ = sf_dlclose(dl)
+    fe.dl_handle = nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.fn_init = f_init
+  fe.fn_done = f_done
+  fe.fn_new_face = f_new
+  fe.fn_done_face = f_done_face
+  fe.fn_set_sizes = f_sizes
+  fe.fn_load_char = f_load
+  fe.fn_char_index = f_cidx
+
+  init_cb = bitcast[@[nogc] Fn(Ptr[Ptr[U8]?]) -> I32](f_init)
+  lib_p: Ptr[U8]? = nil
+  if init_cb(&lib_p) != 0 or lib_p == nil
+    _ = sf_dlclose(dl)
+    fe.dl_handle = nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.ft_lib = lib_p
+
+  home = env.get("HOME") ?? ""
+  pref = str.to_lower(preferred_family)
+  reg: Ptr[U8]? = nil
+  bold: Ptr[U8]? = nil
+  ital: Ptr[U8]? = nil
+
+  # Prefer user-selected Nerd Font if requested
+  if str.contains(pref, "maple")
+    _ = sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/MapleMono-NF-CN-Regular.ttf",
+      "/usr/local/share/fonts/MapleMono-NF-CN-Regular.ttf",
+      "#{home}/.local/share/fonts/MapleMono-NF-CN-Regular.ttf"
+    ], &reg)
+    if reg != nil
+      sf_copy_label(fe, "Maple Mono NF")
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Bold.ttf"], &bold)
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Italic.ttf"], &ital)
+    end
+  end
+
+  if reg == nil
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
+      "/usr/local/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Regular.ttf",
+      "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "JetBrainsMono NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf",
+        "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Italic.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Italic.ttf",
+        "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Italic.ttf"
+      ], &ital)
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/MapleMono-NF-CN-Regular.ttf",
+      "#{home}/.local/share/fonts/MapleMono-NF-CN-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Maple Mono NF")
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Bold.ttf"], &bold)
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Italic.ttf"], &ital)
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/HackNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/IosevkaNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/MesloLGSNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Nerd Font")
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+      "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+      "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+      "/usr/local/share/fonts/Liberation/LiberationMono-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "System Mono")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/local/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"
+      ], &bold)
+    end
+  end
+
+  if reg == nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.face_reg = reg
+  fe.face_bold = bold
+  fe.face_italic = ital
+
+  # Symbol / broad Unicode fallback face
+  fb: Ptr[U8]? = nil
+  _ = sf_open_candidate_list(fe, [
+    "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
+  ], &fb)
+  fe.face_fallback = fb
+
+  pool_opt = sf_calloc(sf_pool_cap, 1)
+  cache_opt = sf_calloc(sf_cache_cap, sizeof[GlyphEntry]())
+  if pool_opt == nil or cache_opt == nil
+    if pool_opt != nil
+      sf_free(pool_opt)
+    end
+    if cache_opt != nil
+      sf_free(cache_opt)
+    end
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.alpha_pool = pool_opt
+  fe.cache = bitcast[Ptr[GlyphEntry]](cache_opt)
+  fe.has_ft = true
+  sf_apply_pixel_size(fe, px_size)
+  true
+end
+
+@[nogc]
+def term_font_close(fe: Ptr[TermFont]) -> Void
+  df_opt = fe.fn_done_face
+  if df_opt != nil
+    df = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](df_opt)
+    fr_opt = fe.face_reg
+    if fr_opt != nil
+      p: Ptr[U8] = fr_opt
+      _ = df(p)
+      fe.face_reg = nil
+    end
+    fb_opt = fe.face_bold
+    if fb_opt != nil
+      p: Ptr[U8] = fb_opt
+      _ = df(p)
+      fe.face_bold = nil
+    end
+    fi_opt = fe.face_italic
+    if fi_opt != nil
+      p: Ptr[U8] = fi_opt
+      _ = df(p)
+      fe.face_italic = nil
+    end
+    ff_opt = fe.face_fallback
+    if ff_opt != nil
+      p: Ptr[U8] = ff_opt
+      _ = df(p)
+      fe.face_fallback = nil
+    end
+  end
+  lp_opt = fe.ft_lib
+  dn_opt = fe.fn_done
+  if lp_opt != nil and dn_opt != nil
+    dl = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](dn_opt)
+    lp: Ptr[U8] = lp_opt
+    _ = dl(lp)
+    fe.ft_lib = nil
+  end
+  if fe.alpha_pool != nil
+    sf_free(fe.alpha_pool)
+    fe.alpha_pool = nil
+  end
+  if fe.cache != nil
+    sf_free(bitcast[Ptr[U8]](fe.cache))
+    fe.cache = nil
+  end
+  dh_opt = fe.dl_handle
+  if dh_opt != nil
+    dh: Ptr[U8] = dh_opt
+    _ = sf_dlclose(dh)
+    fe.dl_handle = nil
+  end
+  fe.has_ft = false
+end
+
+@[nogc]
+def sf_has_glyph(fe: Ptr[TermFont], face: Ptr[U8], cp: U32) -> Bool
+  ci_opt = fe.fn_char_index
+  if ci_opt == nil
+    return true
+  end
+  cb = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U32](ci_opt)
+  cb(face, cp.to_u64) != 0
+end
+
+@[nogc]
+def sf_get_glyph(fe: Ptr[TermFont], cp: U32, style: U8) -> Ptr[GlyphEntry]?
+  c_opt = fe.cache
+  ap_opt = fe.alpha_pool
+  lc_opt = fe.fn_load_char
+  if !fe.has_ft or c_opt == nil or ap_opt == nil or lc_opt == nil
+    return nil
+  end
+  cache: Ptr[GlyphEntry] = c_opt
+  dst_pool: Ptr[U8] = ap_opt
+  load_cb = bitcast[@[nogc] Fn(Ptr[U8], U64, I32) -> I32](lc_opt)
+  key = (cp.to_u64 << 4) | (style & 3).to_u64
+  slot = ((key * 2654435761) >> 12) & (sf_cache_cap - 1).to_u64
+  probe: Usize = 0
+  while probe < 32
+    idx = ((slot + probe.to_u64) & (sf_cache_cap - 1).to_u64).to_usize
+    if !cache[idx].used
+      # Miss: rasterize via FreeType
+      face_opt = fe.face_reg
+      if (style & 1) != 0 and fe.face_bold != nil
+        face_opt = fe.face_bold
+      elsif (style & 2) != 0 and fe.face_italic != nil
+        face_opt = fe.face_italic
+      end
+      if face_opt == nil
+        return nil
+      end
+      fp: Ptr[U8] = face_opt
+      if !sf_has_glyph(fe, fp, cp)
+        fb_opt = fe.face_fallback
+        if fb_opt != nil
+          fbp: Ptr[U8] = fb_opt
+          if sf_has_glyph(fe, fbp, cp)
+            fp = fbp
+          else
+            cache[idx].used = true
+            cache[idx].key = key
+            cache[idx].width = 0
+            cache[idx].rows = 0
+            return nil
+          end
+        end
+      end
+
+      if load_cb(fp, cp.to_u64, sf_load_render_light) != 0
+        return nil
+      end
+      gslot_opt = sf_read_ptr(fp, sf_off_face_glyph)
+      if gslot_opt == nil
+        return nil
+      end
+      gslot: Ptr[U8] = gslot_opt
+      bm_rows = sf_read_u32(gslot, sf_off_slot_bitmap).to_i32
+      bm_width = sf_read_u32(gslot, sf_off_slot_bitmap + 4).to_i32
+      bm_pitch = sf_read_i32(gslot, sf_off_slot_bitmap + 8)
+      bm_buf_opt = sf_read_ptr(gslot, sf_off_slot_bitmap + 16)
+      left = sf_read_i32(gslot, sf_off_slot_left)
+      top = sf_read_i32(gslot, sf_off_slot_top)
+      adv = ((sf_read_i64(gslot, sf_off_slot_advance) + 32) >> 6).to_i32
+
+      need: Usize = 0
+      if bm_rows > 0 and bm_width > 0
+        need = (bm_rows * bm_width).to_usize
+      end
+      if fe.alpha_used + need > sf_pool_cap
+        return nil
+      end
+      pool_off = fe.alpha_used
+      if need > 0 and bm_buf_opt != nil
+        src_buf: Ptr[U8] = bm_buf_opt
+        pitch = bm_pitch
+        if pitch < 0
+          pitch = -pitch
+        end
+        ry: I32 = 0
+        while ry < bm_rows
+          row_src = &src_buf[(ry * pitch).to_usize]
+          row_dst = &dst_pool[pool_off + (ry * bm_width).to_usize]
+          _ = sf_memcpy(row_dst, row_src, bm_width.to_usize)
+          ry += 1
+        end
+        fe.alpha_used += need
+      end
+
+      cache[idx].used = true
+      cache[idx].key = key
+      cache[idx].width = bm_width
+      cache[idx].rows = bm_rows
+      cache[idx].left = left
+      cache[idx].top = top
+      cache[idx].advance = adv
+      cache[idx].pool_off = pool_off
+      return &cache[idx]
+    elsif cache[idx].key == key
+      if cache[idx].width == 0 and cache[idx].rows == 0 and cache[idx].advance == 0
+        return nil
+      end
+      return &cache[idx]
+    end
+    probe += 1
+  end
+  nil
+end
+
+@[nogc]
+def blend_pixel(dst: Ptr[U32], idx: Usize, fg_rgb: U32, alpha: U32) -> Void
+  if alpha == 0
+    return
+  end
+  if alpha >= 255
+    dst[idx] = 0xFF000000 | (fg_rgb & 0x00FFFFFF)
+    return
+  end
+  bg = dst[idx]
+  inv = 255 - alpha
+  fr = (fg_rgb >> 16) & 0xFF
+  fg = (fg_rgb >> 8) & 0xFF
+  fb = fg_rgb & 0xFF
+  br = (bg >> 16) & 0xFF
+  bg_c = (bg >> 8) & 0xFF
+  bb = bg & 0xFF
+  r = (fr * alpha + br * inv) / 255
+  g = (fg * alpha + bg_c * inv) / 255
+  b = (fb * alpha + bb * inv) / 255
+  dst[idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+end
+
+@[nogc]
+def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  sx = x0
+  sy = y0
+  ex = x0 + w
+  ey = y0 + h
+  if sx < 0
+    sx = 0
+  end
+  if sy < 0
+    sy = 0
+  end
+  if ex > buf_w
+    ex = buf_w
+  end
+  if ey > buf_h
+    ey = buf_h
+  end
+  col = 0xFF000000 | (rgb & 0x00FFFFFF)
+  y = sy
+  while y < ey
+    row_base = (y * buf_w).to_usize
+    x = sx
+    while x < ex
+      pixels[row_base + x.to_usize] = col
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Crisp pixel-perfect Powerline triangles (U+E0B0 right, U+E0B2 left)
+@[nogc]
+def draw_powerline_tri(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, w: I32, h: I32, fg_rgb: U32, right_dir: Bool) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  mid = h / 2
+  if mid < 1
+    mid = 1
+  end
+  ry: I32 = 0
+  while ry < h
+    dist = ry - mid
+    if dist < 0
+      dist = -dist
+    end
+    span = ((mid - dist) * w + mid / 2) / mid
+    if span < 0
+      span = 0
+    elsif span > w
+      span = w
+    end
+    if right_dir
+      fill_rect(pixels, buf_w, buf_h, x, y + ry, span, 1, fg_rgb)
+    else
+      fill_rect(pixels, buf_w, buf_h, x + w - span, y + ry, span, 1, fg_rgb)
+    end
+    ry += 1
+  end
+end
+
+# Built-in fallback icon drawer (Arch 'A' wedge, folder, git branch) if font lacks PUA glyph
+@[nogc]
+def draw_fallback_icon(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, cw: I32, ch: I32, cp: U32, fg_rgb: U32) -> Bool
+  if cp == sp.icon_pl_right
+    draw_powerline_tri(pixels, buf_w, buf_h, x, y, cw, ch, fg_rgb, true)
+    return true
+  elsif cp == sp.icon_pl_left
+    draw_powerline_tri(pixels, buf_w, buf_h, x, y, cw, ch, fg_rgb, false)
+    return true
+  elsif cp == sp.icon_arch
+    # Crisp geometric Arch wedge
+    cx = x + cw / 2
+    top = y + 3
+    bot = y + ch - 3
+    h = bot - top
+    if h < 4
+      return true
+    end
+    ry: I32 = 0
+    while ry < h
+      hw = (ry * (cw / 2)) / h
+      fill_rect(pixels, buf_w, buf_h, cx - hw, top + ry, hw * 2 + 1, 1, fg_rgb)
+      ry += 1
+    end
+    return true
+  elsif cp == sp.icon_folder
+    # Crisp folder silhouette
+    fill_rect(pixels, buf_w, buf_h, x + 1, y + 4, cw / 2, 2, fg_rgb)
+    fill_rect(pixels, buf_w, buf_h, x + 1, y + 6, cw - 2, ch - 9, fg_rgb)
+    return true
+  elsif cp == sp.icon_git
+    # Crisp vertical stem + branch fork
+    fill_rect(pixels, buf_w, buf_h, x + 2, y + 3, 2, ch - 6, fg_rgb)
+    fill_rect(pixels, buf_w, buf_h, x + 4, y + ch / 2, cw - 6, 2, fg_rgb)
+    fill_rect(pixels, buf_w, buf_h, x + cw - 4, y + 3, 2, ch / 2 - 2, fg_rgb)
+    return true
+  end
+  false
+end
+
+# Draw a single Unicode codepoint into the pixel buffer at cell origin (x, y).
+@[nogc]
+def draw_glyph_cell(fe: Ptr[TermFont], pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, cp: U32, fg_rgb: U32, style: U8) -> Void
+  if cp <= 32
+    return
+  end
+  # Crisp powerline triangles always render pixel-perfect
+  if cp == sp.icon_pl_right
+    draw_powerline_tri(pixels, buf_w, buf_h, x, y, fe.cell_w, fe.cell_h, fg_rgb, true)
+    return
+  elsif cp == sp.icon_pl_left
+    draw_powerline_tri(pixels, buf_w, buf_h, x, y, fe.cell_w, fe.cell_h, fg_rgb, false)
+    return
+  end
+  # Crisp block elements & 8-level sparkline bars (U+2581..U+2588)
+  if cp >= 0x2581 and cp <= 0x2588
+    lvl = (cp - 0x2580).to_i32 # 1..8
+    bh = (fe.cell_h * lvl) / 8
+    if bh < 2
+      bh = 2
+    end
+    bw = fe.cell_w - 1
+    if bw < 2 or cp == 0x2588
+      bw = fe.cell_w
+    end
+    fill_rect(pixels, buf_w, buf_h, x, y + fe.cell_h - bh, bw, bh, fg_rgb)
+    return
+  elsif cp == 0x2580
+    fill_rect(pixels, buf_w, buf_h, x, y, fe.cell_w, fe.cell_h / 2, fg_rgb)
+    return
+  end
+
+  g_opt = sf_get_glyph(fe, cp, style)
+  if g_opt == nil
+    _ = draw_fallback_icon(pixels, buf_w, buf_h, x, y, fe.cell_w, fe.cell_h, cp, fg_rgb)
+    return
+  end
+  g: Ptr[GlyphEntry] = g_opt
+  ap_opt = fe.alpha_pool
+  if g.width <= 0 or g.rows <= 0 or ap_opt == nil
+    return
+  end
+  pool: Ptr[U8] = ap_opt
+  gx0 = x + g.left
+  gy0 = y + fe.baseline - g.top
+  ry: I32 = 0
+  while ry < g.rows
+    py = gy0 + ry
+    if py >= 0 and py < buf_h
+      row_off = g.pool_off + (ry * g.width).to_usize
+      dst_row = (py * buf_w).to_usize
+      rx: I32 = 0
+      while rx < g.width
+        px = gx0 + rx
+        if px >= 0 and px < buf_w
+          a = pool[row_off + rx.to_usize].to_u32
+          if a > 0
+            blend_pixel(pixels, dst_row + px.to_usize, fg_rgb, a)
+          end
+        end
+        rx += 1
+      end
+    end
+    ry += 1
+  end
+end
+
+@[nogc]
+def draw_utf8_text(fe: Ptr[TermFont], pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, text: Ptr[U8], len: Usize, fg_rgb: U32, style: U8) -> I32
+  cx = x0
+  i: Usize = 0
+  while i < len
+    b0 = text[i]
+    cp: U32 = 32
+    if b0 < 0x80
+      cp = b0.to_u32
+      i += 1
+    elsif (b0 & 0xE0) == 0xC0 and i + 1 < len
+      cp = ((b0 & 0x1F).to_u32 << 6) | (text[i + 1] & 0x3F).to_u32
+      i += 2
+    elsif (b0 & 0xF0) == 0xE0 and i + 2 < len
+      cp = ((b0 & 0x0F).to_u32 << 12) | ((text[i + 1] & 0x3F).to_u32 << 6) | (text[i + 2] & 0x3F).to_u32
+      i += 3
+    elsif (b0 & 0xF8) == 0xF0 and i + 3 < len
+      cp = ((b0 & 0x07).to_u32 << 18) | ((text[i + 1] & 0x3F).to_u32 << 12) | ((text[i + 2] & 0x3F).to_u32 << 6) | (text[i + 3] & 0x3F).to_u32
+      i += 4
+    else
+      i += 1
+    end
+    draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, y0, cp, fg_rgb, style)
+    cx += fe.cell_w
+  end
+  cx
+end

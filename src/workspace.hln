@@ -1,0 +1,389 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 buntatoes
+#
+# Multi-tab and split-pane workspace manager. Each pane owns an independent
+# POSIX PTY, VT terminal state machine, and live OS/CWD/git probe.
+
+import "config" as cfgmod
+import "pty" as ptymod
+import "sysprobe" as sp
+import "term" as termmod
+
+const split_horizontal: I32 = 0  # Left | Right
+const split_vertical: I32 = 1    # Top / Bottom
+
+class Pane
+  id: I32
+  pty: ptymod.Pty
+  term: termmod.Terminal
+  probe: sp.PaneProbe
+  rect_x: I32
+  rect_y: I32
+  rect_w: I32
+  rect_h: I32
+
+  def initialize(id: I32, cols: I32, rows: I32, sb_limit: I32, p: ptymod.Pty)
+    @id = id
+    @pty = p
+    @term = termmod.Terminal.new(cols, rows, sb_limit)
+    @probe = sp.PaneProbe.new()
+    @rect_x = 0
+    @rect_y = 0
+    @rect_w = 0
+    @rect_h = 0
+  end
+end
+
+class Tab
+  panes: Array[Pane]
+  active_idx: I32
+  split_mode: I32
+  zoomed: Bool
+
+  def initialize()
+    @panes = Array[Pane].new()
+    @active_idx = 0
+    @split_mode = split_horizontal
+    @zoomed = false
+  end
+end
+
+class Workspace
+  tabs: Array[Tab]
+  active_tab: I32
+  next_pane_id: I32
+  shell_cmd: String
+  init_cmd: String
+  scrollback_limit: I32
+  os_id: sp.OsIdentity
+  cfg: cfgmod.Config
+
+  def initialize(shell_cmd: String, init_cmd: String, sb_limit: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config)
+    @tabs = Array[Tab].new()
+    @active_tab = 0
+    @next_pane_id = 1
+    @shell_cmd = shell_cmd
+    @init_cmd = init_cmd
+    @scrollback_limit = sb_limit
+    @os_id = os_id
+    @cfg = cfg
+  end
+end
+
+def ws_active_tab(ws: Workspace) -> Tab?
+  if ws.tabs.len == 0
+    return nil
+  end
+  if ws.active_tab < 0 or ws.active_tab >= ws.tabs.len.to_i32
+    ws.active_tab = 0
+  end
+  ws.tabs[ws.active_tab.to_usize]
+end
+
+def ws_active_pane(ws: Workspace) -> Pane?
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return nil
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return nil
+  end
+  if t.active_idx < 0 or t.active_idx >= t.panes.len.to_i32
+    t.active_idx = 0
+  end
+  t.panes[t.active_idx.to_usize]
+end
+
+def ws_spawn_pane(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Pane
+  cmd = ""
+  if use_init_cmd
+    cmd = ws.init_cmd
+  end
+  p = ptymod.pty_spawn(ws.shell_cmd, cmd, cwd, cols, rows, px_w, px_h, ws.os_id, ws.cfg)
+  id = ws.next_pane_id
+  ws.next_pane_id += 1
+  Pane.new(id, cols, rows, ws.scrollback_limit, p)
+end
+
+def ws_new_tab(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Void
+  tab = Tab.new()
+  pane = ws_spawn_pane(ws, cwd, cols, rows, px_w, px_h, use_init_cmd)
+  tab.panes.push(pane)
+  tab.active_idx = 0
+  ws.tabs.push(tab)
+  ws.active_tab = ws.tabs.len.to_i32 - 1
+end
+
+def ws_split_active(ws: Workspace, mode: I32, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32, area_w: I32, area_h: I32, pad_x: I32, pad_y: I32) -> Void
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return
+  end
+  t: Tab = t_opt
+  if t.panes.len >= 4
+    return
+  end
+  cwd = ""
+  ap_opt = ws_active_pane(ws)
+  if ap_opt != nil
+    ap: Pane = ap_opt
+    cwd = ap.probe.cwd_full
+  end
+  t.split_mode = mode
+  t.zoomed = false
+  pane = ws_spawn_pane(ws, cwd, 80, 24, area_w, area_h, false)
+  t.panes.push(pane)
+  t.active_idx = t.panes.len.to_i32 - 1
+  ws_layout(ws, cell_w, cell_h, area_x, area_y, area_w, area_h, pad_x, pad_y)
+end
+
+def ws_close_active_pane(ws: Workspace) -> Bool
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return false
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return false
+  end
+  idx = t.active_idx
+  if idx < 0 or idx >= t.panes.len.to_i32
+    idx = 0
+  end
+  ptymod.pty_close(t.panes[idx.to_usize].pty)
+
+  next_panes = Array[Pane].new()
+  i: I32 = 0
+  while i < t.panes.len.to_i32
+    if i != idx
+      next_panes.push(t.panes[i.to_usize])
+    end
+    i += 1
+  end
+  t.panes = next_panes
+  if t.panes.len == 0
+    # Close entire tab
+    next_tabs = Array[Tab].new()
+    ti: I32 = 0
+    while ti < ws.tabs.len.to_i32
+      if ti != ws.active_tab
+        next_tabs.push(ws.tabs[ti.to_usize])
+      end
+      ti += 1
+    end
+    ws.tabs = next_tabs
+    if ws.active_tab >= ws.tabs.len.to_i32 and ws.tabs.len > 0
+      ws.active_tab = ws.tabs.len.to_i32 - 1
+    end
+    return ws.tabs.len > 0
+  end
+  if t.active_idx >= t.panes.len.to_i32
+    t.active_idx = t.panes.len.to_i32 - 1
+  end
+  t.zoomed = false
+  true
+end
+
+def ws_layout(ws: Workspace, cell_w: I32, cell_h: I32, area_x: I32, area_y: I32, area_w: I32, area_h: I32, pad_x: I32, pad_y: I32) -> Void
+  cw = cell_w
+  ch = cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    n = t.panes.len.to_i32
+    if n == 0
+      ti += 1
+      next
+    end
+    if t.zoomed or n == 1
+      pi: I32 = 0
+      while pi < n
+        p = t.panes[pi.to_usize]
+        p.rect_x = area_x
+        p.rect_y = area_y
+        p.rect_w = area_w
+        p.rect_h = area_h
+        cols = (area_w - pad_x * 2) / cw
+        rows = (area_h - pad_y * 2) / ch
+        if cols < 4
+          cols = 4
+        end
+        if rows < 2
+          rows = 2
+        end
+        if p.term.cols != cols or p.term.rows != rows
+          termmod.term_resize(p.term, cols, rows)
+          ptymod.pty_resize(p.pty, cols, rows, area_w, area_h)
+        end
+        pi += 1
+      end
+    elsif t.split_mode == split_horizontal
+      gap: I32 = 2
+      each_w = (area_w - gap * (n - 1)) / n
+      pi: I32 = 0
+      while pi < n
+        p = t.panes[pi.to_usize]
+        px = area_x + pi * (each_w + gap)
+        pw = each_w
+        if pi == n - 1
+          pw = (area_x + area_w) - px
+        end
+        p.rect_x = px
+        p.rect_y = area_y
+        p.rect_w = pw
+        p.rect_h = area_h
+        cols = (pw - pad_x * 2) / cw
+        rows = (area_h - pad_y * 2) / ch
+        if cols < 4
+          cols = 4
+        end
+        if rows < 2
+          rows = 2
+        end
+        if p.term.cols != cols or p.term.rows != rows
+          termmod.term_resize(p.term, cols, rows)
+          ptymod.pty_resize(p.pty, cols, rows, pw, area_h)
+        end
+        pi += 1
+      end
+    else
+      gap: I32 = 2
+      each_h = (area_h - gap * (n - 1)) / n
+      pi: I32 = 0
+      while pi < n
+        p = t.panes[pi.to_usize]
+        py = area_y + pi * (each_h + gap)
+        ph = each_h
+        if pi == n - 1
+          ph = (area_y + area_h) - py
+        end
+        p.rect_x = area_x
+        p.rect_y = py
+        p.rect_w = area_w
+        p.rect_h = ph
+        cols = (area_w - pad_x * 2) / cw
+        rows = (ph - pad_y * 2) / ch
+        if cols < 4
+          cols = 4
+        end
+        if rows < 2
+          rows = 2
+        end
+        if p.term.cols != cols or p.term.rows != rows
+          termmod.term_resize(p.term, cols, rows)
+          ptymod.pty_resize(p.pty, cols, rows, area_w, ph)
+        end
+        pi += 1
+      end
+    end
+    ti += 1
+  end
+end
+
+def ws_poll_io(ws: Workspace) -> Bool
+  any_data = false
+  buf = StaticArray[U8, 8192].zero()
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      p = t.panes[pi]
+      reads: I32 = 0
+      while reads < 16
+        n = ptymod.pty_read_nonblock(p.pty, &buf[0], 8192)
+        if n > 0
+          termmod.term_feed(p.term, &buf[0], n.to_usize)
+          any_data = true
+          reads += 1
+        else
+          break
+        end
+      end
+      reply = termmod.term_take_reply(p.term)
+      if reply.len > 0
+        _ = ptymod.pty_write_str(p.pty, reply)
+      end
+      pi += 1
+    end
+    ti += 1
+  end
+  any_data
+end
+
+def ws_reap_dead(ws: Workspace) -> Bool
+  changed = false
+  ti: I32 = 0
+  while ti < ws.tabs.len.to_i32
+    t = ws.tabs[ti.to_usize]
+    kept = Array[Pane].new()
+    pi: I32 = 0
+    while pi < t.panes.len.to_i32
+      p = t.panes[pi.to_usize]
+      if ptymod.pty_poll_alive(p.pty)
+        kept.push(p)
+      else
+        ptymod.pty_close(p.pty)
+        changed = true
+      end
+      pi += 1
+    end
+    t.panes = kept
+    if t.active_idx >= t.panes.len.to_i32 and t.panes.len > 0
+      t.active_idx = t.panes.len.to_i32 - 1
+    end
+    ti += 1
+  end
+
+  if changed
+    kept_tabs = Array[Tab].new()
+    i: Usize = 0
+    while i < ws.tabs.len
+      if ws.tabs[i].panes.len > 0
+        kept_tabs.push(ws.tabs[i])
+      end
+      i += 1
+    end
+    ws.tabs = kept_tabs
+    if ws.active_tab >= ws.tabs.len.to_i32 and ws.tabs.len > 0
+      ws.active_tab = ws.tabs.len.to_i32 - 1
+    end
+  end
+  changed
+end
+
+def ws_refresh_probes(ws: Workspace, home_dir: String) -> Void
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      p = t.panes[pi]
+      fg_pid = ptymod.pty_fg_pid(p.pty)
+      sp.refresh_pane_probe(p.probe, p.term.osc7_cwd, fg_pid, p.pty.child_pid, home_dir)
+      pi += 1
+    end
+    ti += 1
+  end
+end
+
+def ws_close_all(ws: Workspace) -> Void
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      ptymod.pty_close(t.panes[pi].pty)
+      pi += 1
+    end
+    ti += 1
+  end
+end

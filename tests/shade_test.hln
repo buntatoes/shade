@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and integration tests for shade: VT100/ANSI/truecolor/UTF-8/OSC 7/133,
+# scrollback, Ghostty config parsing, OS/CWD/git probe, and PTY execution.
+
+import "std/test" as test
+import "config" as cfgmod
+import "pty" as ptymod
+import "sysprobe" as sp
+import "telemetry" as telmod
+import "term" as termmod
+
+def feed_esc(t: termmod.Terminal, s: String) -> Void
+  b: U8 = 27
+  termmod.term_feed(t, &b, 1)
+  termmod.term_feed_str(t, s)
+end
+
+def feed_bel(t: termmod.Terminal) -> Void
+  b: U8 = 7
+  termmod.term_feed(t, &b, 1)
+end
+
+def test_vt_sgr_truecolor_and_utf8() -> Void
+  t = termmod.Terminal.new(40, 10, 100)
+  # 24-bit truecolor + bold + Nerd Font Arch icon (U+F303 = EF 8C 83) + ASCII
+  feed_esc(t, "[1;38;2;23;147;209mHello")
+  feed_esc(t, "[0m ")
+  arch_utf8 = StaticArray[U8, 3].zero()
+  arch_utf8[0] = 0xEF
+  arch_utf8[1] = 0x8C
+  arch_utf8[2] = 0x83
+  termmod.term_feed(t, &arch_utf8[0], 3)
+  row0 = termmod.term_visible_row(t, 0)
+  test.assert_eq_i64(row0[0].cp.to_i64, 72, "char H")
+  test.assert_eq_i64(row0[0].fg.to_i64, 0x1793D1, "truecolor fg")
+  test.assert((row0[0].flags & termmod.attr_bold) != 0, "bold flag set")
+  test.assert_eq_i64(row0[5].fg.to_i64, termmod.color_default.to_i64, "reset fg")
+  test.assert_eq_i64(row0[6].cp.to_i64, 0xF303, "Nerd Font Arch glyph decoded")
+end
+
+def test_vt_osc7_title_and_alt_screen() -> Void
+  t = termmod.Terminal.new(40, 6, 50)
+  termmod.term_feed_str(t, "primary")
+  feed_esc(t, "]2;my-title")
+  feed_bel(t)
+  feed_esc(t, "]7;file://host/tmp/my%20dir")
+  feed_bel(t)
+  test.assert_eq_str(t.title, "my-title", "OSC 2 title")
+  test.assert_eq_str(t.osc7_cwd, "/tmp/my dir", "OSC 7 decoded path")
+
+  # Enter alt screen, draw, then exit and verify primary screen preserved
+  feed_esc(t, "[?1049hALT")
+  test.assert(t.in_alt_screen, "in alt screen")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 65, "alt screen A")
+  feed_esc(t, "[?1049l")
+  test.assert(!t.in_alt_screen, "left alt screen")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 112, "primary preserved")
+end
+
+def test_scrollback_and_selection() -> Void
+  t = termmod.Terminal.new(20, 3, 20)
+  termmod.term_feed_str(t, "line1\r\nline2\r\nline3\r\nline4\r\nline5")
+  test.assert(t.scrollback.len >= 2, "scrollback captured")
+  termmod.term_scroll_view(t, 2)
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[4].cp.to_i64, 49, "scrolled to line1")
+  t.sel_start_x = 0
+  t.sel_start_y = 0
+  t.sel_end_x = 4
+  t.sel_end_y = 0
+  t.sel_active = true
+  test.assert_eq_str(termmod.term_selected_text(t), "line1", "selection extraction")
+end
+
+def test_ghostty_config_parser() -> Void
+  c = cfgmod.Config.new()
+  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\npalette = 4=#123456\n")
+  test.assert_eq_i64(c.bg.to_i64, 0x282A36, "dracula bg")
+  test.assert_eq_i64(c.font_size.to_i64, 18, "font size")
+  test.assert_eq_i64(c.cursor_style.to_i64, cfgmod.cursor_bar.to_i64, "cursor bar")
+  test.assert(!c.cursor_blink, "blink disabled")
+  test.assert_eq_i64(c.status_bar.to_i64, cfgmod.bar_top.to_i64, "status bar top")
+  test.assert_eq_i64(c.palette[4].to_i64, 0x123456, "palette override")
+end
+
+def test_sysprobe_paths_and_os() -> Void
+  os_id = sp.detect_os_identity()
+  test.assert(os_id.label.len > 0, "os label detected")
+  test.assert(os_id.icon_cp != 0, "os icon cp set")
+  test.assert_eq_str(sp.shorten_path("/home/user", "/home/user"), "~", "home tilde")
+  test.assert_eq_str(sp.shorten_path("/home/user/proj", "/home/user"), "~/proj", "short home subpath")
+  test.assert_eq_str(sp.parse_osc7_path("file://box/var/log/test%20dir"), "/var/log/test dir", "osc7 uri")
+end
+
+def test_telemetry_parsers() -> Void
+  tot: U64 = 0
+  idl: U64 = 0
+  test.assert(telmod.parse_proc_stat_line("cpu  100 20 30 800 50 0 0 0", &tot, &idl), "parse proc stat")
+  test.assert_eq_i64(tot.to_i64, 1000, "cpu total ticks")
+  test.assert_eq_i64(idl.to_i64, 850, "cpu idle+iowait ticks")
+
+  um: U64 = 0
+  tm: U64 = 0
+  rp: I32 = 0
+  mi = "MemTotal:       65536000 kB\nMemFree:        10000000 kB\nMemAvailable:   49152000 kB\n"
+  test.assert(telmod.parse_meminfo_text(mi, &um, &tm, &rp), "parse meminfo")
+  test.assert_eq_i64(rp.to_i64, 25, "ram pct")
+  test.assert_eq_str(telmod.format_ram_short(1536), "1.5G", "ram short GB")
+  test.assert_eq_str(telmod.format_ram_short(512), "512M", "ram short MB")
+  test.assert_eq_i64(telmod.parse_millideg_c("45250\n").to_i64, 45, "millideg temp")
+  test.assert_eq_i64(telmod.spark_cp_for_pct(100).to_i64, 0x2588, "sparkline full bar")
+end

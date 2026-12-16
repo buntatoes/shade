@@ -1,0 +1,9 @@
+[package]
+name = "shade"
+version = "0.1.0"
+license = "PolyForm-Noncommercial-1.0.0"
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlwin = { github = "buntatoes/hllibs", tag = "v0.4.1", subdir = "hlwin" }
