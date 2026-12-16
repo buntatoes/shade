@@ -2,6 +2,22 @@
 
 All notable changes to `shade` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **VT Emulator, Wide Characters & Selection (`src/term.hln`, `tests/shade_core_bugs_test.hln`):**
+  - Added Unicode width handling for East Asian wide characters, emoji, and zero-width combining marks while keeping Nerd Font PUA glyphs single-width, tracked continuation cells (`attr_wide_cont`), cleared orphaned halves on partial overwrites/edits/narrow resizes, and snapped selection boundaries atomically across wide characters without inserting spurious spaces.
+  - Hardened CSI prefix/intermediate dispatch and saturating parameter parsing, added ITU T.416 colon-subparameter SGR support (`38:2::r:g:b`, `4:0`–`4:5`, `58`), `attr_hidden` (SGR 8/28), strict streaming UTF-8 validation (`U+FFFD` replacement for overlongs/surrogates/truncations), margin-aware cursor movement, `DECOM`, `REP`, `CHT`/`CBT`/`HPA`/`HPR`/`VPR`, `DECSTR`, `DECSCNM` (`?5`), `DECSET 1004`/`1048`/`2026`, `ED 3` scrollback-only clear with selection adjustment, OSC 8/10/11/52 handling, and viewport-offset mapping for dirty rows when scrolled back.
+- **Display, Wayland/X11, Font Rasterizer & Rendering (`src/{display,render,font,scale,main}.hln`, `tests/shade_render_bugs_test.hln`):**
+  - Prevented Wayland `wl_shm` overwrites when both compositor buffers are busy (`wl_buffer.release` tracking), looped partial socket writes with `POLLOUT`, froze per-buffer logical dimensions and integer scale at SHM allocation, added dynamic `libxkbcommon` keymap/compose/CapsLock support and clean key-repeat cancellation, and upgraded Wayland/X11 clipboard handling to non-blocking 1 MiB dynamic buffers with `SIGPIPE` protection and empty-selection clearing.
+  - Fixed X11 `FocusIn`/`FocusOut` modifier resets, Unicode and F1–F12 keysym decoding, zero-dimension damage guards, and `_NET_WM_NAME` UTF-8 titles; wired `DECSET 1004` focus reporting, `DECSET 2026` synchronized output (200 ms timeout), OSC 10/11 theme color sync, and OSC 52 base64 clipboard writes.
+  - Fixed FreeType negative `pitch` row order, `MONO`/`GRAY2`/`GRAY4`/`BGRA` bitmap unpacking, Porter-Duff premultiplied color glyph blending, hash-cache eviction on probe saturation, and init-failure handle cleanup.
+  - Switched row rendering to a 2-pass clipped pane-interior pipeline honoring wide characters, `attr_hidden`, and `DECSCNM` reverse video, clipped inline prompt widgets and scrollbars to pane bounds with accurate `DamageRect` tracking, fixed tiny-window layout clamping in `scale.hln`, replaced fixed 8 ms busy polling with multi-FD `poll()` + non-blocking `pty_write_nonblock` FIFO write queues, fixed single-tab `Alt+1..9` forwarding, single-frame press+release selection drags, chrome click bounds, last-pane exit, and full live config reload (`Ctrl+Shift+,`).
+- **PTY, Workspace, Config, Shell Prompt & Probes (`src/{pty,workspace,config,shell_prompt,sysprobe,telemetry}.hln`, `Makefile`):**
+  - Set `FD_CLOEXEC` before `fork()`, enabled Linux `IUTF8` on slave PTYs, added non-blocking `pty_write_nonblock`, bounded retry loops in `pty_write_bytes`/`pty_read_nonblock`, process-group `SIGHUP`/reap loops on close, and even split remainder distribution + focus/zoom restoration in `workspace.hln`.
+  - Added quote unescaping, inline comment handling, `#RGB`/`0xRRGGBB` hex colors, decimal `%` opacity, tokenized widget lists, and clean Omarchy theme reloads in `config.hln`; eliminated shell prompt injection while preserving existing bash `PROMPT_COMMAND` and zsh `precmd_functions`/`ZDOTDIR`; improved deleted-cwd handling, `.git` worktree resolution, `shorten_path`, `parse_osc7_path`, and atomic `0600` telemetry writes with negative-temperature rejection.
+  - Updated `Makefile` `make test` to run `tests/shade_test.hln`, `tests/shade_core_bugs_test.hln`, and `tests/shade_render_bugs_test.hln`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Changed

@@ -99,15 +99,86 @@ class Config
   end
 end
 
-def parse_hex_color(raw: String) -> U32?
+def parse_config_value(raw: String) -> String
   s = str.trim(raw)
-  if s.len >= 2 and s[0] == 34 and s[s.len - 1] == 34
-    s = s.slice(1, s.len - 1).to_string
-  elsif s.len >= 2 and s[0] == 39 and s[s.len - 1] == 39
-    s = s.slice(1, s.len - 1).to_string
+  if s.len == 0
+    return ""
   end
+  # Quoted string value: strip surrounding quotes and ignore trailing inline comments
+  if s[0] == 34 or s[0] == 39
+    q = s[0]
+    out = Array[U8].new()
+    i: Usize = 1
+    while i < s.len
+      ch = s[i]
+      if q == 34 and ch == 92 and i + 1 < s.len
+        nxt = s[i + 1]
+        if nxt == 34 or nxt == 92
+          out.push(nxt)
+          i += 2
+          next
+        end
+      end
+      if ch == q
+        return out.as_slice.to_string
+      end
+      out.push(ch)
+      i += 1
+    end
+    return s
+  end
+
+  # Unquoted value: strip trailing "# comment" preceded by whitespace,
+  # while preserving leading hex prefixes (e.g. "#1a1b26" or "4 = #7aa2f7").
+  prev_non_ws: U8 = 0
+  seen_ws_after_token = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 32 or ch == 9
+      if prev_non_ws != 0
+        seen_ws_after_token = true
+      end
+    elsif ch == 35 and seen_ws_after_token and prev_non_ws != 61
+      return str.trim(s.slice(0, i).to_string)
+    else
+      prev_non_ws = ch
+      seen_ws_after_token = false
+    end
+    i += 1
+  end
+  s
+end
+
+def hex_digit_val(ch: U8) -> I32
+  if ch >= 48 and ch <= 57
+    return (ch - 48).to_i32
+  elsif ch >= 65 and ch <= 70
+    return (ch - 55).to_i32
+  elsif ch >= 97 and ch <= 102
+    return (ch - 87).to_i32
+  end
+  -1
+end
+
+def parse_hex_color(raw: String) -> U32?
+  s = parse_config_value(raw)
   if s.len > 0 and s[0] == 35
     s = s.slice(1, s.len).to_string
+  elsif s.len >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88)
+    s = s.slice(2, s.len).to_string
+  end
+  if s.len == 3
+    r = hex_digit_val(s[0])
+    g = hex_digit_val(s[1])
+    b = hex_digit_val(s[2])
+    if r < 0 or g < 0 or b < 0
+      return nil
+    end
+    rr = ((r << 4) | r).to_u32
+    gg = ((g << 4) | g).to_u32
+    bb = ((b << 4) | b).to_u32
+    return (rr << 16) | (gg << 8) | bb
   end
   if s.len != 6
     return nil
@@ -115,15 +186,7 @@ def parse_hex_color(raw: String) -> U32?
   acc: U32 = 0
   i: Usize = 0
   while i < 6
-    ch = s[i]
-    v: I32 = -1
-    if ch >= 48 and ch <= 57
-      v = (ch - 48).to_i32
-    elsif ch >= 65 and ch <= 70
-      v = (ch - 55).to_i32
-    elsif ch >= 97 and ch <= 102
-      v = (ch - 87).to_i32
-    end
+    v = hex_digit_val(s[i])
     if v < 0
       return nil
     end
@@ -133,28 +196,38 @@ def parse_hex_color(raw: String) -> U32?
   acc
 end
 
+def clamp_byte_i32(v: I32) -> U32
+  if v < 0
+    return 0
+  elsif v > 255
+    return 255
+  end
+  v.to_u32
+end
+
 def darken_rgb(rgb: U32, factor_pct: I32) -> U32
-  r = (((rgb >> 16) & 0xFF).to_i32 * factor_pct) / 100
-  g = (((rgb >> 8) & 0xFF).to_i32 * factor_pct) / 100
-  b = ((rgb & 0xFF).to_i32 * factor_pct) / 100
-  if r > 255
-    r = 255
+  f = factor_pct
+  if f < 0
+    f = 0
   end
-  if g > 255
-    g = 255
-  end
-  if b > 255
-    b = 255
-  end
-  (r.to_u32 << 16) | (g.to_u32 << 8) | b.to_u32
+  r = clamp_byte_i32((((rgb >> 16) & 0xFF).to_i32 * f) / 100)
+  g = clamp_byte_i32((((rgb >> 8) & 0xFF).to_i32 * f) / 100)
+  b = clamp_byte_i32(((rgb & 0xFF).to_i32 * f) / 100)
+  (r << 16) | (g << 8) | b
 end
 
 def blend_rgb_u32(a: U32, b: U32, pct_b: I32) -> U32
-  pa = 100 - pct_b
-  r = ((((a >> 16) & 0xFF).to_i32 * pa) + (((b >> 16) & 0xFF).to_i32 * pct_b)) / 100
-  g = ((((a >> 8) & 0xFF).to_i32 * pa) + (((b >> 8) & 0xFF).to_i32 * pct_b)) / 100
-  bl = (((a & 0xFF).to_i32 * pa) + ((b & 0xFF).to_i32 * pct_b)) / 100
-  (r.to_u32 << 16) | (g.to_u32 << 8) | bl.to_u32
+  pb = pct_b
+  if pb < 0
+    pb = 0
+  elsif pb > 100
+    pb = 100
+  end
+  pa = 100 - pb
+  r = clamp_byte_i32(((((a >> 16) & 0xFF).to_i32 * pa) + (((b >> 16) & 0xFF).to_i32 * pb)) / 100)
+  g = clamp_byte_i32(((((a >> 8) & 0xFF).to_i32 * pa) + (((b >> 8) & 0xFF).to_i32 * pb)) / 100)
+  bl = clamp_byte_i32((((a & 0xFF).to_i32 * pa) + ((b & 0xFF).to_i32 * pb)) / 100)
+  (r << 16) | (g << 8) | bl
 end
 
 def apply_theme_preset(cfg: Config, name_in: String) -> Void
@@ -322,6 +395,7 @@ def try_load_omarchy_theme(cfg: Config) -> Bool
     c: U32 = c_opt
     if k == "background"
       cfg.bg = c
+      cfg.cursor_fg = c
       applied = true
     elsif k == "foreground"
       cfg.fg = c
@@ -356,10 +430,7 @@ def parse_bool_cfg(v: String) -> Bool
 end
 
 def parse_opacity_pct(raw: String) -> I32?
-  s = str.trim(raw)
-  if s.len >= 2 and ((s[0] == 34 and s[s.len - 1] == 34) or (s[0] == 39 and s[s.len - 1] == 39))
-    s = str.trim(s.slice(1, s.len - 1).to_string)
-  end
+  s = str.trim(parse_config_value(raw))
   if s.len == 0
     return nil
   end
@@ -391,7 +462,7 @@ def parse_opacity_pct(raw: String) -> I32?
         frac_scale = frac_scale / 10
         frac = frac + d * frac_scale
       end
-    elsif ch == 46 and !seen_dot and !is_pct
+    elsif ch == 46 and !seen_dot
       seen_dot = true
     else
       return nil
@@ -405,6 +476,9 @@ def parse_opacity_pct(raw: String) -> I32?
   pct: I32 = 100
   if is_pct
     pct = whole
+    if frac >= 500
+      pct += 1
+    end
   elsif seen_dot or whole <= 1
     pct = (whole * 1000 + frac + 5) / 10
   else
@@ -436,6 +510,44 @@ def cfg_show_logo_prompt(cfg: Config) -> Bool
   cfg.os_logo_mode == os_logo_prompt or cfg.os_logo_mode == os_logo_both
 end
 
+def parse_widget_tokens(cfg: Config, raw: String) -> Void
+  low = str.to_lower(raw)
+  cfg.widget_cpu = false
+  cfg.widget_ram = false
+  cfg.widget_cpu_temp = false
+  cfg.widget_gpu_temp = false
+  cfg.widget_sparkline = true
+
+  start: Usize = 0
+  i: Usize = 0
+  while i <= low.len
+    at_end = (i == low.len)
+    is_sep = at_end
+    if !at_end
+      ch = low[i]
+      is_sep = (ch == 44 or ch == 32 or ch == 9 or ch == 59)
+    end
+    if is_sep
+      if i > start
+        tok = low.slice(start, i).to_string
+        if tok == "cpu"
+          cfg.widget_cpu = true
+        elsif tok == "ram" or tok == "mem"
+          cfg.widget_ram = true
+        elsif tok == "temp" or tok == "cpu_temp" or tok == "cpu-temp" or tok == "cputemp"
+          cfg.widget_cpu_temp = true
+        elsif tok == "gpu" or tok == "gpu_temp" or tok == "gpu-temp" or tok == "gputemp"
+          cfg.widget_gpu_temp = true
+        elsif tok == "nospark" or tok == "no-spark" or tok == "no_spark"
+          cfg.widget_sparkline = false
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+end
+
 def apply_config_text(cfg: Config, text: String) -> Void
   lines = str.split(text, 10)
   for line in lines
@@ -449,15 +561,15 @@ def apply_config_text(cfg: Config, text: String) -> Void
     end
     eq: Usize = eq_opt
     k = str.to_lower(str.trim(t.slice(0, eq).to_string))
-    v = str.trim(t.slice(eq + 1, t.len).to_string)
+    raw_v = t.slice(eq + 1, t.len).to_string
+    v = parse_config_value(raw_v)
 
     if k == "theme"
       cfg.theme_name = v
       low = str.to_lower(v)
       if low == "auto" or low == "omarchy"
-        if !try_load_omarchy_theme(cfg)
-          apply_theme_preset(cfg, "tokyo-night")
-        end
+        apply_theme_preset(cfg, "tokyo-night")
+        _ = try_load_omarchy_theme(cfg)
       else
         apply_theme_preset(cfg, v)
       end
@@ -536,12 +648,7 @@ def apply_config_text(cfg: Config, text: String) -> Void
         cfg.widget_position = widget_inline
       end
     elsif k == "widgets"
-      low = str.to_lower(v)
-      cfg.widget_cpu = str.contains(low, "cpu")
-      cfg.widget_ram = str.contains(low, "ram") or str.contains(low, "mem")
-      cfg.widget_cpu_temp = str.contains(low, "temp") or str.contains(low, "cpu_temp")
-      cfg.widget_gpu_temp = str.contains(low, "gpu")
-      cfg.widget_sparkline = !str.contains(low, "nospark")
+      parse_widget_tokens(cfg, v)
     elsif k == "shell-integration"
       cfg.shell_integration = parse_bool_cfg(v)
     elsif k == "shell" or k == "command"
@@ -558,6 +665,8 @@ def apply_config_text(cfg: Config, text: String) -> Void
       c = parse_hex_color(v)
       if c != nil
         cfg.fg = c
+        cfg.bar_pill_bg = blend_rgb_u32(cfg.bg, cfg.fg, 12)
+        cfg.border_color = blend_rgb_u32(cfg.bg, cfg.fg, 18)
       end
     elsif k == "accent"
       c = parse_hex_color(v)

@@ -14,6 +14,8 @@ run: build
 
 test:
 	$(HLC) test -I src tests/shade_test.hln
+	$(HLC) test -I src tests/shade_core_bugs_test.hln
+	$(HLC) test -I src tests/shade_render_bugs_test.hln
 
 install: build
 	@mkdir -p $(PREFIX)/bin $(PREFIX)/share/applications $(PREFIX)/share/icons/hicolor/scalable/apps

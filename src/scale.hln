@@ -98,26 +98,46 @@ def scale_compute_pane_area(
   out_h: Ptr[I32]
 ) -> Void
   _ = buf_w
+  if buf_h <= 0
+    out_y.* = 0
+    out_h.* = 1
+    return
+  end
+  ch = cell_h
+  if ch < 6
+    ch = 16
+  end
   bar_pad = scale_px(10, scale_x120)
   tab_h: I32 = 0
   if tab_count > 1
-    tab_h = cell_h + bar_pad
+    tab_h = ch + bar_pad
   end
   bar_h: I32 = 0
   if bar_mode != 2
-    bar_h = cell_h + bar_pad
+    bar_h = ch + bar_pad
   end
+  py: I32 = tab_h
   if bar_mode == 1
-    out_y.* = tab_h + bar_h
-    out_h.* = buf_h - tab_h - bar_h
-  else
-    out_y.* = tab_h
-    out_h.* = buf_h - tab_h - bar_h
+    py = tab_h + bar_h
   end
-  min_h = scale_px(40, scale_x120)
-  if out_h.* < min_h
-    out_h.* = min_h
+  avail = buf_h - tab_h - bar_h
+  if avail < 1
+    avail = 1
   end
+  if py > buf_h - avail
+    py = buf_h - avail
+  end
+  if py < 0
+    py = 0
+  end
+  if avail > buf_h - py
+    avail = buf_h - py
+    if avail < 1
+      avail = 1
+    end
+  end
+  out_y.* = py
+  out_h.* = avail
 end
 
 # Compute terminal grid columns and rows from physical pane area and cell metrics.
@@ -140,13 +160,33 @@ def scale_compute_grid(
   if ch < 6
     ch = 16
   end
-  cols = (area_w - pad_x * 2) / cw
-  rows = (area_h - pad_y * 2) / ch
-  if cols < 4
-    cols = 4
+  px = pad_x
+  if px < 0
+    px = 0
   end
-  if rows < 2
-    rows = 2
+  py = pad_y
+  if py < 0
+    py = 0
+  end
+  inner_w = area_w.to_i64 - px.to_i64 * 2
+  inner_h = area_h.to_i64 - py.to_i64 * 2
+  cols: I32 = 4
+  if inner_w > 0
+    c64 = inner_w / cw.to_i64
+    if c64 > 4096
+      cols = 4096
+    elsif c64 > 4
+      cols = c64.to_i32
+    end
+  end
+  rows: I32 = 2
+  if inner_h > 0
+    r64 = inner_h / ch.to_i64
+    if r64 > 4096
+      rows = 4096
+    elsif r64 > 2
+      rows = r64.to_i32
+    end
   end
   out_cols.* = cols
   out_rows.* = rows
@@ -190,10 +230,10 @@ def scroll_fixed_to_v120(rem: Ptr[I32], axis_fixed: I32) -> I32
   if (rem.* > 0 and axis_fixed < 0) or (rem.* < 0 and axis_fixed > 0)
     rem.* = 0
   end
-  total = rem.* + axis_fixed
+  total = rem.*.to_i64 + axis_fixed.to_i64
   dv = total / 32
-  rem.* = total - dv * 32
-  dv
+  rem.* = (total - dv * 32).to_i32
+  dv.to_i32
 end
 
 # Threshold in v120 units per single terminal line for a configured lines-per-notch count.
@@ -227,9 +267,10 @@ def scroll_accum_feed(acc: Ptr[ScrollAccum], delta_v120: I32, unit_v120: I32, st
     if (acc.rem > 0 and delta_v120 < 0) or (acc.rem < 0 and delta_v120 > 0)
       acc.rem = 0
     end
-    total = acc.rem + delta_v120
-    steps = total / unit_v120
-    acc.rem = total - steps * unit_v120
+    total = acc.rem.to_i64 + delta_v120.to_i64
+    s64 = total / unit_v120.to_i64
+    steps = s64.to_i32
+    acc.rem = (total - s64 * unit_v120.to_i64).to_i32
   end
   if stop
     acc.rem = 0

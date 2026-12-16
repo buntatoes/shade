@@ -367,16 +367,35 @@ def detect_os_identity() -> OsIdentity
   parse_os_release_identity(os_n, raw)
 end
 
+def strip_trailing_slashes(p: String) -> String
+  end_i = p.len
+  while end_i > 1 and p[end_i - 1] == 47
+    end_i -= 1
+  end
+  if end_i == p.len
+    return p
+  end
+  p.slice(0, end_i).to_string
+end
+
 def shorten_path(full_path: String, home_dir: String) -> String
   if full_path.len == 0
     return "~"
   end
-  p = full_path
-  if home_dir.len > 0 and p == home_dir
+  p = strip_trailing_slashes(full_path)
+  h = ""
+  if home_dir.len > 0
+    h = strip_trailing_slashes(home_dir)
+  end
+  if h.len > 0 and p == h
     return "~"
   end
-  if home_dir.len > 0 and str.starts_with(p, home_dir) and p.len > home_dir.len and p[home_dir.len] == 47
-    p = "~" + p.slice(home_dir.len, p.len).to_string
+  if h.len > 0
+    if h == "/" and p.len > 1 and p[0] == 47
+      p = "~" + p
+    elsif str.starts_with(p, h) and p.len > h.len and p[h.len] == 47
+      p = "~" + p.slice(h.len, p.len).to_string
+    end
   end
   if p.len <= 34
     return p
@@ -398,13 +417,26 @@ def shorten_path(full_path: String, home_dir: String) -> String
   "/.../#{p1}/#{p2}"
 end
 
+def normalize_proc_cwd(raw: String) -> String
+  if raw.len == 0
+    return ""
+  end
+  if str.ends_with(raw, " (deleted)") and !fs.exists(raw)
+    if raw.len <= 10
+      return ""
+    end
+    return raw.slice(0, raw.len - 10).to_string
+  end
+  raw
+end
+
 def probe_pid_cwd(pid: I32) -> String
   if pid <= 0
     return ""
   end
   link_path = "/proc/#{pid}/cwd"
-  buf = StaticArray[U8, 1024].zero()
-  n = sp_readlink(link_path.cstr, &buf[0], 1023)
+  buf = StaticArray[U8, 4096].zero()
+  n = sp_readlink(link_path.cstr, &buf[0], 4095)
   if n <= 0
     return ""
   end
@@ -415,7 +447,7 @@ def probe_pid_cwd(pid: I32) -> String
     out.push(buf[i])
     i += 1
   end
-  out.as_slice.to_string
+  normalize_proc_cwd(out.as_slice.to_string)
 end
 
 def probe_pid_comm(pid: I32) -> String
@@ -430,27 +462,77 @@ def probe_pid_comm(pid: I32) -> String
   str.trim(txt)
 end
 
+def parse_git_head_text(txt: String) -> String
+  line = txt
+  nl_opt = str.index_of(txt, "\n")
+  if nl_opt != nil
+    nl: Usize = nl_opt
+    line = txt.slice(0, nl).to_string
+  end
+  t = str.trim(line)
+  if str.starts_with(t, "ref: refs/heads/")
+    return t.slice(16, t.len).to_string
+  elsif str.starts_with(t, "ref: ")
+    return t.slice(5, t.len).to_string
+  elsif t.len >= 7
+    return t.slice(0, 7).to_string
+  end
+  ""
+end
+
+def resolve_git_dir(dir: String) -> String
+  dot_git = "#{dir}/.git"
+  if dir == "/"
+    dot_git = "/.git"
+  end
+  if fs.is_dir(dot_git)
+    return dot_git
+  end
+  if fs.is_file(dot_git)
+    raw_opt = fs.read_file(dot_git)
+    if raw_opt != nil
+      raw: String = raw_opt
+      line = raw
+      nl_opt = str.index_of(raw, "\n")
+      if nl_opt != nil
+        nl: Usize = nl_opt
+        line = raw.slice(0, nl).to_string
+      end
+      t = str.trim(line)
+      if str.starts_with(t, "gitdir:")
+        gd = str.trim(t.slice(7, t.len).to_string)
+        if gd.len > 0
+          gd = strip_trailing_slashes(gd)
+          if gd[0] == 47
+            return gd
+          end
+          if dir == "/"
+            return "/#{gd}"
+          end
+          return "#{dir}/#{gd}"
+        end
+      end
+    end
+  end
+  ""
+end
+
 def probe_git_branch(cwd: String) -> String
   if cwd.len == 0
     return ""
   end
-  cur = cwd
+  cur = strip_trailing_slashes(cwd)
   depth: I32 = 0
-  while depth < 12 and cur.len > 0
-    head_path = "#{cur}/.git/HEAD"
-    if fs.exists(head_path)
-      txt_opt = fs.read_file(head_path)
-      if txt_opt == nil
-        return ""
-      end
-      txt: String = txt_opt
-      t = str.trim(txt)
-      if str.starts_with(t, "ref: refs/heads/")
-        return t.slice(16, t.len).to_string
-      elsif str.starts_with(t, "ref: ")
-        return t.slice(5, t.len).to_string
-      elsif t.len >= 7
-        return t.slice(0, 7).to_string
+  while depth < 64 and cur.len > 0
+    gd = resolve_git_dir(cur)
+    if gd.len > 0
+      head_path = "#{gd}/HEAD"
+      if fs.exists(head_path)
+        txt_opt = fs.read_file(head_path)
+        if txt_opt == nil
+          return ""
+        end
+        return parse_git_head_text(txt_opt)
       end
       return ""
     end
@@ -485,14 +567,20 @@ def probe_project_badge(cwd: String) -> String
 end
 
 def parse_osc7_path(uri: String) -> String
-  # file://hostname/path/to/dir -> /path/to/dir (with %20 decoding)
-  if !str.starts_with(uri, "file://")
+  # file://hostname/path/to/dir -> /path/to/dir (case-insensitive scheme, %xx decoding, reject NUL)
+  if uri.len < 7
+    return ""
+  end
+  if str.to_lower(uri.slice(0, 7).to_string) != "file://"
     return ""
   end
   rest = uri.slice(7, uri.len).to_string
   slash: Isize = -1
   i: Usize = 0
   while i < rest.len
+    if rest[i] == 0
+      return ""
+    end
     if rest[i] == 47
       slash = i.to_isize
       break
@@ -506,11 +594,18 @@ def parse_osc7_path(uri: String) -> String
   out = Array[U8].new()
   j: Usize = 0
   while j < raw.len
+    if raw[j] == 0
+      return ""
+    end
     if raw[j] == 37 and j + 2 < raw.len
       hi = hex_val(raw[j + 1])
       lo = hex_val(raw[j + 2])
       if hi >= 0 and lo >= 0
-        out.push(((hi << 4) | lo).to_u8)
+        b = ((hi << 4) | lo).to_u8
+        if b == 0
+          return ""
+        end
+        out.push(b)
         j += 3
         next
       end
@@ -533,21 +628,47 @@ def hex_val(ch: U8) -> I32
 end
 
 def refresh_pane_probe(probe: PaneProbe, osc7_cwd: String, fg_pid: I32, shell_pid: I32, home_dir: String) -> Void
-  cwd = osc7_cwd
-  if cwd.len == 0
-    cwd = probe_pid_cwd(fg_pid)
+  cwd = ""
+  if fg_pid > 0 and shell_pid > 0 and fg_pid != shell_pid
+    fg_cwd = probe_pid_cwd(fg_pid)
+    sh_cwd = probe_pid_cwd(shell_pid)
+    if fg_cwd.len > 0 and fg_cwd != sh_cwd
+      cwd = fg_cwd
+    elsif osc7_cwd.len > 0
+      cwd = osc7_cwd
+    elsif fg_cwd.len > 0
+      cwd = fg_cwd
+    else
+      cwd = sh_cwd
+    end
+  else
+    cwd = osc7_cwd
+    if cwd.len > 0 and !fs.exists(cwd)
+      live = probe_pid_cwd(fg_pid)
+      if live.len == 0 and shell_pid != fg_pid
+        live = probe_pid_cwd(shell_pid)
+      end
+      if live.len > 0
+        cwd = live
+      end
+    end
+    if cwd.len == 0
+      cwd = probe_pid_cwd(fg_pid)
+    end
+    if cwd.len == 0 and shell_pid != fg_pid
+      cwd = probe_pid_cwd(shell_pid)
+    end
   end
-  if cwd.len == 0 and shell_pid != fg_pid
-    cwd = probe_pid_cwd(shell_pid)
-  end
+
   if cwd.len > 0 and cwd != probe.cwd_full
     probe.cwd_full = cwd
     probe.cwd_short = shorten_path(cwd, home_dir)
     probe.git_branch = probe_git_branch(cwd)
     probe.project_badge = probe_project_badge(cwd)
   elsif cwd.len > 0
-    # Re-check git branch in case user switched branches in same directory
+    # Re-check git branch and project badge in case state changed in same directory
     probe.git_branch = probe_git_branch(cwd)
+    probe.project_badge = probe_project_badge(cwd)
   end
 
   comm = probe_pid_comm(fg_pid)

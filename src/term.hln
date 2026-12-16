@@ -17,6 +17,8 @@ const attr_italic: U8 = 0x04
 const attr_underline: U8 = 0x08
 const attr_inverse: U8 = 0x10
 const attr_strike: U8 = 0x20
+const attr_hidden: U8 = 0x40
+const attr_wide_cont: U8 = 0x80
 
 const parse_ground: I32 = 0
 const parse_esc: I32 = 1
@@ -26,6 +28,7 @@ const parse_osc_esc: I32 = 4
 const parse_esc_charset: I32 = 5
 const parse_dcs: I32 = 6
 const parse_dcs_esc: I32 = 7
+const parse_esc_hash: I32 = 8
 
 struct Cell
   cp: U32
@@ -91,6 +94,81 @@ def clone_row(src: Array[Cell]) -> Array[Cell]
   out
 end
 
+def term_char_width(cp: U32) -> I32
+  if cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)
+    return 0
+  end
+  if cp < 0x0300
+    return 1
+  end
+  # Zero-width combining marks (Mn/Me), format controls (Cf), variation selectors,
+  # and Hangul Jamo medial/final vowels/consonants. Checked before wide ranges
+  # because CJK combining marks (U+302A..U+302D, U+3099..U+309A) fall inside them.
+  if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489) or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or (cp >= 0x05C1 and cp <= 0x05C2) or (cp >= 0x05C4 and cp <= 0x05C5) or cp == 0x05C7
+    return 0
+  end
+  if (cp >= 0x0610 and cp <= 0x061A) or cp == 0x061C or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DD) or (cp >= 0x06DF and cp <= 0x06E4) or (cp >= 0x06E7 and cp <= 0x06E8) or (cp >= 0x06EA and cp <= 0x06ED)
+    return 0
+  end
+  if cp == 0x0711 or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x07A6 and cp <= 0x07B0) or (cp >= 0x07EB and cp <= 0x07F3) or cp == 0x07FD or (cp >= 0x0901 and cp <= 0x0902) or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D or (cp >= 0x0951 and cp <= 0x0957)
+    return 0
+  end
+  if cp == 0x0E31 or (cp >= 0x0E34 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E) or (cp >= 0x1160 and cp <= 0x11FF) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+    return 0
+  end
+  if (cp >= 0x200B and cp <= 0x200F) or (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2060 and cp <= 0x206F) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0x302A and cp <= 0x302D) or (cp >= 0x3099 and cp <= 0x309A)
+    return 0
+  end
+  if (cp >= 0xD7B0 and cp <= 0xD7FF) or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F) or cp == 0xFEFF or (cp >= 0xFFF9 and cp <= 0xFFFB) or (cp >= 0xE0100 and cp <= 0xE01EF)
+    return 0
+  end
+  # Private Use Area (Nerd Fonts / Powerline glyphs) remain single-width cells.
+  if (cp >= 0xE000 and cp <= 0xF8FF) or (cp >= 0xF0000 and cp <= 0x10FFFF)
+    return 1
+  end
+  # East Asian Wide / Fullwidth and Emoji_Presentation=Yes codepoints.
+  if (cp >= 0x1100 and cp <= 0x115F) or cp == 0x2329 or cp == 0x232A
+    return 2
+  end
+  if (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23EC) or cp == 0x23F0 or cp == 0x23F3 or (cp >= 0x25FD and cp <= 0x25FE) or (cp >= 0x2614 and cp <= 0x2615) or (cp >= 0x2648 and cp <= 0x2653) or cp == 0x267F or cp == 0x2693 or cp == 0x26A1 or (cp >= 0x26AA and cp <= 0x26AB) or (cp >= 0x26BD and cp <= 0x26BE) or (cp >= 0x26C4 and cp <= 0x26C5) or cp == 0x26CE or cp == 0x26D4 or cp == 0x26EA or (cp >= 0x26F2 and cp <= 0x26F3) or cp == 0x26F5 or cp == 0x26FA or cp == 0x26FD or cp == 0x2705 or (cp >= 0x270A and cp <= 0x270B) or cp == 0x2728 or cp == 0x274C or cp == 0x274E or (cp >= 0x2753 and cp <= 0x2755) or cp == 0x2757 or (cp >= 0x2795 and cp <= 0x2797) or cp == 0x27B0 or cp == 0x27BF or (cp >= 0x2B1B and cp <= 0x2B1C) or cp == 0x2B50 or cp == 0x2B55
+    return 2
+  end
+  if (cp >= 0x2E80 and cp <= 0xA4CF and cp != 0x303F) or (cp >= 0xA960 and cp <= 0xA97F) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE19) or (cp >= 0xFE30 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6)
+    return 2
+  end
+  if (cp >= 0x16FE0 and cp <= 0x16FE4) or (cp >= 0x16FF0 and cp <= 0x16FF1) or (cp >= 0x17000 and cp <= 0x187F7) or (cp >= 0x18800 and cp <= 0x18CD5) or (cp >= 0x18D00 and cp <= 0x18D08) or (cp >= 0x1AFF0 and cp <= 0x1B2FF)
+    return 2
+  end
+  if cp == 0x1F004 or cp == 0x1F0CF or cp == 0x1F18E or (cp >= 0x1F191 and cp <= 0x1F19A) or (cp >= 0x1F1E6 and cp <= 0x1F1FF) or (cp >= 0x1F200 and cp <= 0x1F2FF) or (cp >= 0x1F300 and cp <= 0x1F64F) or (cp >= 0x1F680 and cp <= 0x1F6FF) or (cp >= 0x1F900 and cp <= 0x1F9FF) or (cp >= 0x1FA70 and cp <= 0x1FAFF)
+    return 2
+  end
+  if (cp >= 0x20000 and cp <= 0x2FFFD) or (cp >= 0x30000 and cp <= 0x3FFFD)
+    return 2
+  end
+  1
+end
+
+def term_clear_wide_partner(row: Array[Cell], cols: I32, x: I32) -> Void
+  lim = cols
+  if row.len.to_i32 < lim
+    lim = row.len.to_i32
+  end
+  if x < 0 or x >= lim
+    return
+  end
+  if (row[x.to_usize].flags & attr_wide_cont) != 0
+    if x > 0
+      lead_bg = row[(x - 1).to_usize].bg
+      row[(x - 1).to_usize] = cell_blank(color_default, lead_bg)
+    end
+    cont_bg = row[x.to_usize].bg
+    row[x.to_usize] = cell_blank(color_default, cont_bg)
+  elsif x + 1 < lim and (row[(x + 1).to_usize].flags & attr_wide_cont) != 0
+    cont_bg = row[(x + 1).to_usize].bg
+    row[(x + 1).to_usize] = cell_blank(color_default, cont_bg)
+  end
+end
+
 def resize_row_width(src: Array[Cell], cols: I32) -> Array[Cell]
   out = make_blank_row(cols, color_default, color_default)
   mc = cols
@@ -101,6 +179,13 @@ def resize_row_width(src: Array[Cell], cols: I32) -> Array[Cell]
   while x < mc
     out[x.to_usize] = src[x.to_usize]
     x += 1
+  end
+  # Clear orphaned lead cell if shrinking truncated its continuation cell
+  if cols > 0 and src.len.to_i32 > cols and (src[cols.to_usize].flags & attr_wide_cont) != 0
+    out[(cols - 1).to_usize] = cell_blank(color_default, out[(cols - 1).to_usize].bg)
+  end
+  if cols > 0 and (out[0].flags & attr_wide_cont) != 0
+    out[0] = cell_blank(color_default, out[0].bg)
   end
   out
 end
@@ -142,12 +227,27 @@ class Terminal
   saved_fg: U32
   saved_bg: U32
   saved_flags: U8
+  saved_origin_mode: Bool
+  saved_auto_wrap: Bool
+  saved_pending_wrap: Bool
+  alt_saved_fg: U32
+  alt_saved_bg: U32
+  alt_saved_flags: U8
+  alt_saved_origin_mode: Bool
+  alt_saved_auto_wrap: Bool
+  alt_saved_scroll_top: I32
+  alt_saved_scroll_bottom: I32
 
   in_alt_screen: Bool
   cursor_visible: Bool
   auto_wrap: Bool
+  origin_mode: Bool
+  reverse_video: Bool
   app_cursor_keys: Bool
   bracketed_paste: Bool
+  focus_reporting: Bool
+  sync_output: Bool
+  mouse_mode: I32
   mouse_reporting: Bool
   mouse_motion: Bool
   mouse_sgr: Bool
@@ -156,14 +256,25 @@ class Terminal
   # Parser state
   pstate: I32
   csi_private: Bool
+  csi_prefix: U8
+  csi_inter: U8
+  csi_invalid: Bool
   csi_buf: Array[U8]
   osc_buf: Array[U8]
   utf8_cp: U32
   utf8_rem: I32
+  utf8_min_cp: U32
+  utf8_len: I32
+  last_graphic_cp: U32
 
   # Metadata updated via OSC sequences
   title: String
   osc7_cwd: String
+  current_hyperlink: String
+  default_fg_rgb: U32
+  default_bg_rgb: U32
+  osc52_clipboard: String
+  osc52_pending: Bool
   last_cmd_exit: I32
   has_prompt_marker: Bool
   reply_queue: Array[U8]
@@ -221,12 +332,27 @@ class Terminal
     @saved_fg = color_default
     @saved_bg = color_default
     @saved_flags = 0
+    @saved_origin_mode = false
+    @saved_auto_wrap = true
+    @saved_pending_wrap = false
+    @alt_saved_fg = color_default
+    @alt_saved_bg = color_default
+    @alt_saved_flags = 0
+    @alt_saved_origin_mode = false
+    @alt_saved_auto_wrap = true
+    @alt_saved_scroll_top = 0
+    @alt_saved_scroll_bottom = r - 1
 
     @in_alt_screen = false
     @cursor_visible = true
     @auto_wrap = true
+    @origin_mode = false
+    @reverse_video = false
     @app_cursor_keys = false
     @bracketed_paste = false
+    @focus_reporting = false
+    @sync_output = false
+    @mouse_mode = 0
     @mouse_reporting = false
     @mouse_motion = false
     @mouse_sgr = false
@@ -234,13 +360,24 @@ class Terminal
 
     @pstate = parse_ground
     @csi_private = false
+    @csi_prefix = 0
+    @csi_inter = 0
+    @csi_invalid = false
     @csi_buf = Array[U8].new()
     @osc_buf = Array[U8].new()
     @utf8_cp = 0
     @utf8_rem = 0
+    @utf8_min_cp = 0
+    @utf8_len = 0
+    @last_graphic_cp = 0
 
     @title = "shade"
     @osc7_cwd = ""
+    @current_hyperlink = ""
+    @default_fg_rgb = 0xC0CAF5
+    @default_bg_rgb = 0x1A1B26
+    @osc52_clipboard = ""
+    @osc52_pending = false
     @last_cmd_exit = 0
     @has_prompt_marker = false
     @reply_queue = Array[U8].new()
@@ -263,15 +400,23 @@ def term_active_grid(t: Terminal) -> Array[Array[Cell]]
 end
 
 def term_mark_row_dirty(t: Terminal, y: I32) -> Void
-  if y >= 0 and y < t.row_dirty.len.to_i32
-    t.row_dirty[y.to_usize] = 3
+  vy = y
+  if !t.in_alt_screen and t.view_offset > 0
+    vy = y + t.view_offset
+  end
+  if vy >= 0 and vy < t.row_dirty.len.to_i32
+    t.row_dirty[vy.to_usize] = 3
   end
   t.dirty = true
 end
 
 def term_mark_range_dirty(t: Terminal, y0: I32, y1: I32) -> Void
-  lo = y0
-  hi = y1
+  shift: I32 = 0
+  if !t.in_alt_screen and t.view_offset > 0
+    shift = t.view_offset
+  end
+  lo = y0 + shift
+  hi = y1 + shift
   if lo < 0
     lo = 0
   end
@@ -333,6 +478,90 @@ def term_take_reply(t: Terminal) -> String
   s
 end
 
+def b64_val(b: U8) -> I32
+  if b >= 65 and b <= 90 # 'A'..'Z'
+    return (b - 65).to_i32
+  elsif b >= 97 and b <= 122 # 'a'..'z'
+    return (b - 97 + 26).to_i32
+  elsif b >= 48 and b <= 57 # '0'..'9'
+    return (b - 48 + 52).to_i32
+  elsif b == 43 # '+'
+    return 62
+  elsif b == 47 # '/'
+    return 63
+  end
+  -1
+end
+
+def term_decode_base64(raw: String) -> String?
+  # Strip ASCII whitespace allowed in base64 streams; reject malformed input cleanly.
+  clean = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    b = raw[i]
+    if b != 32 and b != 9 and b != 10 and b != 13
+      clean.push(b)
+    end
+    i += 1
+  end
+  if clean.len == 0
+    return ""
+  end
+  if (clean.len % 4) != 0
+    return nil
+  end
+  out = Array[U8].new()
+  j: Usize = 0
+  while j < clean.len
+    c0 = clean[j]
+    c1 = clean[j + 1]
+    c2 = clean[j + 2]
+    c3 = clean[j + 3]
+    v0 = b64_val(c0)
+    v1 = b64_val(c1)
+    if v0 < 0 or v1 < 0
+      return nil
+    end
+    if c2 == 61 # '='
+      if c3 != 61 or j + 4 != clean.len
+        return nil
+      end
+      out.push(((v0 << 2) | (v1 >> 4)).to_u8)
+    elsif c3 == 61 # '='
+      if j + 4 != clean.len
+        return nil
+      end
+      v2 = b64_val(c2)
+      if v2 < 0
+        return nil
+      end
+      out.push(((v0 << 2) | (v1 >> 4)).to_u8)
+      out.push((((v1 & 0x0F) << 4) | (v2 >> 2)).to_u8)
+    else
+      v2 = b64_val(c2)
+      v3 = b64_val(c3)
+      if v2 < 0 or v3 < 0
+        return nil
+      end
+      out.push(((v0 << 2) | (v1 >> 4)).to_u8)
+      out.push((((v1 & 0x0F) << 4) | (v2 >> 2)).to_u8)
+      out.push((((v2 & 0x03) << 6) | v3).to_u8)
+    end
+    j += 4
+  end
+  out.as_slice.to_string
+end
+
+def term_take_osc52_clipboard(t: Terminal) -> String?
+  if !t.osc52_pending
+    return nil
+  end
+  raw = t.osc52_clipboard
+  t.osc52_clipboard = ""
+  t.osc52_pending = false
+  term_decode_base64(raw)
+end
+
 def term_push_scrollback(t: Terminal, row: Array[Cell]) -> Void
   if t.in_alt_screen or t.scrollback_limit <= 0
     return
@@ -360,22 +589,30 @@ def term_push_scrollback(t: Terminal, row: Array[Cell]) -> Void
     t.scrollback = next_sb
   end
   if t.view_offset > t.scrollback.len.to_i32
+    clamped_shift = t.view_offset - t.scrollback.len.to_i32
     t.view_offset = t.scrollback.len.to_i32
+    if t.sel_active or t.sel_dragging
+      t.sel_start_y -= clamped_shift
+      t.sel_end_y -= clamped_shift
+    end
   end
 end
 
-def term_scroll_up_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Void
+def term_scroll_up_region_ex(t: Terminal, top: I32, bottom: I32, count: I32, push_sb: Bool) -> Void
   g = term_active_grid(t)
-  n = count
-  if n < 1
-    n = 1
-  end
   if top < 0 or bottom >= t.rows or top > bottom
     return
   end
+  region_h = bottom - top + 1
+  n = count
+  if n < 1
+    n = 1
+  elsif n > region_h
+    n = region_h
+  end
   step: I32 = 0
   while step < n
-    if top == 0 and bottom == t.rows - 1 and !t.in_alt_screen
+    if push_sb and top == 0 and bottom == t.rows - 1 and !t.in_alt_screen
       term_push_scrollback(t, g[0])
     end
     y = top
@@ -393,14 +630,21 @@ def term_scroll_up_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Voi
   end
 end
 
+def term_scroll_up_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Void
+  term_scroll_up_region_ex(t, top, bottom, count, true)
+end
+
 def term_scroll_down_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Void
   g = term_active_grid(t)
+  if top < 0 or bottom >= t.rows or top > bottom
+    return
+  end
+  region_h = bottom - top + 1
   n = count
   if n < 1
     n = 1
-  end
-  if top < 0 or bottom >= t.rows or top > bottom
-    return
+  elsif n > region_h
+    n = region_h
   end
   step: I32 = 0
   while step < n
@@ -412,13 +656,17 @@ def term_scroll_down_region(t: Terminal, top: I32, bottom: I32, count: I32) -> V
     g[top.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
     step += 1
   end
-  term_mark_range_dirty(t, top, bottom)
+  if t.view_offset > 0
+    term_mark_all_dirty(t)
+  else
+    term_mark_range_dirty(t, top, bottom)
+  end
 end
 
 def term_newline(t: Terminal) -> Void
   t.pending_wrap = false
   if t.cur_y == t.scroll_bottom
-    term_scroll_up_region(t, t.scroll_top, t.scroll_bottom, 1)
+    term_scroll_up_region_ex(t, t.scroll_top, t.scroll_bottom, 1, true)
   elsif t.cur_y < t.rows - 1
     t.cur_y += 1
   end
@@ -434,6 +682,10 @@ def term_reverse_index(t: Terminal) -> Void
 end
 
 def term_put_cp(t: Terminal, cp: U32) -> Void
+  w = term_char_width(cp)
+  if w == 0
+    return
+  end
   if t.pending_wrap
     if t.auto_wrap
       t.cur_x = 0
@@ -452,15 +704,55 @@ def term_put_cp(t: Terminal, cp: U32) -> Void
     t.cur_x = t.cols - 1
   end
 
+  if w == 2
+    if t.cur_x >= t.cols - 1
+      if t.auto_wrap
+        g0 = term_active_grid(t)
+        r0 = g0[t.cur_y.to_usize]
+        term_clear_wide_partner(r0, t.cols, t.cols - 1)
+        r0[(t.cols - 1).to_usize] = cell_blank(color_default, t.cur_bg)
+        term_mark_row_dirty(t, t.cur_y)
+        t.cur_x = 0
+        term_newline(t)
+      elsif t.cols >= 2
+        t.cur_x = t.cols - 2
+      end
+    end
+    g = term_active_grid(t)
+    row = g[t.cur_y.to_usize]
+    term_clear_wide_partner(row, t.cols, t.cur_x)
+    if t.cur_x + 1 < t.cols
+      term_clear_wide_partner(row, t.cols, t.cur_x + 1)
+    end
+    row[t.cur_x.to_usize] = Cell.new(cp, t.cur_fg, t.cur_bg, t.cur_flags)
+    if t.cur_x + 1 < t.cols
+      row[(t.cur_x + 1).to_usize] = Cell.new(0, t.cur_fg, t.cur_bg, t.cur_flags | attr_wide_cont)
+    end
+    t.last_graphic_cp = cp
+    term_mark_row_dirty(t, t.cur_y)
+    if t.cur_x + 2 >= t.cols
+      t.cur_x = t.cols - 1
+      t.pending_wrap = t.auto_wrap
+    else
+      t.cur_x += 2
+      t.pending_wrap = false
+    end
+    return
+  end
+
   g = term_active_grid(t)
   row = g[t.cur_y.to_usize]
+  term_clear_wide_partner(row, t.cols, t.cur_x)
   row[t.cur_x.to_usize] = Cell.new(cp, t.cur_fg, t.cur_bg, t.cur_flags)
+  t.last_graphic_cp = cp
   term_mark_row_dirty(t, t.cur_y)
 
   if t.cur_x >= t.cols - 1
-    t.pending_wrap = true
+    t.cur_x = t.cols - 1
+    t.pending_wrap = t.auto_wrap
   else
     t.cur_x += 1
+    t.pending_wrap = false
   end
 end
 
@@ -609,6 +901,18 @@ def term_resize(t: Terminal, new_cols: I32, new_rows: I32) -> Void
   elsif t.saved_y >= r
     t.saved_y = r - 1
   end
+  if t.alt_saved_x < 0
+    t.alt_saved_x = 0
+  elsif t.alt_saved_x >= c
+    t.alt_saved_x = c - 1
+  end
+  if t.alt_saved_y < 0
+    t.alt_saved_y = 0
+  elsif t.alt_saved_y >= r
+    t.alt_saved_y = r - 1
+  end
+  t.alt_saved_scroll_top = 0
+  t.alt_saved_scroll_bottom = r - 1
   if t.view_offset > t.scrollback.len.to_i32
     t.view_offset = t.scrollback.len.to_i32
   elsif t.view_offset < 0
@@ -620,6 +924,30 @@ def term_resize(t: Terminal, new_cols: I32, new_rows: I32) -> Void
   t.dirty = true
 end
 
+def term_soft_reset(t: Terminal) -> Void
+  t.cursor_visible = true
+  t.origin_mode = false
+  t.auto_wrap = true
+  t.reverse_video = false
+  t.app_cursor_keys = false
+  t.scroll_top = 0
+  t.scroll_bottom = t.rows - 1
+  t.cur_fg = color_default
+  t.cur_bg = color_default
+  t.cur_flags = 0
+  t.saved_x = 0
+  t.saved_y = 0
+  t.saved_fg = color_default
+  t.saved_bg = color_default
+  t.saved_flags = 0
+  t.saved_origin_mode = false
+  t.saved_auto_wrap = true
+  t.saved_pending_wrap = false
+  t.pending_wrap = false
+  t.last_graphic_cp = 0
+  term_mark_all_dirty(t)
+end
+
 def term_reset(t: Terminal) -> Void
   t.in_alt_screen = false
   t.cur_fg = color_default
@@ -627,17 +955,54 @@ def term_reset(t: Terminal) -> Void
   t.cur_flags = 0
   t.cur_x = 0
   t.cur_y = 0
+  t.saved_x = 0
+  t.saved_y = 0
+  t.saved_fg = color_default
+  t.saved_bg = color_default
+  t.saved_flags = 0
+  t.saved_origin_mode = false
+  t.saved_auto_wrap = true
+  t.saved_pending_wrap = false
+  t.alt_saved_x = 0
+  t.alt_saved_y = 0
+  t.alt_saved_fg = color_default
+  t.alt_saved_bg = color_default
+  t.alt_saved_flags = 0
+  t.alt_saved_origin_mode = false
+  t.alt_saved_auto_wrap = true
+  t.alt_saved_scroll_top = 0
+  t.alt_saved_scroll_bottom = t.rows - 1
   t.pending_wrap = false
   t.scroll_top = 0
   t.scroll_bottom = t.rows - 1
   t.cursor_visible = true
   t.auto_wrap = true
+  t.origin_mode = false
+  t.reverse_video = false
   t.app_cursor_keys = false
   t.bracketed_paste = false
+  t.focus_reporting = false
+  t.sync_output = false
+  t.mouse_mode = 0
   t.mouse_reporting = false
   t.mouse_motion = false
   t.mouse_sgr = false
   t.alt_scroll = true
+  t.pstate = parse_ground
+  t.csi_private = false
+  t.csi_prefix = 0
+  t.csi_inter = 0
+  t.csi_invalid = false
+  t.csi_buf = Array[U8].new()
+  t.osc_buf = Array[U8].new()
+  t.utf8_cp = 0
+  t.utf8_rem = 0
+  t.utf8_min_cp = 0
+  t.utf8_len = 0
+  t.last_graphic_cp = 0
+  t.current_hyperlink = ""
+  t.osc52_clipboard = ""
+  t.osc52_pending = false
   t.view_offset = 0
   t.sel_active = false
   t.sel_dragging = false
@@ -657,29 +1022,56 @@ def term_parse_csi_params(buf: Array[U8]) -> Array[I32]
   end
   cur: I32 = 0
   has_digit = false
+  in_sub = false
   i: Usize = 0
   while i < buf.len
     b = buf[i]
     if b >= 48 and b <= 57
-      cur = cur * 10 + (b - 48).to_i32
-      has_digit = true
-    elsif b == 59 or b == 58
-      if has_digit
-        params.push(cur)
-      else
-        params.push(0)
+      if !in_sub
+        d = (b - 48).to_i32
+        if cur <= 6553
+          cur = cur * 10 + d
+          if cur > 65535
+            cur = 65535
+          end
+        else
+          cur = 65535
+        end
+        has_digit = true
+      end
+    elsif b == 58 # ':' subparameter delimiter ignored by non-SGR CSI
+      in_sub = true
+    elsif b == 59 # ';'
+      if params.len < 32
+        if has_digit
+          params.push(cur)
+        else
+          params.push(0)
+        end
       end
       cur = 0
       has_digit = false
+      in_sub = false
     end
     i += 1
   end
-  if has_digit
-    params.push(cur)
-  else
-    params.push(0)
+  if params.len < 32
+    if has_digit
+      params.push(cur)
+    else
+      params.push(0)
+    end
   end
   params
+end
+
+def clamp_rgb_chan(v: I32) -> U32
+  if v < 0
+    return 0
+  elsif v > 255
+    return 255
+  end
+  v.to_u32
 end
 
 def csi_param(params: Array[I32], idx: Usize, def_val: I32) -> I32
@@ -700,6 +1092,52 @@ def csi_param_raw(params: Array[I32], idx: Usize, def_val: I32) -> I32
   params[idx]
 end
 
+def term_apply_sgr_single(t: Terminal, p: I32) -> Void
+  if p == 0
+    t.cur_fg = color_default
+    t.cur_bg = color_default
+    t.cur_flags = 0
+  elsif p == 1
+    t.cur_flags = t.cur_flags | attr_bold
+  elsif p == 2
+    t.cur_flags = t.cur_flags | attr_dim
+  elsif p == 3
+    t.cur_flags = t.cur_flags | attr_italic
+  elsif p == 4 or p == 21
+    t.cur_flags = t.cur_flags | attr_underline
+  elsif p == 7
+    t.cur_flags = t.cur_flags | attr_inverse
+  elsif p == 8
+    t.cur_flags = t.cur_flags | attr_hidden
+  elsif p == 9
+    t.cur_flags = t.cur_flags | attr_strike
+  elsif p == 22
+    t.cur_flags = t.cur_flags & (255 - attr_bold - attr_dim)
+  elsif p == 23
+    t.cur_flags = t.cur_flags & (255 - attr_italic)
+  elsif p == 24
+    t.cur_flags = t.cur_flags & (255 - attr_underline)
+  elsif p == 27
+    t.cur_flags = t.cur_flags & (255 - attr_inverse)
+  elsif p == 28
+    t.cur_flags = t.cur_flags & (255 - attr_hidden)
+  elsif p == 29
+    t.cur_flags = t.cur_flags & (255 - attr_strike)
+  elsif p >= 30 and p <= 37
+    t.cur_fg = palette_color_index(p - 30)
+  elsif p == 39
+    t.cur_fg = color_default
+  elsif p >= 40 and p <= 47
+    t.cur_bg = palette_color_index(p - 40)
+  elsif p == 49
+    t.cur_bg = color_default
+  elsif p >= 90 and p <= 97
+    t.cur_fg = palette_color_index(8 + (p - 90))
+  elsif p >= 100 and p <= 107
+    t.cur_bg = palette_color_index(8 + (p - 100))
+  end
+end
+
 def term_apply_sgr(t: Terminal, params: Array[I32]) -> Void
   if params.len == 0
     t.cur_fg = color_default
@@ -710,126 +1148,360 @@ def term_apply_sgr(t: Terminal, params: Array[I32]) -> Void
   i: Usize = 0
   while i < params.len
     p = params[i]
-    if p == 0
-      t.cur_fg = color_default
-      t.cur_bg = color_default
-      t.cur_flags = 0
-    elsif p == 1
-      t.cur_flags = t.cur_flags | attr_bold
-    elsif p == 2
-      t.cur_flags = t.cur_flags | attr_dim
-    elsif p == 3
-      t.cur_flags = t.cur_flags | attr_italic
-    elsif p == 4
-      t.cur_flags = t.cur_flags | attr_underline
-    elsif p == 7
-      t.cur_flags = t.cur_flags | attr_inverse
-    elsif p == 9
-      t.cur_flags = t.cur_flags | attr_strike
-    elsif p == 22
-      t.cur_flags = t.cur_flags & (255 - attr_bold - attr_dim)
-    elsif p == 23
-      t.cur_flags = t.cur_flags & (255 - attr_italic)
-    elsif p == 24
-      t.cur_flags = t.cur_flags & (255 - attr_underline)
-    elsif p == 27
-      t.cur_flags = t.cur_flags & (255 - attr_inverse)
-    elsif p == 29
-      t.cur_flags = t.cur_flags & (255 - attr_strike)
-    elsif p >= 30 and p <= 37
-      t.cur_fg = palette_color_index(p - 30)
-    elsif p == 39
-      t.cur_fg = color_default
-    elsif p >= 40 and p <= 47
-      t.cur_bg = palette_color_index(p - 40)
-    elsif p == 49
-      t.cur_bg = color_default
-    elsif p >= 90 and p <= 97
-      t.cur_fg = palette_color_index(8 + (p - 90))
-    elsif p >= 100 and p <= 107
-      t.cur_bg = palette_color_index(8 + (p - 100))
-    elsif p == 38 or p == 48
+    if p == 38 or p == 48 or p == 58
       is_fg = (p == 38)
+      is_bg = (p == 48)
       if i + 2 < params.len and params[i + 1] == 5
         col = palette_color_index(params[i + 2])
         if is_fg
           t.cur_fg = col
-        else
+        elsif is_bg
           t.cur_bg = col
         end
         i += 2
       elsif i + 4 < params.len and params[i + 1] == 2
-        r = params[i + 2] & 0xFF
-        g = params[i + 3] & 0xFF
-        b = params[i + 4] & 0xFF
-        col = (r.to_u32 << 16) | (g.to_u32 << 8) | b.to_u32
+        r = clamp_rgb_chan(params[i + 2])
+        g = clamp_rgb_chan(params[i + 3])
+        b = clamp_rgb_chan(params[i + 4])
+        col = (r << 16) | (g << 8) | b
         if is_fg
           t.cur_fg = col
-        else
+        elsif is_bg
           t.cur_bg = col
         end
         i += 4
+      end
+    else
+      term_apply_sgr_single(t, p)
+    end
+    i += 1
+  end
+end
+
+def parse_colon_subparams(buf: Array[U8], start: Usize, stop: Usize) -> Array[I32]
+  out = Array[I32].new()
+  cur: I32 = 0
+  i = start
+  while i < stop
+    b = buf[i]
+    if b >= 48 and b <= 57
+      d = (b - 48).to_i32
+      if cur <= 6553
+        cur = cur * 10 + d
+        if cur > 65535
+          cur = 65535
+        end
+      else
+        cur = 65535
+      end
+    elsif b == 58
+      if out.len < 16
+        out.push(cur)
+      end
+      cur = 0
+    end
+    i += 1
+  end
+  if out.len < 16
+    out.push(cur)
+  end
+  out
+end
+
+def term_apply_sgr_buf(t: Terminal, buf: Array[U8]) -> Void
+  if buf.len == 0
+    t.cur_fg = color_default
+    t.cur_bg = color_default
+    t.cur_flags = 0
+    return
+  end
+  # Split on ';' into token spans [seg_starts[k], seg_stops[k])
+  seg_starts = Array[Usize].new()
+  seg_stops = Array[Usize].new()
+  seg_has_colon = Array[Bool].new()
+  s0: Usize = 0
+  has_c = false
+  bi: Usize = 0
+  while bi < buf.len
+    if buf[bi] == 59 # ';'
+      if seg_starts.len < 32
+        seg_starts.push(s0)
+        seg_stops.push(bi)
+        seg_has_colon.push(has_c)
+      end
+      s0 = bi + 1
+      has_c = false
+    elsif buf[bi] == 58 # ':'
+      has_c = true
+    end
+    bi += 1
+  end
+  if seg_starts.len < 32
+    seg_starts.push(s0)
+    seg_stops.push(buf.len)
+    seg_has_colon.push(has_c)
+  end
+
+  # Pre-parse primary value of each token for semicolon lookahead
+  vals = Array[I32].new()
+  ti: Usize = 0
+  while ti < seg_starts.len
+    sub = parse_colon_subparams(buf, seg_starts[ti], seg_stops[ti])
+    if sub.len > 0
+      vals.push(sub[0])
+    else
+      vals.push(0)
+    end
+    ti += 1
+  end
+
+  i: Usize = 0
+  while i < seg_starts.len
+    if seg_has_colon[i]
+      sub = parse_colon_subparams(buf, seg_starts[i], seg_stops[i])
+      if sub.len > 0
+        p0 = sub[0]
+        if p0 == 4
+          if sub.len >= 2 and sub[1] == 0
+            t.cur_flags = t.cur_flags & (255 - attr_underline)
+          else
+            t.cur_flags = t.cur_flags | attr_underline
+          end
+        elsif p0 == 38 or p0 == 48
+          is_fg = (p0 == 38)
+          if sub.len >= 3 and sub[1] == 5
+            col = palette_color_index(sub[2])
+            if is_fg
+              t.cur_fg = col
+            else
+              t.cur_bg = col
+            end
+          elsif sub.len >= 6 and sub[1] == 2
+            # ITU T.416 form: 38:2:<colorspace>:r:g:b
+            r = clamp_rgb_chan(sub[3])
+            g = clamp_rgb_chan(sub[4])
+            b = clamp_rgb_chan(sub[5])
+            col = (r << 16) | (g << 8) | b
+            if is_fg
+              t.cur_fg = col
+            else
+              t.cur_bg = col
+            end
+          elsif sub.len == 5 and sub[1] == 2
+            # Short colon form: 38:2:r:g:b
+            r = clamp_rgb_chan(sub[2])
+            g = clamp_rgb_chan(sub[3])
+            b = clamp_rgb_chan(sub[4])
+            col = (r << 16) | (g << 8) | b
+            if is_fg
+              t.cur_fg = col
+            else
+              t.cur_bg = col
+            end
+          end
+        elsif p0 == 58
+          # Underline color subparameters consumed cleanly
+        else
+          term_apply_sgr_single(t, p0)
+        end
+      end
+    else
+      p = vals[i]
+      if p == 38 or p == 48 or p == 58
+        is_fg = (p == 38)
+        is_bg = (p == 48)
+        if i + 2 < seg_starts.len and !seg_has_colon[i + 1] and vals[i + 1] == 5
+          col = palette_color_index(vals[i + 2])
+          if is_fg
+            t.cur_fg = col
+          elsif is_bg
+            t.cur_bg = col
+          end
+          i += 2
+        elsif i + 4 < seg_starts.len and !seg_has_colon[i + 1] and vals[i + 1] == 2
+          r = clamp_rgb_chan(vals[i + 2])
+          g = clamp_rgb_chan(vals[i + 3])
+          b = clamp_rgb_chan(vals[i + 4])
+          col = (r << 16) | (g << 8) | b
+          if is_fg
+            t.cur_fg = col
+          elsif is_bg
+            t.cur_bg = col
+          end
+          i += 4
+        end
+      else
+        term_apply_sgr_single(t, p)
       end
     end
     i += 1
   end
 end
 
+def term_save_cursor(t: Terminal) -> Void
+  t.saved_x = t.cur_x
+  t.saved_y = t.cur_y
+  t.saved_fg = t.cur_fg
+  t.saved_bg = t.cur_bg
+  t.saved_flags = t.cur_flags
+  t.saved_origin_mode = t.origin_mode
+  t.saved_auto_wrap = t.auto_wrap
+  t.saved_pending_wrap = t.pending_wrap
+end
+
+def term_restore_cursor(t: Terminal) -> Void
+  old_y = t.cur_y
+  t.cur_x = t.saved_x
+  t.cur_y = t.saved_y
+  if t.cur_x < 0
+    t.cur_x = 0
+  elsif t.cur_x >= t.cols
+    t.cur_x = t.cols - 1
+  end
+  if t.cur_y < 0
+    t.cur_y = 0
+  elsif t.cur_y >= t.rows
+    t.cur_y = t.rows - 1
+  end
+  t.cur_fg = t.saved_fg
+  t.cur_bg = t.saved_bg
+  t.cur_flags = t.saved_flags
+  t.origin_mode = t.saved_origin_mode
+  t.auto_wrap = t.saved_auto_wrap
+  t.pending_wrap = false
+  term_mark_row_dirty(t, old_y)
+  term_mark_row_dirty(t, t.cur_y)
+end
+
+def term_sync_mouse_flags(t: Terminal) -> Void
+  t.mouse_reporting = (t.mouse_mode != 0)
+  t.mouse_motion = (t.mouse_mode == 1002 or t.mouse_mode == 1003)
+end
+
 def term_handle_dec_mode(t: Terminal, mode: I32, enable: Bool) -> Void
   if mode == 1
     t.app_cursor_keys = enable
+  elsif mode == 5
+    if t.reverse_video != enable
+      t.reverse_video = enable
+      term_mark_all_dirty(t)
+    end
+  elsif mode == 6
+    old_y = t.cur_y
+    t.origin_mode = enable
+    t.cur_x = 0
+    if enable
+      t.cur_y = t.scroll_top
+    else
+      t.cur_y = 0
+    end
+    t.pending_wrap = false
+    term_mark_row_dirty(t, old_y)
+    term_mark_row_dirty(t, t.cur_y)
   elsif mode == 7
     t.auto_wrap = enable
+    if !enable
+      t.pending_wrap = false
+    end
   elsif mode == 25
     t.cursor_visible = enable
     term_mark_row_dirty(t, t.cur_y)
-  elsif mode == 1000
-    t.mouse_reporting = enable
-    if !enable
-      t.mouse_motion = false
+  elsif mode == 1000 or mode == 1002 or mode == 1003
+    if enable
+      t.mouse_mode = mode
+    elsif t.mouse_mode == mode
+      t.mouse_mode = 0
     end
-  elsif mode == 1002 or mode == 1003
-    t.mouse_reporting = enable
-    t.mouse_motion = enable
+    term_sync_mouse_flags(t)
+  elsif mode == 1004
+    t.focus_reporting = enable
   elsif mode == 1006
     t.mouse_sgr = enable
   elsif mode == 1007
     t.alt_scroll = enable
+  elsif mode == 1048
+    if enable
+      term_save_cursor(t)
+    else
+      term_restore_cursor(t)
+    end
   elsif mode == 2004
     t.bracketed_paste = enable
+  elsif mode == 2026
+    t.sync_output = enable
   elsif mode == 47 or mode == 1047 or mode == 1049
     if enable and !t.in_alt_screen
+      t.alt_saved_scroll_top = t.scroll_top
+      t.alt_saved_scroll_bottom = t.scroll_bottom
       if mode == 1049
         t.alt_saved_x = t.cur_x
         t.alt_saved_y = t.cur_y
+        t.alt_saved_fg = t.cur_fg
+        t.alt_saved_bg = t.cur_bg
+        t.alt_saved_flags = t.cur_flags
+        t.alt_saved_origin_mode = t.origin_mode
+        t.alt_saved_auto_wrap = t.auto_wrap
       end
       t.in_alt_screen = true
       t.view_offset = 0
       t.sel_active = false
       t.sel_dragging = false
-      y: I32 = 0
-      while y < t.rows
-        t.alt_grid[y.to_usize] = make_blank_row(t.cols, color_default, color_default)
-        y += 1
+      t.scroll_top = 0
+      t.scroll_bottom = t.rows - 1
+      t.origin_mode = false
+      t.last_graphic_cp = 0
+      if mode == 1047 or mode == 1049
+        y: I32 = 0
+        while y < t.rows
+          t.alt_grid[y.to_usize] = make_blank_row(t.cols, color_default, color_default)
+          y += 1
+        end
       end
-      t.cur_x = 0
-      t.cur_y = 0
+      if mode == 1049
+        t.cur_x = 0
+        t.cur_y = 0
+      end
       t.pending_wrap = false
       term_mark_all_dirty(t)
     elsif !enable and t.in_alt_screen
+      if mode == 1047 or mode == 1049
+        y: I32 = 0
+        while y < t.rows
+          t.alt_grid[y.to_usize] = make_blank_row(t.cols, color_default, color_default)
+          y += 1
+        end
+      end
       t.in_alt_screen = false
       t.view_offset = 0
       t.sel_active = false
       t.sel_dragging = false
+      st = t.alt_saved_scroll_top
+      sb = t.alt_saved_scroll_bottom
+      if st < 0 or sb >= t.rows or st >= sb
+        st = 0
+        sb = t.rows - 1
+      end
+      t.scroll_top = st
+      t.scroll_bottom = sb
+      t.last_graphic_cp = 0
       if mode == 1049
         t.cur_x = t.alt_saved_x
         t.cur_y = t.alt_saved_y
-        if t.cur_x >= t.cols
+        if t.cur_x < 0
+          t.cur_x = 0
+        elsif t.cur_x >= t.cols
           t.cur_x = t.cols - 1
         end
-        if t.cur_y >= t.rows
+        if t.cur_y < 0
+          t.cur_y = 0
+        elsif t.cur_y >= t.rows
           t.cur_y = t.rows - 1
         end
+        t.cur_fg = t.alt_saved_fg
+        t.cur_bg = t.alt_saved_bg
+        t.cur_flags = t.alt_saved_flags
+        t.origin_mode = t.alt_saved_origin_mode
+        t.auto_wrap = t.alt_saved_auto_wrap
       end
       t.pending_wrap = false
       term_mark_all_dirty(t)
@@ -837,11 +1509,52 @@ def term_handle_dec_mode(t: Terminal, mode: I32, enable: Bool) -> Void
   end
 end
 
+def hex_nibble_lc(v: U32) -> U8
+  n = v & 0x0F
+  if n < 10
+    return (48 + n).to_u8
+  end
+  (87 + n).to_u8
+end
+
+def rgb_to_osc_x11_str(rgb: U32) -> String
+  out = Array[U8].new()
+  r = (rgb >> 16) & 0xFF
+  g = (rgb >> 8) & 0xFF
+  b = rgb & 0xFF
+  # "rgb:RRRR/GGGG/BBBB" with each 8-bit channel scaled to 16-bit (XX -> XXXX)
+  out.push(114) # 'r'
+  out.push(103) # 'g'
+  out.push(98)  # 'b'
+  out.push(58)  # ':'
+  out.push(hex_nibble_lc(r >> 4))
+  out.push(hex_nibble_lc(r))
+  out.push(hex_nibble_lc(r >> 4))
+  out.push(hex_nibble_lc(r))
+  out.push(47)  # '/'
+  out.push(hex_nibble_lc(g >> 4))
+  out.push(hex_nibble_lc(g))
+  out.push(hex_nibble_lc(g >> 4))
+  out.push(hex_nibble_lc(g))
+  out.push(47)  # '/'
+  out.push(hex_nibble_lc(b >> 4))
+  out.push(hex_nibble_lc(b))
+  out.push(hex_nibble_lc(b >> 4))
+  out.push(hex_nibble_lc(b))
+  out.as_slice.to_string
+end
+
 def term_dispatch_csi(t: Terminal, final: U8) -> Void
+  if t.csi_invalid
+    return
+  end
   params = term_parse_csi_params(t.csi_buf)
   g = term_active_grid(t)
 
-  if t.csi_private
+  if t.csi_prefix == 63 # '?' DEC private
+    if t.csi_inter != 0
+      return
+    end
     if final == 104 or final == 108 # 'h' / 'l'
       en = (final == 104)
       i: Usize = 0
@@ -849,27 +1562,62 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         term_handle_dec_mode(t, params[i], en)
         i += 1
       end
+    elsif final == 110 # 'n' DECXCPR
+      code = csi_param_raw(params, 0, 0)
+      if code == 6
+        r1 = t.cur_y + 1
+        if t.origin_mode
+          r1 = (t.cur_y - t.scroll_top) + 1
+          if r1 < 1
+            r1 = 1
+          end
+        end
+        c1 = t.cur_x + 1
+        term_queue_esc(t, "[?#{r1};#{c1}R")
+      end
+    end
+    return
+  elsif t.csi_prefix == 62 # '>' Secondary DA / xterm private
+    if t.csi_inter == 0 and final == 99 # 'c' Secondary DA
+      term_queue_esc(t, "[>0;10;0c")
+    end
+    return
+  elsif t.csi_prefix != 0
+    return
+  end
+
+  if t.csi_inter != 0
+    if t.csi_inter == 33 and final == 112 # '!' + 'p' DECSTR soft reset
+      term_soft_reset(t)
     end
     return
   end
 
   if final == 109 # 'm' SGR
-    term_apply_sgr(t, params)
+    term_apply_sgr_buf(t, t.csi_buf)
   elsif final == 65 # 'A' CUU
     n = csi_param(params, 0, 1)
+    top_lim: I32 = 0
+    if t.cur_y >= t.scroll_top
+      top_lim = t.scroll_top
+    end
     t.cur_y -= n
-    if t.cur_y < t.scroll_top
-      t.cur_y = t.scroll_top
+    if t.cur_y < top_lim
+      t.cur_y = top_lim
     end
     t.pending_wrap = false
-  elsif final == 66 # 'B' CUD
+  elsif final == 66 or final == 101 # 'B' CUD / 'e' VPR
     n = csi_param(params, 0, 1)
+    bot_lim = t.rows - 1
+    if t.cur_y <= t.scroll_bottom
+      bot_lim = t.scroll_bottom
+    end
     t.cur_y += n
-    if t.cur_y > t.scroll_bottom
-      t.cur_y = t.scroll_bottom
+    if t.cur_y > bot_lim
+      t.cur_y = bot_lim
     end
     t.pending_wrap = false
-  elsif final == 67 # 'C' CUF
+  elsif final == 67 or final == 97 # 'C' CUF / 'a' HPR
     n = csi_param(params, 0, 1)
     t.cur_x += n
     if t.cur_x >= t.cols
@@ -885,21 +1633,29 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
     t.pending_wrap = false
   elsif final == 69 # 'E' CNL
     n = csi_param(params, 0, 1)
+    bot_lim = t.rows - 1
+    if t.cur_y <= t.scroll_bottom
+      bot_lim = t.scroll_bottom
+    end
     t.cur_y += n
-    if t.cur_y >= t.rows
-      t.cur_y = t.rows - 1
+    if t.cur_y > bot_lim
+      t.cur_y = bot_lim
     end
     t.cur_x = 0
     t.pending_wrap = false
   elsif final == 70 # 'F' CPL
     n = csi_param(params, 0, 1)
+    top_lim: I32 = 0
+    if t.cur_y >= t.scroll_top
+      top_lim = t.scroll_top
+    end
     t.cur_y -= n
-    if t.cur_y < 0
-      t.cur_y = 0
+    if t.cur_y < top_lim
+      t.cur_y = top_lim
     end
     t.cur_x = 0
     t.pending_wrap = false
-  elsif final == 71 # 'G' CHA
+  elsif final == 71 or final == 96 # 'G' CHA / '`' HPA
     col = csi_param(params, 0, 1) - 1
     if col < 0
       col = 0
@@ -909,21 +1665,41 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
     t.cur_x = col
     t.pending_wrap = false
   elsif final == 100 # 'd' VPA
-    row = csi_param(params, 0, 1) - 1
-    if row < 0
-      row = 0
-    elsif row >= t.rows
-      row = t.rows - 1
+    req = csi_param(params, 0, 1) - 1
+    row = req
+    if t.origin_mode
+      row = t.scroll_top + req
+      if row < t.scroll_top
+        row = t.scroll_top
+      elsif row > t.scroll_bottom
+        row = t.scroll_bottom
+      end
+    else
+      if row < 0
+        row = 0
+      elsif row >= t.rows
+        row = t.rows - 1
+      end
     end
     t.cur_y = row
     t.pending_wrap = false
   elsif final == 72 or final == 102 # 'H' / 'f' CUP
-    row = csi_param(params, 0, 1) - 1
+    req_r = csi_param(params, 0, 1) - 1
     col = csi_param(params, 1, 1) - 1
-    if row < 0
-      row = 0
-    elsif row >= t.rows
-      row = t.rows - 1
+    row = req_r
+    if t.origin_mode
+      row = t.scroll_top + req_r
+      if row < t.scroll_top
+        row = t.scroll_top
+      elsif row > t.scroll_bottom
+        row = t.scroll_bottom
+      end
+    else
+      if row < 0
+        row = 0
+      elsif row >= t.rows
+        row = t.rows - 1
+      end
     end
     if col < 0
       col = 0
@@ -933,11 +1709,35 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
     t.cur_y = row
     t.cur_x = col
     t.pending_wrap = false
+  elsif final == 73 # 'I' CHT forward tab stops
+    n = csi_param(params, 0, 1)
+    step: I32 = 0
+    while step < n
+      nxt = ((t.cur_x / 8) + 1) * 8
+      if nxt >= t.cols
+        t.cur_x = t.cols - 1
+        break
+      end
+      t.cur_x = nxt
+      step += 1
+    end
+    t.pending_wrap = false
+  elsif final == 90 # 'Z' CBT backward tab stops
+    n = csi_param(params, 0, 1)
+    step: I32 = 0
+    while step < n and t.cur_x > 0
+      prev = ((t.cur_x - 1) / 8) * 8
+      t.cur_x = prev
+      step += 1
+    end
+    t.pending_wrap = false
   elsif final == 74 # 'J' ED
     mode = csi_param_raw(params, 0, 0)
+    t.pending_wrap = false
     if mode == 0
       # Cursor to end of screen
       row = g[t.cur_y.to_usize]
+      term_clear_wide_partner(row, t.cols, t.cur_x)
       x = t.cur_x
       while x < t.cols
         row[x.to_usize] = cell_blank(color_default, t.cur_bg)
@@ -956,14 +1756,15 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         y += 1
       end
       row = g[t.cur_y.to_usize]
+      term_clear_wide_partner(row, t.cols, t.cur_x)
       x: I32 = 0
       while x <= t.cur_x and x < t.cols
         row[x.to_usize] = cell_blank(color_default, t.cur_bg)
         x += 1
       end
       term_mark_range_dirty(t, 0, t.cur_y)
-    elsif mode == 2 or mode == 3
-      if mode == 2 and !t.in_alt_screen
+    elsif mode == 2
+      if !t.in_alt_screen
         last_nb: I32 = -1
         sy = t.rows - 1
         while sy >= 0
@@ -984,22 +1785,35 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         g[y.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
         y += 1
       end
-      if mode == 3
-        t.scrollback = Array[Array[Cell]].new()
-        t.view_offset = 0
+      term_mark_all_dirty(t)
+    elsif mode == 3
+      # Erase scrollback buffer only (preserving visible screen per xterm spec)
+      old_vo = t.view_offset
+      t.scrollback = Array[Array[Cell]].new()
+      t.view_offset = 0
+      if t.sel_active or t.sel_dragging
+        t.sel_start_y -= old_vo
+        t.sel_end_y -= old_vo
+        if t.sel_start_y < 0 or t.sel_end_y < 0
+          t.sel_active = false
+          t.sel_dragging = false
+        end
       end
       term_mark_all_dirty(t)
     end
   elsif final == 75 # 'K' EL
     mode = csi_param_raw(params, 0, 0)
     row = g[t.cur_y.to_usize]
+    t.pending_wrap = false
     if mode == 0
+      term_clear_wide_partner(row, t.cols, t.cur_x)
       x = t.cur_x
       while x < t.cols
         row[x.to_usize] = cell_blank(color_default, t.cur_bg)
         x += 1
       end
     elsif mode == 1
+      term_clear_wide_partner(row, t.cols, t.cur_x)
       x: I32 = 0
       while x <= t.cur_x and x < t.cols
         row[x.to_usize] = cell_blank(color_default, t.cur_bg)
@@ -1016,16 +1830,30 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
   elsif final == 76 # 'L' IL
     n = csi_param(params, 0, 1)
     if t.cur_y >= t.scroll_top and t.cur_y <= t.scroll_bottom
+      t.cur_x = 0
+      t.pending_wrap = false
       term_scroll_down_region(t, t.cur_y, t.scroll_bottom, n)
     end
   elsif final == 77 # 'M' DL
     n = csi_param(params, 0, 1)
     if t.cur_y >= t.scroll_top and t.cur_y <= t.scroll_bottom
-      term_scroll_up_region(t, t.cur_y, t.scroll_bottom, n)
+      t.cur_x = 0
+      t.pending_wrap = false
+      term_scroll_up_region_ex(t, t.cur_y, t.scroll_bottom, n, false)
     end
   elsif final == 80 # 'P' DCH
     n = csi_param(params, 0, 1)
+    rem = t.cols - t.cur_x
+    if n > rem
+      n = rem
+    end
     row = g[t.cur_y.to_usize]
+    if t.cur_x > 0 and t.cur_x < t.cols and (row[t.cur_x.to_usize].flags & attr_wide_cont) != 0
+      row[(t.cur_x - 1).to_usize] = cell_blank(color_default, row[(t.cur_x - 1).to_usize].bg)
+    end
+    if t.cur_x + n < t.cols and (row[(t.cur_x + n).to_usize].flags & attr_wide_cont) != 0
+      row[(t.cur_x + n).to_usize] = cell_blank(color_default, row[(t.cur_x + n).to_usize].bg)
+    end
     x = t.cur_x
     while x < t.cols
       if x + n < t.cols
@@ -1035,10 +1863,27 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       end
       x += 1
     end
+    t.pending_wrap = false
     term_mark_row_dirty(t, t.cur_y)
   elsif final == 64 # '@' ICH
     n = csi_param(params, 0, 1)
+    rem = t.cols - t.cur_x
+    if n > rem
+      n = rem
+    end
     row = g[t.cur_y.to_usize]
+    if t.cur_x < t.cols and (row[t.cur_x.to_usize].flags & attr_wide_cont) != 0
+      if t.cur_x > 0
+        row[(t.cur_x - 1).to_usize] = cell_blank(color_default, row[(t.cur_x - 1).to_usize].bg)
+      end
+      row[t.cur_x.to_usize] = cell_blank(color_default, row[t.cur_x.to_usize].bg)
+    end
+    # Prevent wide char lead from shifting to right margin without its continuation
+    split_x = t.cols - n
+    if split_x > t.cur_x and split_x < t.cols and (row[split_x.to_usize].flags & attr_wide_cont) != 0
+      lead_bg = row[(split_x - 1).to_usize].bg
+      row[(split_x - 1).to_usize] = cell_blank(color_default, lead_bg)
+    end
     x = t.cols - 1
     while x >= t.cur_x
       if x - n >= t.cur_x
@@ -1048,18 +1893,42 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       end
       x -= 1
     end
+    t.pending_wrap = false
     term_mark_row_dirty(t, t.cur_y)
   elsif final == 88 # 'X' ECH
     n = csi_param(params, 0, 1)
+    rem = t.cols - t.cur_x
+    if n > rem
+      n = rem
+    end
     row = g[t.cur_y.to_usize]
+    if n > 0
+      term_clear_wide_partner(row, t.cols, t.cur_x)
+      term_clear_wide_partner(row, t.cols, t.cur_x + n - 1)
+    end
     i: I32 = 0
     while i < n and t.cur_x + i < t.cols
       row[(t.cur_x + i).to_usize] = cell_blank(color_default, t.cur_bg)
       i += 1
     end
+    t.pending_wrap = false
     term_mark_row_dirty(t, t.cur_y)
+  elsif final == 98 # 'b' REP
+    if t.last_graphic_cp >= 32
+      n = csi_param(params, 0, 1)
+      max_rep = t.cols * t.rows
+      if n > max_rep
+        n = max_rep
+      end
+      rep_cp = t.last_graphic_cp
+      ri: I32 = 0
+      while ri < n
+        term_put_cp(t, rep_cp)
+        ri += 1
+      end
+    end
   elsif final == 83 # 'S' SU
-    term_scroll_up_region(t, t.scroll_top, t.scroll_bottom, csi_param(params, 0, 1))
+    term_scroll_up_region_ex(t, t.scroll_top, t.scroll_bottom, csi_param(params, 0, 1), true)
   elsif final == 84 # 'T' SD
     term_scroll_down_region(t, t.scroll_top, t.scroll_bottom, csi_param(params, 0, 1))
   elsif final == 114 # 'r' DECSTBM
@@ -1079,36 +1948,57 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       t.scroll_bottom = t.rows - 1
     end
     t.cur_x = 0
-    t.cur_y = 0
+    if t.origin_mode
+      t.cur_y = t.scroll_top
+    else
+      t.cur_y = 0
+    end
     t.pending_wrap = false
   elsif final == 115 # 's' SCP
-    t.saved_x = t.cur_x
-    t.saved_y = t.cur_y
-    t.saved_fg = t.cur_fg
-    t.saved_bg = t.cur_bg
-    t.saved_flags = t.cur_flags
+    if params.len == 0
+      term_save_cursor(t)
+    end
   elsif final == 117 # 'u' RCP
-    t.cur_x = t.saved_x
-    t.cur_y = t.saved_y
-    t.cur_fg = t.saved_fg
-    t.cur_bg = t.saved_bg
-    t.cur_flags = t.saved_flags
-    t.pending_wrap = false
+    term_restore_cursor(t)
   elsif final == 110 # 'n' DSR
     code = csi_param_raw(params, 0, 0)
     if code == 5
       term_queue_esc(t, "[0n")
     elsif code == 6
       r1 = t.cur_y + 1
+      if t.origin_mode
+        r1 = (t.cur_y - t.scroll_top) + 1
+        if r1 < 1
+          r1 = 1
+        end
+      end
       c1 = t.cur_x + 1
       term_queue_esc(t, "[#{r1};#{c1}R")
     end
   elsif final == 99 # 'c' Primary DA
-    term_queue_esc(t, "[?62;22c")
+    if csi_param_raw(params, 0, 0) == 0
+      term_queue_esc(t, "[?62;22c")
+    end
   end
 end
 
-def term_dispatch_osc(t: Terminal) -> Void
+def term_queue_osc_reply(t: Terminal, body: String, use_st: Bool) -> Void
+  t.reply_queue.push(27)
+  t.reply_queue.push(93) # ']'
+  i: Usize = 0
+  while i < body.len
+    t.reply_queue.push(body[i])
+    i += 1
+  end
+  if use_st
+    t.reply_queue.push(27)
+    t.reply_queue.push(92) # '\'
+  else
+    t.reply_queue.push(7) # BEL
+  end
+end
+
+def term_dispatch_osc_ex(t: Terminal, use_st: Bool) -> Void
   if t.osc_buf.len == 0
     return
   end
@@ -1137,6 +2027,32 @@ def term_dispatch_osc(t: Terminal) -> Void
     if p.len > 0
       t.osc7_cwd = p
     end
+  elsif code_s == "8"
+    # OSC 8 ; params ; uri
+    semi2 = str.index_of(payload, ";")
+    if semi2 != nil
+      s2: Usize = semi2
+      t.current_hyperlink = payload.slice(s2 + 1, payload.len).to_string
+    end
+  elsif code_s == "10"
+    if payload == "?"
+      term_queue_osc_reply(t, "10;" + rgb_to_osc_x11_str(t.default_fg_rgb), use_st)
+    end
+  elsif code_s == "11"
+    if payload == "?"
+      term_queue_osc_reply(t, "11;" + rgb_to_osc_x11_str(t.default_bg_rgb), use_st)
+    end
+  elsif code_s == "52"
+    # OSC 52 ; selection ; base64-data (never reply to '?' query)
+    semi2 = str.index_of(payload, ";")
+    if semi2 != nil
+      s2: Usize = semi2
+      b64 = payload.slice(s2 + 1, payload.len).to_string
+      if b64 != "?"
+        t.osc52_clipboard = b64
+        t.osc52_pending = true
+      end
+    end
   elsif code_s == "133"
     t.has_prompt_marker = true
     if str.starts_with(payload, "D;")
@@ -1148,123 +2064,21 @@ def term_dispatch_osc(t: Terminal) -> Void
   end
 end
 
-def term_feed_byte(t: Terminal, b: U8) -> Void
-  if t.pstate == parse_osc
-    if b == 7 # BEL terminates OSC
-      term_dispatch_osc(t)
-      t.osc_buf = Array[U8].new()
-      t.pstate = parse_ground
-    elsif b == 27
-      t.pstate = parse_osc_esc
-    elsif t.osc_buf.len < 2048
-      t.osc_buf.push(b)
-    end
-    return
-  elsif t.pstate == parse_osc_esc
-    if b == 92 # '\' ST terminates OSC
-      term_dispatch_osc(t)
-      t.osc_buf = Array[U8].new()
-      t.pstate = parse_ground
-    else
-      t.osc_buf = Array[U8].new()
-      t.pstate = parse_ground
-    end
-    return
-  elsif t.pstate == parse_dcs
-    if b == 27
-      t.pstate = parse_dcs_esc
-    elsif b == 7
-      t.pstate = parse_ground
-    end
-    return
-  elsif t.pstate == parse_dcs_esc
-    t.pstate = parse_ground
-    return
-  elsif t.pstate == parse_esc_charset
-    t.pstate = parse_ground
-    return
-  elsif t.pstate == parse_esc
-    if b == 91 # '[' CSI
-      t.csi_buf = Array[U8].new()
-      t.csi_private = false
-      t.pstate = parse_csi
-    elsif b == 93 # ']' OSC
-      t.osc_buf = Array[U8].new()
-      t.pstate = parse_osc
-    elsif b == 80 or b == 94 or b == 95 # 'P' DCS, '^' PM, '_' APC
-      t.pstate = parse_dcs
-    elsif b == 40 or b == 41 or b == 42 or b == 43 # '(' ')' '*' '+' charset
-      t.pstate = parse_esc_charset
-    elsif b == 55 # '7' DECSC
-      t.saved_x = t.cur_x
-      t.saved_y = t.cur_y
-      t.saved_fg = t.cur_fg
-      t.saved_bg = t.cur_bg
-      t.saved_flags = t.cur_flags
-      t.pstate = parse_ground
-    elsif b == 56 # '8' DECRC
-      t.cur_x = t.saved_x
-      t.cur_y = t.saved_y
-      t.cur_fg = t.saved_fg
-      t.cur_bg = t.saved_bg
-      t.cur_flags = t.saved_flags
-      t.pending_wrap = false
-      t.pstate = parse_ground
-    elsif b == 68 # 'D' IND
-      term_newline(t)
-      t.pstate = parse_ground
-    elsif b == 69 # 'E' NEL
-      t.cur_x = 0
-      term_newline(t)
-      t.pstate = parse_ground
-    elsif b == 77 # 'M' RI
-      term_reverse_index(t)
-      t.pstate = parse_ground
-    elsif b == 99 # 'c' RIS
-      term_reset(t)
-      t.pstate = parse_ground
-    else
-      t.pstate = parse_ground
-    end
-    return
-  elsif t.pstate == parse_csi
-    if b == 63 and t.csi_buf.len == 0 # '?' private marker
-      t.csi_private = true
-    elsif (b >= 48 and b <= 59) or b == 60 or b == 61 or b == 62 or b == 32 or b == 33 or b == 34
-      if t.csi_buf.len < 128
-        t.csi_buf.push(b)
-      end
-    elsif b >= 64 and b <= 126
-      term_dispatch_csi(t, b)
-      t.csi_buf = Array[U8].new()
-      t.csi_private = false
-      t.pstate = parse_ground
-    elsif b == 27
-      t.pstate = parse_esc
-    else
-      t.pstate = parse_ground
-    end
-    return
-  end
+def term_dispatch_osc(t: Terminal) -> Void
+  term_dispatch_osc_ex(t, false)
+end
 
-  # Ground state: control bytes and streaming UTF-8
-  if b == 27 # ESC
-    t.utf8_rem = 0
-    t.pstate = parse_esc
-    return
-  elsif b == 13 # CR
+def term_exec_c0(t: Terminal, b: U8) -> Void
+  if b == 13 # CR
     t.cur_x = 0
     t.pending_wrap = false
-    return
   elsif b == 10 or b == 11 or b == 12 # LF / VT / FF
     term_newline(t)
-    return
   elsif b == 8 # BS
     t.pending_wrap = false
     if t.cur_x > 0
       t.cur_x -= 1
     end
-    return
   elsif b == 9 # TAB
     t.pending_wrap = false
     nxt = ((t.cur_x / 8) + 1) * 8
@@ -1272,35 +2086,283 @@ def term_feed_byte(t: Terminal, b: U8) -> Void
       nxt = t.cols - 1
     end
     t.cur_x = nxt
+  end
+end
+
+def term_handle_esc_byte(t: Terminal, b: U8) -> Void
+  if b == 24 or b == 26 # CAN / SUB
+    t.pstate = parse_ground
+    return
+  elsif b == 27 # ESC restarts ESC state
+    t.pstate = parse_esc
+    return
+  elsif b < 32
+    term_exec_c0(t, b)
+    return
+  end
+
+  if b == 91 # '[' CSI
+    t.csi_buf = Array[U8].new()
+    t.csi_private = false
+    t.csi_prefix = 0
+    t.csi_inter = 0
+    t.csi_invalid = false
+    t.pstate = parse_csi
+  elsif b == 93 # ']' OSC
+    t.osc_buf = Array[U8].new()
+    t.pstate = parse_osc
+  elsif b == 80 or b == 88 or b == 94 or b == 95 # 'P' DCS, 'X' SOS, '^' PM, '_' APC
+    t.pstate = parse_dcs
+  elsif b == 35 # '#' DEC line/screen sequences (e.g. ESC # 8 DECALN)
+    t.pstate = parse_esc_hash
+  elsif b == 37 or b == 40 or b == 41 or b == 42 or b == 43 or b == 45 or b == 46 or b == 47 # charset designators
+    t.pstate = parse_esc_charset
+  elsif b == 55 # '7' DECSC
+    term_save_cursor(t)
+    t.pstate = parse_ground
+  elsif b == 56 # '8' DECRC
+    term_restore_cursor(t)
+    t.pstate = parse_ground
+  elsif b == 68 # 'D' IND
+    term_newline(t)
+    t.pstate = parse_ground
+  elsif b == 69 # 'E' NEL
+    t.cur_x = 0
+    term_newline(t)
+    t.pstate = parse_ground
+  elsif b == 77 # 'M' RI
+    term_reverse_index(t)
+    t.pstate = parse_ground
+  elsif b == 99 # 'c' RIS
+    term_reset(t)
+    t.pstate = parse_ground
+  else
+    t.pstate = parse_ground
+  end
+end
+
+def term_feed_byte(t: Terminal, b: U8) -> Void
+  if t.pstate == parse_osc
+    if b == 7 # BEL terminates OSC
+      term_dispatch_osc_ex(t, false)
+      t.osc_buf = Array[U8].new()
+      t.pstate = parse_ground
+    elsif b == 27
+      t.pstate = parse_osc_esc
+    elsif b == 24 or b == 26 # CAN / SUB aborts OSC
+      t.osc_buf = Array[U8].new()
+      t.pstate = parse_ground
+    elsif t.osc_buf.len < 16384
+      t.osc_buf.push(b)
+    end
+    return
+  elsif t.pstate == parse_osc_esc
+    if b == 92 # '\' ST terminates OSC
+      term_dispatch_osc_ex(t, true)
+      t.osc_buf = Array[U8].new()
+      t.pstate = parse_ground
+    elsif b == 27
+      # Stay in parse_osc_esc so ESC ESC \ still terminates cleanly
+    else
+      t.osc_buf = Array[U8].new()
+      t.pstate = parse_esc
+      term_handle_esc_byte(t, b)
+    end
+    return
+  elsif t.pstate == parse_dcs
+    if b == 27
+      t.pstate = parse_dcs_esc
+    elsif b == 24 or b == 26 # CAN / SUB aborts DCS/APC/PM/SOS
+      t.pstate = parse_ground
+    end
+    return
+  elsif t.pstate == parse_dcs_esc
+    if b == 92 # '\' ST terminates DCS/APC/PM/SOS
+      t.pstate = parse_ground
+    elsif b == 27
+      # Stay in parse_dcs_esc
+    else
+      t.pstate = parse_esc
+      term_handle_esc_byte(t, b)
+    end
+    return
+  elsif t.pstate == parse_esc_charset
+    if b == 27
+      t.pstate = parse_esc
+    else
+      t.pstate = parse_ground
+    end
+    return
+  elsif t.pstate == parse_esc_hash
+    if b == 56 # '8' DECALN screen alignment pattern
+      g = term_active_grid(t)
+      y: I32 = 0
+      while y < t.rows
+        row = g[y.to_usize]
+        x: I32 = 0
+        while x < t.cols
+          row[x.to_usize] = Cell.new(69, color_default, color_default, 0) # 'E'
+          x += 1
+        end
+        y += 1
+      end
+      t.scroll_top = 0
+      t.scroll_bottom = t.rows - 1
+      t.origin_mode = false
+      t.cur_x = 0
+      t.cur_y = 0
+      t.pending_wrap = false
+      term_mark_all_dirty(t)
+      t.pstate = parse_ground
+    elsif b == 27
+      t.pstate = parse_esc
+    else
+      t.pstate = parse_ground
+    end
+    return
+  elsif t.pstate == parse_esc
+    term_handle_esc_byte(t, b)
+    return
+  elsif t.pstate == parse_csi
+    if b == 27 # ESC starts a new escape sequence
+      t.csi_buf = Array[U8].new()
+      t.csi_private = false
+      t.csi_prefix = 0
+      t.csi_inter = 0
+      t.csi_invalid = false
+      t.pstate = parse_esc
+    elsif b == 24 or b == 26 # CAN / SUB aborts CSI
+      t.csi_buf = Array[U8].new()
+      t.csi_private = false
+      t.csi_prefix = 0
+      t.csi_inter = 0
+      t.csi_invalid = false
+      t.pstate = parse_ground
+    elsif b < 32
+      term_exec_c0(t, b)
+    elsif b == 127
+      # Ignore DEL inside CSI
+    elsif b >= 60 and b <= 63 # '<' '=' '>' '?' private prefix bytes
+      if t.csi_buf.len == 0 and t.csi_prefix == 0 and t.csi_inter == 0
+        t.csi_prefix = b
+        t.csi_private = (b == 63)
+      else
+        t.csi_invalid = true
+      end
+    elsif b >= 48 and b <= 59 # '0'..'9', ':', ';' parameter bytes
+      if t.csi_inter != 0
+        t.csi_invalid = true
+      elsif t.csi_buf.len < 256
+        t.csi_buf.push(b)
+      end
+    elsif b >= 32 and b <= 47 # intermediate bytes
+      if t.csi_inter == 0
+        t.csi_inter = b
+      else
+        t.csi_invalid = true
+      end
+    elsif b >= 64 and b <= 126 # final byte
+      term_dispatch_csi(t, b)
+      t.csi_buf = Array[U8].new()
+      t.csi_private = false
+      t.csi_prefix = 0
+      t.csi_inter = 0
+      t.csi_invalid = false
+      t.pstate = parse_ground
+    else
+      t.csi_buf = Array[U8].new()
+      t.csi_private = false
+      t.csi_prefix = 0
+      t.csi_inter = 0
+      t.csi_invalid = false
+      t.pstate = parse_ground
+    end
+    return
+  end
+
+  # Ground state: control bytes and strict streaming UTF-8
+  if b == 27 # ESC
+    if t.utf8_rem > 0
+      t.utf8_rem = 0
+      t.utf8_len = 0
+    end
+    t.pstate = parse_esc
     return
   elsif b < 32 or b == 127
+    if t.utf8_rem > 0
+      t.utf8_rem = 0
+      t.utf8_len = 0
+      term_put_cp(t, 0xFFFD)
+    end
+    if b < 32
+      term_exec_c0(t, b)
+    end
     return
   end
 
   if t.utf8_rem > 0
     if (b & 0xC0) == 0x80
+      # Validate 2nd byte bounds for 3- and 4-byte sequences (reject overlong, surrogates, > U+10FFFF)
+      bad_cont = false
+      if t.utf8_len == 3 and t.utf8_rem == 2
+        if (t.utf8_cp == 0 and b < 0xA0) or (t.utf8_cp == 0x0D and b >= 0xA0)
+          bad_cont = true
+        end
+      elsif t.utf8_len == 4 and t.utf8_rem == 3
+        if (t.utf8_cp == 0 and b < 0x90) or (t.utf8_cp == 4 and b > 0x8F)
+          bad_cont = true
+        end
+      end
+      if bad_cont
+        t.utf8_rem = 0
+        t.utf8_len = 0
+        term_put_cp(t, 0xFFFD)
+        term_put_cp(t, 0xFFFD)
+        return
+      end
       t.utf8_cp = (t.utf8_cp << 6) | (b & 0x3F).to_u32
       t.utf8_rem -= 1
       if t.utf8_rem == 0
-        term_put_cp(t, t.utf8_cp)
+        cp = t.utf8_cp
+        min_cp = t.utf8_min_cp
+        t.utf8_len = 0
+        if cp < min_cp or (cp >= 0xD800 and cp <= 0xDFFF) or cp > 0x10FFFF
+          term_put_cp(t, 0xFFFD)
+        elsif cp >= 0x80 and cp <= 0x9F
+          # Suppress UTF-8 encoded C1 control codes from rendering as glyphs
+        else
+          term_put_cp(t, cp)
+        end
       end
       return
     else
+      # Interrupted multi-byte sequence: emit U+FFFD and re-process current byte
       t.utf8_rem = 0
+      t.utf8_len = 0
+      term_put_cp(t, 0xFFFD)
     end
   end
 
   if b < 0x80
     term_put_cp(t, b.to_u32)
-  elsif (b & 0xE0) == 0xC0
+  elsif b >= 0xC2 and b <= 0xDF
     t.utf8_cp = (b & 0x1F).to_u32
     t.utf8_rem = 1
-  elsif (b & 0xF0) == 0xE0
+    t.utf8_min_cp = 0x80
+    t.utf8_len = 2
+  elsif b >= 0xE0 and b <= 0xEF
     t.utf8_cp = (b & 0x0F).to_u32
     t.utf8_rem = 2
-  elsif (b & 0xF8) == 0xF0
+    t.utf8_min_cp = 0x800
+    t.utf8_len = 3
+  elsif b >= 0xF0 and b <= 0xF4
     t.utf8_cp = (b & 0x07).to_u32
     t.utf8_rem = 3
+    t.utf8_min_cp = 0x10000
+    t.utf8_len = 4
+  else
+    # Stray continuation byte (0x80..0xBF), overlong lead (0xC0..0xC1), or invalid (> 0xF4)
+    term_put_cp(t, 0xFFFD)
   end
 end
 
@@ -1495,7 +2557,7 @@ def term_encode_alt_scroll(t: Terminal, scroll_up: Bool) -> String
   out.as_slice.to_string
 end
 
-def term_is_selected(t: Terminal, x: I32, y: I32) -> Bool
+def term_is_selected_raw(t: Terminal, x: I32, y: I32) -> Bool
   if !t.sel_active
     return false
   end
@@ -1523,6 +2585,28 @@ def term_is_selected(t: Terminal, x: I32, y: I32) -> Bool
     return x <= ex
   end
   true
+end
+
+def term_is_selected(t: Terminal, x: I32, y: I32) -> Bool
+  if !t.sel_active
+    return false
+  end
+  if term_is_selected_raw(t, x, y)
+    return true
+  end
+  # Keep wide-character lead and continuation cells highlighted as an atomic pair.
+  if y >= 0 and y < t.rows and x >= 0
+    row = term_visible_row(t, y)
+    rlen = row.len.to_i32
+    if x < rlen
+      if (row[x.to_usize].flags & attr_wide_cont) != 0 and x > 0
+        return term_is_selected_raw(t, x - 1, y)
+      elsif x + 1 < rlen and (row[(x + 1).to_usize].flags & attr_wide_cont) != 0
+        return term_is_selected_raw(t, x + 1, y)
+      end
+    end
+  end
+  false
 end
 
 def encode_cp_utf8(out: Array[U8], cp: U32) -> Void
@@ -1568,11 +2652,13 @@ def term_selected_text(t: Terminal) -> String
   end
   if sy < min_y
     sy = min_y
+    sx = 0
   end
   if ey > max_y
     ey = max_y
+    ex = t.cols - 1
   end
-  if sy > ey
+  if sy > ey or (sy == ey and sx > ex)
     return ""
   end
 
@@ -1594,18 +2680,23 @@ def term_selected_text(t: Terminal) -> String
     if c1 >= row.len.to_i32
       c1 = row.len.to_i32 - 1
     end
-    # Trim trailing spaces on each line
+    # If selection begins on the continuation cell of a wide char, include its lead cell.
+    if c0 > 0 and c0 <= c1 and (row[c0.to_usize].flags & attr_wide_cont) != 0
+      c0 -= 1
+    end
+    # Trim trailing spaces and trailing continuation cells on each line
     last_nonsp = c1
-    while last_nonsp >= c0 and row[last_nonsp.to_usize].cp <= 32
+    while last_nonsp >= c0 and (row[last_nonsp.to_usize].cp <= 32 or (row[last_nonsp.to_usize].flags & attr_wide_cont) != 0)
       last_nonsp -= 1
     end
     x = c0
     while x <= last_nonsp
-      cp = row[x.to_usize].cp
-      if cp == 0
-        cp = 32
+      cell = row[x.to_usize]
+      if (cell.flags & attr_wide_cont) != 0 or cell.cp == 0
+        x += 1
+        next
       end
-      encode_cp_utf8(out, cp)
+      encode_cp_utf8(out, cell.cp)
       x += 1
     end
     if y < ey

@@ -18,12 +18,21 @@ const disp_af_unix: I32 = 1
 const disp_sock_stream: I32 = 1
 const disp_scm_rights: I32 = 1
 const disp_wl_recv_cap: Usize = 32768
+const disp_prot_read: I32 = 1
 const disp_prot_rw: I32 = 3
 const disp_map_shared: I32 = 1
+const disp_map_private: I32 = 2
 const disp_mfd_cloexec: U32 = 1
 const disp_pollin: I16 = 1
+const disp_pollout: I16 = 4
+const disp_f_getfl: I32 = 3
+const disp_f_setfl: I32 = 4
+const disp_sigpipe: I32 = 13
+const disp_clip_max: Usize = 1048576
 const disp_wl_display_id: U32 = 1
 
+@[cfg(any(os = "linux", os = "windows"))]
+const disp_o_nonblock: I32 = 0x800
 @[cfg(any(os = "linux", os = "windows"))]
 const disp_sock_cloexec: I32 = 0x80000
 @[cfg(any(os = "linux", os = "windows"))]
@@ -42,6 +51,8 @@ const disp_cmsg_level_off: Usize = 8
 const disp_cmsg_type_off: Usize = 12
 
 @[cfg(os = "freebsd")]
+const disp_o_nonblock: I32 = 0x4
+@[cfg(os = "freebsd")]
 const disp_sock_cloexec: I32 = 0x10000000
 @[cfg(os = "freebsd")]
 const disp_sol_socket: I32 = 0xFFFF
@@ -58,6 +69,8 @@ const disp_cmsg_level_off: Usize = 4
 @[cfg(os = "freebsd")]
 const disp_cmsg_type_off: Usize = 8
 
+@[cfg(os = "macos")]
+const disp_o_nonblock: I32 = 0x4
 @[cfg(os = "macos")]
 const disp_sock_cloexec: I32 = 0
 @[cfg(os = "macos")]
@@ -154,6 +167,8 @@ extern "C" def d_close(fd: I32) -> I32 = "close"
 extern "C" def d_pipe(fds: Ptr[I32]) -> I32 = "pipe"
 extern "C" def d_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
 extern "C" def d_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def d_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+extern "C" def d_signal(sig: I32, handler: Usize) -> Usize = "signal"
 extern "C" def d_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
 extern "C" def d_memfd_create(name: Ptr[U8], flags: U32) -> I32 = "memfd_create"
 extern "C" def d_ftruncate(fd: I32, length: I64) -> I32 = "ftruncate"
@@ -161,10 +176,67 @@ extern "C" def d_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: 
 extern "C" def d_munmap(addr: Ptr[U8], length: Usize) -> I32 = "munmap"
 extern "C" def d_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
 extern "C" def d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def d_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
 extern "C" def d_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def d_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
 extern "C" def d_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
 extern "C" def d_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+
+@[nogc]
+def d_ignore_sigpipe() -> Void
+  _ = d_signal(disp_sigpipe, 1)
+end
+
+@[nogc]
+def d_set_nonblock(fd: I32) -> Void
+  if fd < 0
+    return
+  end
+  fl = d_fcntl(fd, disp_f_getfl, 0)
+  if fl >= 0
+    _ = d_fcntl(fd, disp_f_setfl, fl | disp_o_nonblock)
+  end
+end
+
+@[nogc]
+def d_grow_clip_buf(buf_ptr: Ptr[Ptr[U8]?], cap_ptr: Ptr[Usize], need: Usize) -> Ptr[U8]?
+  req = need + 1
+  if req > disp_clip_max + 1
+    req = disp_clip_max + 1
+  end
+  if req < 4096
+    req = 4096
+  end
+  if buf_ptr.* != nil and cap_ptr.* >= req
+    return buf_ptr.*
+  end
+  new_cap = cap_ptr.*
+  if new_cap < 4096
+    new_cap = 4096
+  end
+  while new_cap < req
+    if new_cap >= disp_clip_max + 1
+      new_cap = disp_clip_max + 1
+      break
+    end
+    new_cap = new_cap * 2
+  end
+  if new_cap > disp_clip_max + 1
+    new_cap = disp_clip_max + 1
+  end
+  np: Ptr[U8]? = nil
+  if buf_ptr.* == nil
+    np = d_calloc(new_cap, 1)
+  else
+    np = d_realloc(buf_ptr.*, new_cap)
+  end
+  if np == nil
+    return buf_ptr.*
+  end
+  buf_ptr.* = np
+  cap_ptr.* = new_cap
+  np
+end
 
 struct DispPixelBuffer
   pixels: Ptr[U32]?
@@ -218,7 +290,10 @@ struct DispInput
   key_page_down: Bool
   key_insert: Bool
   key_escape: Bool
+  key_fn: U8
   ctrl_key: U8
+  focus_in: Bool
+  focus_out: Bool
 end
 
 @[nogc]
@@ -256,7 +331,10 @@ def disp_input_clear_edges(inp: Ptr[DispInput]) -> Void
   inp.key_page_down = false
   inp.key_insert = false
   inp.key_escape = false
+  inp.key_fn = 0
   inp.ctrl_key = 0
+  inp.focus_in = false
+  inp.focus_out = false
 end
 
 @[nogc]
@@ -353,8 +431,17 @@ def disp_press_evdev(inp: Ptr[DispInput], code: U32) -> Bool
   elsif code == 28 or code == 96
     inp.key_enter = true
     return true
+  elsif code >= 59 and code <= 68
+    inp.key_fn = (code - 58).to_u8
+    return true
   elsif code == 87
-    inp.f11_pressed = true
+    inp.key_fn = 11
+    if !inp.shift_down and !inp.ctrl_down and !inp.alt_down
+      inp.f11_pressed = true
+    end
+    return true
+  elsif code == 88
+    inp.key_fn = 12
     return true
   elsif code == 102
     inp.key_home = true
@@ -391,7 +478,7 @@ def disp_press_evdev(inp: Ptr[DispInput], code: U32) -> Bool
 end
 
 @[nogc]
-def disp_emit_evdev_key(inp: Ptr[DispInput], code: U32) -> Void
+def disp_emit_evdev_key_caps(inp: Ptr[DispInput], code: U32, caps_lock: Bool) -> Void
   if disp_press_evdev(inp, code)
     return
   end
@@ -399,11 +486,23 @@ def disp_emit_evdev_key(inp: Ptr[DispInput], code: U32) -> Void
   if ch == 0
     return
   end
+  if caps_lock and !inp.ctrl_down
+    if ch >= 97 and ch <= 122
+      ch = ch - 32
+    elsif ch >= 65 and ch <= 90
+      ch = ch + 32
+    end
+  end
   if inp.ctrl_down
     disp_record_ctrl_key(inp, ch)
   else
     disp_input_push_char(inp, ch)
   end
+end
+
+@[nogc]
+def disp_emit_evdev_key(inp: Ptr[DispInput], code: U32) -> Void
+  disp_emit_evdev_key_caps(inp, code, false)
 end
 
 @[nogc]
@@ -414,7 +513,7 @@ def disp_press_x11_keysym(inp: Ptr[DispInput], ksym: U64) -> Bool
   elsif ksym == 0xFF08
     inp.key_backspace = true
     return true
-  elsif ksym == 0xFFFF
+  elsif ksym == 0xFFFF or ksym == 0xFF9F
     inp.key_delete = true
     return true
   elsif ksym == 0xFF09 or ksym == 0xFE20
@@ -426,16 +525,16 @@ def disp_press_x11_keysym(inp: Ptr[DispInput], ksym: U64) -> Bool
   elsif ksym == 0xFF50 or ksym == 0xFF95
     inp.key_home = true
     return true
-  elsif ksym == 0xFF51
+  elsif ksym == 0xFF51 or ksym == 0xFF96
     inp.key_left = true
     return true
-  elsif ksym == 0xFF52
+  elsif ksym == 0xFF52 or ksym == 0xFF97
     inp.key_up = true
     return true
-  elsif ksym == 0xFF53
+  elsif ksym == 0xFF53 or ksym == 0xFF98
     inp.key_right = true
     return true
-  elsif ksym == 0xFF54
+  elsif ksym == 0xFF54 or ksym == 0xFF99
     inp.key_down = true
     return true
   elsif ksym == 0xFF55 or ksym == 0xFF9A
@@ -447,14 +546,154 @@ def disp_press_x11_keysym(inp: Ptr[DispInput], ksym: U64) -> Bool
   elsif ksym == 0xFF57 or ksym == 0xFF9C
     inp.key_end = true
     return true
-  elsif ksym == 0xFF63
+  elsif ksym == 0xFF63 or ksym == 0xFF9E
     inp.key_insert = true
     return true
-  elsif ksym == 0xFFC8
-    inp.f11_pressed = true
+  elsif ksym >= 0xFFBE and ksym <= 0xFFC9
+    fn_num = (ksym - 0xFFBE + 1).to_u8
+    inp.key_fn = fn_num
+    if fn_num == 11 and !inp.shift_down and !inp.ctrl_down and !inp.alt_down
+      inp.f11_pressed = true
+    end
     return true
   end
   false
+end
+
+# ---------------------------------------------------------------------------
+# Terminal key & mouse input encoding helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def disp_point_in_rect(px: I32, py: I32, rx: I32, ry: I32, rw: I32, rh: I32) -> Bool
+  if rw <= 0 or rh <= 0
+    return false
+  end
+  px >= rx and px < rx + rw and py >= ry and py < ry + rh
+end
+
+# Translate an ASCII control key into its C0/DEL control byte.
+@[nogc]
+def disp_encode_ctrl_byte(ck: U8, out_byte: Ptr[U8]) -> Bool
+  if ck >= 97 and ck <= 122
+    out_byte.* = ck - 96
+    return true
+  elsif ck >= 65 and ck <= 90
+    out_byte.* = ck - 64
+    return true
+  elsif ck == 32 or ck == 50 or ck == 64 or ck == 96
+    out_byte.* = 0
+    return true
+  elsif ck == 91 or ck == 51
+    out_byte.* = 27
+    return true
+  elsif ck == 92 or ck == 52
+    out_byte.* = 28
+    return true
+  elsif ck == 93 or ck == 53
+    out_byte.* = 29
+    return true
+  elsif ck == 94 or ck == 54 or ck == 126
+    out_byte.* = 30
+    return true
+  elsif ck == 95 or ck == 47 or ck == 55
+    out_byte.* = 31
+    return true
+  elsif ck == 56 or ck == 63
+    out_byte.* = 127
+    return true
+  end
+  false
+end
+
+# Standard xterm modifier parameter (1 = none, 2..8 = Shift/Alt/Ctrl bitmask + 1).
+@[nogc]
+def disp_xterm_mod_param(shift: Bool, alt: Bool, ctrl: Bool) -> I32
+  m: I32 = 1
+  if shift
+    m += 1
+  end
+  if alt
+    m += 2
+  end
+  if ctrl
+    m += 4
+  end
+  m
+end
+
+def disp_esc_str(suffix: String) -> String
+  out = Array[U8].new()
+  out.push(27)
+  i: Usize = 0
+  while i < suffix.len
+    out.push(suffix[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+# Encode arrows ('A'..'D') and Home/End ('H'/'F') with DECCKM and xterm modifier params.
+def disp_encode_csi_key(letter: U8, app_cursor: Bool, mod_param: I32) -> String
+  out = Array[U8].new()
+  out.push(27)
+  if mod_param > 1
+    pfx = "[1;#{mod_param}"
+    i: Usize = 0
+    while i < pfx.len
+      out.push(pfx[i])
+      i += 1
+    end
+    out.push(letter)
+    return out.as_slice.to_string
+  end
+  if app_cursor
+    out.push(79) # 'O'
+  else
+    out.push(91) # '['
+  end
+  out.push(letter)
+  out.as_slice.to_string
+end
+
+# Encode CSI tilde keys (Insert=2, Delete=3, PageUp=5, PageDown=6, F5..F12).
+def disp_encode_tilde_key(code: I32, mod_param: I32) -> String
+  if mod_param > 1
+    return disp_esc_str("[#{code};#{mod_param}~")
+  end
+  disp_esc_str("[#{code}~")
+end
+
+# Encode xterm F1..F12 keys with optional modifier parameters (;2..;8).
+def disp_encode_fn_key(fn_num: U8, mod_param: I32) -> String
+  if fn_num >= 1 and fn_num <= 4
+    letter: U8 = (80 + (fn_num - 1)).to_u8 # 'P', 'Q', 'R', 'S'
+    return disp_encode_csi_key(letter, true, mod_param)
+  elsif fn_num == 5
+    return disp_encode_tilde_key(15, mod_param)
+  elsif fn_num == 6
+    return disp_encode_tilde_key(17, mod_param)
+  elsif fn_num == 7
+    return disp_encode_tilde_key(18, mod_param)
+  elsif fn_num == 8
+    return disp_encode_tilde_key(19, mod_param)
+  elsif fn_num == 9
+    return disp_encode_tilde_key(20, mod_param)
+  elsif fn_num == 10
+    return disp_encode_tilde_key(21, mod_param)
+  elsif fn_num == 11
+    return disp_encode_tilde_key(23, mod_param)
+  elsif fn_num == 12
+    return disp_encode_tilde_key(24, mod_param)
+  end
+  ""
+end
+
+def disp_build_bracketed_paste(clip: String, bracketed: Bool) -> String
+  if !bracketed or clip.len == 0
+    return clip
+  end
+  disp_esc_str("[200~") + clip + disp_esc_str("[201~")
 end
 
 # ---------------------------------------------------------------------------
@@ -601,21 +840,40 @@ def d_send_raw(fd: I32, data: Ptr[U8], len: Usize, attach_fd: I32) -> Bool
   if len == 0
     return true
   end
-  iov = DispIovec.new(data, len)
-  ctrl = StaticArray[U8, 32].zero()
-  msg = DispMsghdr.zero()
-  msg.msg_iov = &iov
-  msg.msg_iovlen = 1
-  if attach_fd >= 0
-    cmsg_len: Usize = 20
-    d_put_u32(&ctrl[0], 0, cmsg_len.to_u32)
-    d_put_u32(&ctrl[0], disp_cmsg_level_off, disp_sol_socket.to_u32)
-    d_put_u32(&ctrl[0], disp_cmsg_type_off, disp_scm_rights.to_u32)
-    d_put_u32(&ctrl[0], 16, attach_fd.to_u32)
-    msg.msg_control = &ctrl[0]
-    msg.msg_controllen = 24
+  sent: Usize = 0
+  retries: I32 = 0
+  while sent < len
+    iov = DispIovec.new(&data[sent], len - sent)
+    ctrl = StaticArray[U8, 32].zero()
+    msg = DispMsghdr.zero()
+    msg.msg_iov = &iov
+    msg.msg_iovlen = 1
+    if sent == 0 and attach_fd >= 0
+      cmsg_len: Usize = 20
+      d_put_u32(&ctrl[0], 0, cmsg_len.to_u32)
+      d_put_u32(&ctrl[0], disp_cmsg_level_off, disp_sol_socket.to_u32)
+      d_put_u32(&ctrl[0], disp_cmsg_type_off, disp_scm_rights.to_u32)
+      d_put_u32(&ctrl[0], 16, attach_fd.to_u32)
+      msg.msg_control = &ctrl[0]
+      msg.msg_controllen = 24
+    end
+    n = d_sendmsg(fd, &msg, disp_msg_nosignal)
+    if n > 0
+      sent = sent + n.to_usize
+      retries = 0
+    else
+      if retries >= 5
+        return false
+      end
+      pfd = DispPollfd.new(fd, disp_pollout, 0)
+      pr = d_poll(&pfd, 1, 20)
+      if pr <= 0 or (pfd.revents & 0x0038) != 0
+        return false
+      end
+      retries += 1
+    end
   end
-  d_sendmsg(fd, &msg, disp_msg_nosignal) > 0
+  true
 end
 
 @[nogc]
@@ -672,6 +930,9 @@ struct WlDisp
   pending_offer_id: U32
   pending_offer_has_utf8: Bool
   pending_offer_mime: U8
+  offer_ring_ids: StaticArray[U32, 4]
+  offer_ring_mimes: StaticArray[U8, 4]
+  offer_ring_idx: Usize
   sel_offer_id: U32
   sel_offer_has_utf8: Bool
   sel_offer_mime: U8
@@ -693,6 +954,9 @@ struct WlDisp
   buf_busy: StaticArray[Bool, 2]
   back_idx: Usize
   buf_gen: U32
+  buf_logical_w: I32
+  buf_logical_h: I32
+  buf_int_scale: I32
   shm_fd: I32
   shm_size: Usize
   shm_slot_bytes: Usize
@@ -735,19 +999,46 @@ struct WlDisp
   frame_axis_stop_x: Bool
   frame_axis_stop_y: Bool
 
-  # Keyboard repeat state
+  # Keyboard repeat and optional libxkbcommon state
   repeat_rate: I32
   repeat_delay: I32
   repeat_active: Bool
   repeat_code: U32
   repeat_next_ms: I64
   last_now_ms: I64
+  caps_lock: Bool
+  xkb_dl: Ptr[U8]?
+  xkb_ctx: Ptr[U8]?
+  xkb_keymap: Ptr[U8]?
+  xkb_state: Ptr[U8]?
+  xkb_compose_tbl: Ptr[U8]?
+  xkb_compose_st: Ptr[U8]?
+  fn_xkb_ctx_new: Ptr[U8]?
+  fn_xkb_ctx_unref: Ptr[U8]?
+  fn_xkb_km_from_buf: Ptr[U8]?
+  fn_xkb_km_unref: Ptr[U8]?
+  fn_xkb_km_repeats: Ptr[U8]?
+  fn_xkb_st_new: Ptr[U8]?
+  fn_xkb_st_unref: Ptr[U8]?
+  fn_xkb_st_update_mask: Ptr[U8]?
+  fn_xkb_st_get_sym: Ptr[U8]?
+  fn_xkb_st_get_utf8: Ptr[U8]?
+  fn_xkb_st_mod_active: Ptr[U8]?
+  fn_xkb_comp_tbl_new: Ptr[U8]?
+  fn_xkb_comp_tbl_unref: Ptr[U8]?
+  fn_xkb_comp_st_new: Ptr[U8]?
+  fn_xkb_comp_st_unref: Ptr[U8]?
+  fn_xkb_comp_feed: Ptr[U8]?
+  fn_xkb_comp_status: Ptr[U8]?
+  fn_xkb_comp_utf8: Ptr[U8]?
+  fn_xkb_comp_reset: Ptr[U8]?
 
   recv_buf: Ptr[U8]?
   recv_len: Usize
   recv_fds: StaticArray[I32, 16]
   recv_fd_count: Usize
   clipboard_buf: Ptr[U8]?
+  clipboard_cap: Usize
   clipboard_len: Usize
   err_obj: U32
   err_code: U32
@@ -762,17 +1053,275 @@ def wl_disp_empty() -> WlDisp
   w.shm_fd = -1
   w.next_id = 2
   w.scale_x120 = scl.scale_base
+  w.buf_int_scale = 1
   w.repeat_rate = 25
   w.repeat_delay = 400
   w
 end
 
 @[nogc]
-def wl_disp_ensure_clip_buf(w: Ptr[WlDisp]) -> Ptr[U8]?
-  if w.clipboard_buf == nil
-    w.clipboard_buf = d_calloc(4096, 1)
+def wl_disp_ensure_clip_buf(w: Ptr[WlDisp], need: Usize) -> Ptr[U8]?
+  d_grow_clip_buf(&w.clipboard_buf, &w.clipboard_cap, need)
+end
+
+@[nogc]
+def wl_disp_xkb_close(w: Ptr[WlDisp]) -> Void
+  cs_opt = w.xkb_compose_st
+  if cs_opt != nil and w.fn_xkb_comp_st_unref != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_comp_st_unref)
+    p: Ptr[U8] = cs_opt
+    cb(p)
+    w.xkb_compose_st = nil
   end
-  w.clipboard_buf
+  ct_opt = w.xkb_compose_tbl
+  if ct_opt != nil and w.fn_xkb_comp_tbl_unref != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_comp_tbl_unref)
+    p: Ptr[U8] = ct_opt
+    cb(p)
+    w.xkb_compose_tbl = nil
+  end
+  st_opt = w.xkb_state
+  if st_opt != nil and w.fn_xkb_st_unref != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_st_unref)
+    p: Ptr[U8] = st_opt
+    cb(p)
+    w.xkb_state = nil
+  end
+  km_opt = w.xkb_keymap
+  if km_opt != nil and w.fn_xkb_km_unref != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_km_unref)
+    p: Ptr[U8] = km_opt
+    cb(p)
+    w.xkb_keymap = nil
+  end
+  cx_opt = w.xkb_ctx
+  if cx_opt != nil and w.fn_xkb_ctx_unref != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_ctx_unref)
+    p: Ptr[U8] = cx_opt
+    cb(p)
+    w.xkb_ctx = nil
+  end
+  dl_opt = w.xkb_dl
+  if dl_opt != nil
+    dl: Ptr[U8] = dl_opt
+    _ = d_dlclose(dl)
+    w.xkb_dl = nil
+  end
+end
+
+@[nogc]
+def wl_disp_ensure_xkb(w: Ptr[WlDisp]) -> Bool
+  if w.xkb_ctx != nil
+    return true
+  end
+  if w.xkb_dl != nil
+    return false
+  end
+  dl_opt = d_dlopen("libxkbcommon.so.0", 1)
+  if dl_opt == nil
+    dl_opt = d_dlopen("/usr/local/lib/libxkbcommon.so.0", 1)
+  end
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  w.xkb_dl = dl
+  w.fn_xkb_ctx_new = d_dlsym(dl, "xkb_context_new")
+  w.fn_xkb_ctx_unref = d_dlsym(dl, "xkb_context_unref")
+  w.fn_xkb_km_from_buf = d_dlsym(dl, "xkb_keymap_new_from_buffer")
+  w.fn_xkb_km_unref = d_dlsym(dl, "xkb_keymap_unref")
+  w.fn_xkb_km_repeats = d_dlsym(dl, "xkb_keymap_key_repeats")
+  w.fn_xkb_st_new = d_dlsym(dl, "xkb_state_new")
+  w.fn_xkb_st_unref = d_dlsym(dl, "xkb_state_unref")
+  w.fn_xkb_st_update_mask = d_dlsym(dl, "xkb_state_update_mask")
+  w.fn_xkb_st_get_sym = d_dlsym(dl, "xkb_state_key_get_one_sym")
+  w.fn_xkb_st_get_utf8 = d_dlsym(dl, "xkb_state_key_get_utf8")
+  w.fn_xkb_st_mod_active = d_dlsym(dl, "xkb_state_mod_name_is_active")
+  w.fn_xkb_comp_tbl_new = d_dlsym(dl, "xkb_compose_table_new_from_locale")
+  w.fn_xkb_comp_tbl_unref = d_dlsym(dl, "xkb_compose_table_unref")
+  w.fn_xkb_comp_st_new = d_dlsym(dl, "xkb_compose_state_new")
+  w.fn_xkb_comp_st_unref = d_dlsym(dl, "xkb_compose_state_unref")
+  w.fn_xkb_comp_feed = d_dlsym(dl, "xkb_compose_state_feed")
+  w.fn_xkb_comp_status = d_dlsym(dl, "xkb_compose_state_get_status")
+  w.fn_xkb_comp_utf8 = d_dlsym(dl, "xkb_compose_state_get_utf8")
+  w.fn_xkb_comp_reset = d_dlsym(dl, "xkb_compose_state_reset")
+  if w.fn_xkb_ctx_new == nil or w.fn_xkb_ctx_unref == nil or w.fn_xkb_km_from_buf == nil or \
+     w.fn_xkb_km_unref == nil or w.fn_xkb_st_new == nil or w.fn_xkb_st_unref == nil or \
+     w.fn_xkb_st_update_mask == nil or w.fn_xkb_st_get_sym == nil or w.fn_xkb_st_get_utf8 == nil
+    wl_disp_xkb_close(w)
+    return false
+  end
+  ctx_new = bitcast[@[nogc] Fn(I32) -> Ptr[U8]?](w.fn_xkb_ctx_new)
+  ctx_opt = ctx_new(0)
+  if ctx_opt == nil
+    wl_disp_xkb_close(w)
+    return false
+  end
+  w.xkb_ctx = ctx_opt
+  if w.fn_xkb_comp_tbl_new != nil and w.fn_xkb_comp_st_new != nil
+    loc_opt = d_getenv("LC_ALL")
+    if loc_opt == nil
+      loc_opt = d_getenv("LC_CTYPE")
+    end
+    if loc_opt == nil
+      loc_opt = d_getenv("LANG")
+    end
+    loc: Ptr[U8] = "C.UTF-8"
+    if loc_opt != nil
+      lp: Ptr[U8] = loc_opt
+      if lp[0] != 0
+        loc = lp
+      end
+    end
+    ct_new = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> Ptr[U8]?](w.fn_xkb_comp_tbl_new)
+    ctxp: Ptr[U8] = ctx_opt
+    tbl_opt = ct_new(ctxp, loc, 0)
+    if tbl_opt != nil
+      w.xkb_compose_tbl = tbl_opt
+      cs_new = bitcast[@[nogc] Fn(Ptr[U8], I32) -> Ptr[U8]?](w.fn_xkb_comp_st_new)
+      tblp: Ptr[U8] = tbl_opt
+      w.xkb_compose_st = cs_new(tblp, 0)
+    end
+  end
+  true
+end
+
+@[nogc]
+def wl_disp_xkb_load_keymap(w: Ptr[WlDisp], map_ptr: Ptr[U8], size: Usize) -> Void
+  if size == 0 or !wl_disp_ensure_xkb(w)
+    return
+  end
+  ctx_opt = w.xkb_ctx
+  if ctx_opt == nil or w.fn_xkb_km_from_buf == nil or w.fn_xkb_st_new == nil
+    return
+  end
+  # Strip trailing NUL byte included in Wayland XKB v1 keymap buffers.
+  eff_len = size
+  if eff_len > 0 and map_ptr[eff_len - 1] == 0
+    eff_len = eff_len - 1
+  end
+  km_new = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Usize, I32, I32) -> Ptr[U8]?](w.fn_xkb_km_from_buf)
+  st_new = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_xkb_st_new)
+  ctxp: Ptr[U8] = ctx_opt
+  new_km_opt = km_new(ctxp, map_ptr, eff_len, 1, 0)
+  if new_km_opt == nil
+    return
+  end
+  new_km: Ptr[U8] = new_km_opt
+  new_st_opt = st_new(new_km)
+  if new_st_opt == nil
+    if w.fn_xkb_km_unref != nil
+      km_unref = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_km_unref)
+      km_unref(new_km)
+    end
+    return
+  end
+  old_st_opt = w.xkb_state
+  if old_st_opt != nil and w.fn_xkb_st_unref != nil
+    st_unref = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_st_unref)
+    old_st: Ptr[U8] = old_st_opt
+    st_unref(old_st)
+  end
+  old_km_opt = w.xkb_keymap
+  if old_km_opt != nil and w.fn_xkb_km_unref != nil
+    km_unref = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_km_unref)
+    old_km: Ptr[U8] = old_km_opt
+    km_unref(old_km)
+  end
+  w.xkb_keymap = new_km_opt
+  w.xkb_state = new_st_opt
+end
+
+@[nogc]
+def wl_disp_xkb_reset_compose(w: Ptr[WlDisp]) -> Void
+  cs_opt = w.xkb_compose_st
+  if cs_opt != nil and w.fn_xkb_comp_reset != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_xkb_comp_reset)
+    p: Ptr[U8] = cs_opt
+    cb(p)
+  end
+end
+
+@[nogc]
+def wl_disp_key_repeats(w: Ptr[WlDisp], evdev_code: U32) -> Bool
+  if evdev_code == 87 or evdev_code == 58 or evdev_code == 69 or evdev_code == 70
+    return false
+  end
+  km_opt = w.xkb_keymap
+  if km_opt != nil and w.fn_xkb_km_repeats != nil
+    cb = bitcast[@[nogc] Fn(Ptr[U8], U32) -> I32](w.fn_xkb_km_repeats)
+    km: Ptr[U8] = km_opt
+    return cb(km, evdev_code + 8) != 0
+  end
+  true
+end
+
+@[nogc]
+def wl_disp_emit_key(w: Ptr[WlDisp], evdev_code: U32) -> Void
+  st_opt = w.xkb_state
+  if st_opt == nil or w.fn_xkb_st_get_sym == nil or w.fn_xkb_st_get_utf8 == nil
+    disp_emit_evdev_key_caps(&w.input, evdev_code, w.caps_lock)
+    return
+  end
+  st: Ptr[U8] = st_opt
+  get_sym = bitcast[@[nogc] Fn(Ptr[U8], U32) -> U32](w.fn_xkb_st_get_sym)
+  get_utf8 = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U8], Usize) -> I32](w.fn_xkb_st_get_utf8)
+  xkb_code = evdev_code + 8
+  ksym = get_sym(st, xkb_code).to_u64
+
+  if disp_press_x11_keysym(&w.input, ksym)
+    return
+  end
+
+  if w.input.ctrl_down
+    if ksym >= 32 and ksym <= 126
+      disp_record_ctrl_key(&w.input, ksym.to_u8)
+      return
+    end
+    fb = hlev.win_evdev_to_ascii(evdev_code, w.input.shift_down)
+    if fb != 0
+      disp_record_ctrl_key(&w.input, fb)
+    end
+    return
+  end
+
+  # Compose dead-key sequences via libxkbcommon-compose when available.
+  cs_opt = w.xkb_compose_st
+  if cs_opt != nil and w.fn_xkb_comp_feed != nil and w.fn_xkb_comp_status != nil and w.fn_xkb_comp_utf8 != nil and !w.input.alt_down
+    cs: Ptr[U8] = cs_opt
+    c_feed = bitcast[@[nogc] Fn(Ptr[U8], U32) -> I32](w.fn_xkb_comp_feed)
+    c_stat = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_xkb_comp_status)
+    c_utf8 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Usize) -> I32](w.fn_xkb_comp_utf8)
+    _ = c_feed(cs, ksym.to_u32)
+    cst = c_stat(cs)
+    if cst == 1 # XKB_COMPOSE_COMPOSING
+      return
+    elsif cst == 2 # XKB_COMPOSE_COMPOSED
+      cbuf = StaticArray[U8, 32].zero()
+      cn = c_utf8(cs, &cbuf[0], 32)
+      wl_disp_xkb_reset_compose(w)
+      if cn > 0
+        disp_input_push_utf8(&w.input, &cbuf[0], cn.to_usize)
+      end
+      return
+    elsif cst == 3 # XKB_COMPOSE_CANCELLED
+      wl_disp_xkb_reset_compose(w)
+      return
+    end
+  end
+
+  ubuf = StaticArray[U8, 32].zero()
+  un = get_utf8(st, xkb_code, &ubuf[0], 32)
+  if un > 0
+    disp_input_push_utf8(&w.input, &ubuf[0], un.to_usize)
+  elsif ksym >= 32 and ksym <= 126
+    disp_input_push_char(&w.input, ksym.to_u8)
+  elsif w.input.alt_down
+    fb = hlev.win_evdev_to_ascii(evdev_code, w.input.shift_down)
+    if fb != 0
+      disp_input_push_char(&w.input, fb)
+    end
+  end
 end
 
 @[nogc]
@@ -1033,6 +1582,17 @@ def wl_disp_recreate_shm(w: Ptr[WlDisp], phys_w: I32, phys_h: I32) -> Bool
   w.shm_ptr = mapped
   w.phys_w = phys_w
   w.phys_h = phys_h
+  lw = w.logical_w
+  lh = w.logical_h
+  if lw < 1
+    lw = 1
+  end
+  if lh < 1
+    lh = 1
+  end
+  w.buf_logical_w = lw
+  w.buf_logical_h = lh
+  w.buf_int_scale = scl.scale_int_factor(w.scale_x120)
   w.back_idx = 0
   w.buf_gen = w.buf_gen + 1
   w.surface_invalid = true
@@ -1094,9 +1654,11 @@ end
 def wl_disp_flush_pointer_frame(w: Ptr[WlDisp]) -> Void
   changed = false
   if w.frame_has_v120_y
+    w.axis_rem_y = 0
     w.input.scroll_v120_y = w.input.scroll_v120_y + w.frame_v120_y
     changed = true
   elsif w.frame_has_discrete_y
+    w.axis_rem_y = 0
     w.input.scroll_v120_y = w.input.scroll_v120_y + w.frame_discrete_y * scl.wheel_notch_v120
     changed = true
   elsif w.frame_has_axis_y
@@ -1108,9 +1670,11 @@ def wl_disp_flush_pointer_frame(w: Ptr[WlDisp]) -> Void
   end
 
   if w.frame_has_v120_x
+    w.axis_rem_x = 0
     w.input.scroll_v120_x = w.input.scroll_v120_x + w.frame_v120_x
     changed = true
   elsif w.frame_has_discrete_x
+    w.axis_rem_x = 0
     w.input.scroll_v120_x = w.input.scroll_v120_x + w.frame_discrete_x * scl.wheel_notch_v120
     changed = true
   elsif w.frame_has_axis_x
@@ -1247,6 +1811,15 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
       _ = d_send_msg(w.fd, &m, -1)
       if w.data_device_mgr_id != 0 and w.seat_id != 0 and w.data_device_id == 0
         wl_disp_ensure_data_device(w)
+      end
+      if w.cursor_shape_mgr_id != 0 and w.pointer_id != 0 and w.cursor_shape_dev_id == 0
+        w.cursor_shape_dev_id = wl_disp_alloc_id(w)
+        mc2 = DMsgBuf.zero()
+        cs2 = d_msg_begin(&mc2, w.cursor_shape_mgr_id, 1)
+        d_msg_u32(&mc2, w.cursor_shape_dev_id)
+        d_msg_u32(&mc2, w.pointer_id)
+        d_msg_end(&mc2, cs2, 1)
+        _ = d_send_msg(w.fd, &mc2, -1)
       end
     end
     return
@@ -1541,7 +2114,19 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
   # wl_data_device events
   if w.data_device_id != 0 and obj_id == w.data_device_id
     if opcode == 0 and plen >= 4
-      w.pending_offer_id = d_get_u32(payload, 0)
+      new_oid = d_get_u32(payload, 0)
+      slot = w.offer_ring_idx & 3
+      old_oid = w.offer_ring_ids[slot]
+      if old_oid != 0 and old_oid != w.sel_offer_id and old_oid != new_oid and w.connected and w.fd >= 0
+        md = DMsgBuf.zero()
+        sd = d_msg_begin(&md, old_oid, 2)
+        d_msg_end(&md, sd, 2)
+        _ = d_send_msg(w.fd, &md, -1)
+      end
+      w.offer_ring_ids[slot] = new_oid
+      w.offer_ring_mimes[slot] = 0
+      w.offer_ring_idx = (slot + 1) & 3
+      w.pending_offer_id = new_oid
       w.pending_offer_has_utf8 = false
       w.pending_offer_mime = 0
     elsif opcode == 5 and plen >= 4
@@ -1553,37 +2138,79 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
         _ = d_send_msg(w.fd, &md, -1)
       end
       w.sel_offer_id = offer_id
-      if offer_id != 0 and offer_id == w.pending_offer_id and w.pending_offer_mime > 0
-        w.sel_offer_mime = w.pending_offer_mime
-        w.sel_offer_has_utf8 = true
-      else
+      if offer_id == 0
         w.sel_offer_mime = 0
         w.sel_offer_has_utf8 = false
+        if w.data_source_id == 0
+          w.clipboard_len = 0
+        end
+      else
+        found_prio: U8 = 0
+        ri: Usize = 0
+        while ri < 4
+          if w.offer_ring_ids[ri] == offer_id
+            found_prio = w.offer_ring_mimes[ri]
+            w.offer_ring_ids[ri] = 0
+            w.offer_ring_mimes[ri] = 0
+            break
+          end
+          ri += 1
+        end
+        if found_prio == 0 and offer_id == w.pending_offer_id
+          found_prio = w.pending_offer_mime
+        end
+        if found_prio > 0
+          w.sel_offer_mime = found_prio
+          w.sel_offer_has_utf8 = true
+        else
+          w.sel_offer_mime = 0
+          w.sel_offer_has_utf8 = false
+        end
       end
     end
     return
   end
 
   # wl_data_offer.offer (opcode 0)
-  if w.pending_offer_id != 0 and obj_id == w.pending_offer_id and opcode == 0 and plen >= 4
-    mlen = d_get_u32(payload, 0).to_usize
-    if mlen > 0 and 4 + mlen <= plen
-      mp = &payload[4]
-      mn = mlen - 1
-      prio: U8 = 0
-      if d_bytes_eq_cstr(mp, mn, "text/plain;charset=utf-8")
-        prio = 3
-      elsif d_bytes_eq_cstr(mp, mn, "UTF8_STRING")
-        prio = 2
-      elsif d_bytes_eq_cstr(mp, mn, "text/plain")
-        prio = 1
+  if opcode == 0 and plen >= 4
+    matched_ring: I32 = -1
+    ri: Usize = 0
+    while ri < 4
+      if w.offer_ring_ids[ri] != 0 and w.offer_ring_ids[ri] == obj_id
+        matched_ring = ri.to_i32
+        break
       end
-      if prio > w.pending_offer_mime
-        w.pending_offer_mime = prio
-        w.pending_offer_has_utf8 = true
-      end
+      ri += 1
     end
-    return
+    if matched_ring >= 0 or (w.pending_offer_id != 0 and obj_id == w.pending_offer_id) or (w.sel_offer_id != 0 and obj_id == w.sel_offer_id)
+      mlen = d_get_u32(payload, 0).to_usize
+      if mlen > 0 and 4 + mlen <= plen
+        mp = &payload[4]
+        mn = mlen - 1
+        prio: U8 = 0
+        if d_bytes_eq_cstr(mp, mn, "text/plain;charset=utf-8")
+          prio = 3
+        elsif d_bytes_eq_cstr(mp, mn, "UTF8_STRING")
+          prio = 2
+        elsif d_bytes_eq_cstr(mp, mn, "text/plain")
+          prio = 1
+        end
+        if prio > 0
+          if matched_ring >= 0 and prio > w.offer_ring_mimes[matched_ring.to_usize]
+            w.offer_ring_mimes[matched_ring.to_usize] = prio
+          end
+          if obj_id == w.pending_offer_id and prio > w.pending_offer_mime
+            w.pending_offer_mime = prio
+            w.pending_offer_has_utf8 = true
+          end
+          if obj_id == w.sel_offer_id and prio > w.sel_offer_mime
+            w.sel_offer_mime = prio
+            w.sel_offer_has_utf8 = true
+          end
+        end
+      end
+      return
+    end
   end
 
   # wl_data_source.send (1) / cancelled (2)
@@ -1591,16 +2218,25 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
     if opcode == 1
       send_fd = wl_disp_pop_fd(w)
       if send_fd >= 0
+        d_set_nonblock(send_fd)
         cb_opt = w.clipboard_buf
         if cb_opt != nil
           cb: Ptr[U8] = cb_opt
           written: Usize = 0
-          while written < w.clipboard_len
+          waits: I32 = 0
+          while written < w.clipboard_len and waits < 10
             nw = d_write(send_fd, &cb[written], w.clipboard_len - written)
-            if nw <= 0
-              break
+            if nw > 0
+              written = written + nw.to_usize
+              waits = 0
+            else
+              pfd = DispPollfd.new(send_fd, disp_pollout, 0)
+              pr = d_poll(&pfd, 1, 10)
+              if pr <= 0 or (pfd.revents & 0x0038) != 0
+                break
+              end
+              waits += 1
             end
-            written = written + nw.to_usize
           end
         end
         _ = d_close(send_fd)
@@ -1628,19 +2264,36 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
 
   # wl_keyboard events
   if obj_id == w.keyboard_id and w.keyboard_id != 0
-    if opcode == 0 # keymap
+    if opcode == 0 # keymap(format, fd, size)
       km_fd = wl_disp_pop_fd(w)
       if km_fd >= 0
+        if plen >= 8
+          fmt = d_get_u32(payload, 0)
+          kmsz = d_get_u32(payload, 4).to_usize
+          if fmt == 1 and kmsz > 0 and kmsz <= 4194304
+            mapped = d_mmap(nil, kmsz, disp_prot_read, disp_map_private, km_fd, 0)
+            if mapped != nil and bitcast[Isize](mapped) != -1
+              mp: Ptr[U8] = mapped
+              wl_disp_xkb_load_keymap(w, mp, kmsz)
+              _ = d_munmap(mp, kmsz)
+            end
+          end
+        end
         _ = d_close(km_fd)
       end
     elsif opcode == 1 and plen >= 4 # enter
       w.last_input_serial = d_get_u32(payload, 0)
+      w.repeat_active = false
+      wl_disp_xkb_reset_compose(w)
+      w.input.focus_in = true
     elsif opcode == 2 # leave
       w.input.shift_down = false
       w.input.ctrl_down = false
       w.input.alt_down = false
       w.input.super_down = false
       w.repeat_active = false
+      wl_disp_xkb_reset_compose(w)
+      w.input.focus_out = true
     elsif opcode == 3 and plen >= 16 # key
       w.last_input_serial = d_get_u32(payload, 0)
       code = d_get_u32(payload, 8)
@@ -1654,9 +2307,10 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
       elsif code == 125 or code == 126
         w.input.super_down = (st != 0)
       elsif st == 1
-        disp_emit_evdev_key(&w.input, code)
+        w.repeat_active = false
+        wl_disp_emit_key(w, code)
         w.needs_redraw = true
-        if w.repeat_rate > 0 and code != 87 and !(w.input.ctrl_down and w.input.shift_down)
+        if w.repeat_rate > 0 and wl_disp_key_repeats(w, code) and !(w.input.ctrl_down and w.input.shift_down)
           w.repeat_active = true
           w.repeat_code = code
           w.repeat_next_ms = w.last_now_ms + w.repeat_delay.to_i64
@@ -1666,17 +2320,47 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
           w.repeat_active = false
         end
       end
-    elsif opcode == 4 and plen >= 16 # modifiers
+    elsif opcode == 4 and plen >= 16 # modifiers(serial, depressed, latched, locked, group)
       depressed = d_get_u32(payload, 4)
-      w.input.shift_down = (depressed & 1) != 0
-      w.input.ctrl_down = (depressed & 4) != 0
-      w.input.alt_down = (depressed & 8) != 0
-      w.input.super_down = (depressed & 64) != 0
+      latched = d_get_u32(payload, 8)
+      locked = d_get_u32(payload, 12)
+      group: U32 = 0
+      if plen >= 20
+        group = d_get_u32(payload, 16)
+      end
+      w.caps_lock = (locked & 2) != 0
+      st_opt = w.xkb_state
+      if st_opt != nil and w.fn_xkb_st_update_mask != nil
+        stp: Ptr[U8] = st_opt
+        upd = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, U32, U32, U32, U32) -> I32](w.fn_xkb_st_update_mask)
+        _ = upd(stp, depressed, latched, locked, 0, 0, group)
+        if w.fn_xkb_st_mod_active != nil
+          ma = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> I32](w.fn_xkb_st_mod_active)
+          w.input.shift_down = ma(stp, "Shift", 8) > 0
+          w.input.ctrl_down = ma(stp, "Control", 8) > 0
+          w.input.alt_down = ma(stp, "Mod1", 8) > 0
+          w.input.super_down = ma(stp, "Mod4", 8) > 0
+          w.caps_lock = ma(stp, "Lock", 8) > 0
+        else
+          w.input.shift_down = (depressed & 1) != 0
+          w.input.ctrl_down = (depressed & 4) != 0
+          w.input.alt_down = (depressed & 8) != 0
+          w.input.super_down = (depressed & 64) != 0
+        end
+      else
+        w.input.shift_down = (depressed & 1) != 0
+        w.input.ctrl_down = (depressed & 4) != 0
+        w.input.alt_down = (depressed & 8) != 0
+        w.input.super_down = (depressed & 64) != 0
+      end
     elsif opcode == 5 and plen >= 8 # repeat_info(rate, delay)
       rate = bitcast[I32](d_get_u32(payload, 0))
       delay = bitcast[I32](d_get_u32(payload, 4))
       if rate >= 0 and rate <= 200
         w.repeat_rate = rate
+        if rate == 0
+          w.repeat_active = false
+        end
       end
       if delay >= 50 and delay <= 5000
         w.repeat_delay = delay
@@ -1703,7 +2387,12 @@ def wl_disp_parse_recv_buf(w: Ptr[WlDisp], rb: Ptr[U8]) -> Void
     size_op = d_get_u32(rb, off + 4)
     msg_size = (size_op >> 16).to_usize
     opcode = (size_op & 0xFFFF).to_u16
-    if msg_size < 8 or off + msg_size > w.recv_len
+    if msg_size < 8 or msg_size > disp_wl_recv_cap
+      w.closed = true
+      w.recv_len = 0
+      return
+    end
+    if off + msg_size > w.recv_len
       break
     end
     wl_disp_handle_event(w, obj_id, opcode, &rb[off + 8], msg_size - 8)
@@ -1813,7 +2502,7 @@ def wl_disp_pump_events(w: Ptr[WlDisp], timeout_ms: I32, now_ms: I64) -> Bool
 
   # Client-side key repeat when key is held
   if w.repeat_active and w.repeat_rate > 0 and now_ms >= w.repeat_next_ms and !w.closed
-    disp_emit_evdev_key(&w.input, w.repeat_code)
+    wl_disp_emit_key(w, w.repeat_code)
     w.needs_redraw = true
     interval: I64 = 1000 / w.repeat_rate.to_i64
     if interval < 10
@@ -1860,19 +2549,20 @@ end
 
 @[nogc]
 def wl_disp_set_clipboard(w: Ptr[WlDisp], data: Ptr[U8], len: Usize) -> Bool
-  cb_opt = wl_disp_ensure_clip_buf(w)
+  n = len
+  if n > disp_clip_max
+    n = disp_clip_max
+  end
+  cb_opt = wl_disp_ensure_clip_buf(w, n)
   if cb_opt == nil
     return false
   end
   cb: Ptr[U8] = cb_opt
-  n = len
-  if n > 4095
-    n = 4095
+  if w.clipboard_cap > 0 and n >= w.clipboard_cap
+    n = w.clipboard_cap - 1
   end
-  i: Usize = 0
-  while i < n
-    cb[i] = data[i]
-    i += 1
+  if n > 0
+    _ = d_memcpy(cb, data, n)
   end
   cb[n] = 0
   w.clipboard_len = n
@@ -1893,6 +2583,9 @@ def wl_disp_set_clipboard(w: Ptr[WlDisp], data: Ptr[U8], len: Usize) -> Bool
       s1 = d_msg_begin(&m, w.data_source_id, 0)
       d_msg_str(&m, "text/plain;charset=utf-8")
       d_msg_end(&m, s1, 0)
+      s1b = d_msg_begin(&m, w.data_source_id, 0)
+      d_msg_str(&m, "UTF8_STRING")
+      d_msg_end(&m, s1b, 0)
       s2 = d_msg_begin(&m, w.data_source_id, 0)
       d_msg_str(&m, "text/plain")
       d_msg_end(&m, s2, 0)
@@ -1907,60 +2600,98 @@ def wl_disp_set_clipboard(w: Ptr[WlDisp], data: Ptr[U8], len: Usize) -> Bool
 end
 
 @[nogc]
-def wl_disp_get_clipboard(w: Ptr[WlDisp], out: Ptr[U8], cap: Usize) -> Usize
-  if w.connected and w.fd >= 0 and w.sel_offer_id != 0 and w.sel_offer_has_utf8 and w.data_source_id == 0
-    pfds = StaticArray[I32, 2].zero()
-    if d_pipe(&pfds[0]) == 0
-      m = DMsgBuf.zero()
-      s = d_msg_begin(&m, w.sel_offer_id, 1)
-      d_msg_str(&m, wl_disp_mime_for_prio(w.sel_offer_mime))
-      d_msg_end(&m, s, 1)
-      sent = d_send_msg(w.fd, &m, pfds[1])
-      _ = d_close(pfds[1])
-      if sent
-        cb_opt = wl_disp_ensure_clip_buf(w)
-        if cb_opt != nil
-          cb: Ptr[U8] = cb_opt
-          got: Usize = 0
-          polls: I32 = 0
-          eof = false
-          while got < 4095 and polls < 5
-            pfd = DispPollfd.new(pfds[0], disp_pollin, 0)
-            if d_poll(&pfd, 1, 15) <= 0
-              break
-            end
-            nr = d_read(pfds[0], &cb[got], 4095 - got)
-            if nr == 0
-              eof = true
-              break
-            elsif nr < 0
-              break
-            end
-            got = got + nr.to_usize
-            polls += 1
-          end
-          if got > 0 or eof
-            cb[got] = 0
-            w.clipboard_len = got
-          end
-        end
+def wl_disp_fetch_clipboard(w: Ptr[WlDisp]) -> Usize
+  if w.data_source_id != 0
+    return w.clipboard_len
+  end
+  if !w.connected or w.fd < 0 or w.sel_offer_id == 0 or !w.sel_offer_has_utf8
+    w.clipboard_len = 0
+    return 0
+  end
+  pfds = StaticArray[I32, 2].zero()
+  if d_pipe(&pfds[0]) != 0
+    return 0
+  end
+  d_set_nonblock(pfds[0])
+  m = DMsgBuf.zero()
+  s = d_msg_begin(&m, w.sel_offer_id, 1)
+  d_msg_str(&m, wl_disp_mime_for_prio(w.sel_offer_mime))
+  d_msg_end(&m, s, 1)
+  sent = d_send_msg(w.fd, &m, pfds[1])
+  _ = d_close(pfds[1])
+  if !sent
+    _ = d_close(pfds[0])
+    w.clipboard_len = 0
+    return 0
+  end
+  if wl_disp_ensure_clip_buf(w, 4096) == nil
+    _ = d_close(pfds[0])
+    w.clipboard_len = 0
+    return 0
+  end
+  got: Usize = 0
+  idle_polls: I32 = 0
+  chunk = StaticArray[U8, 4096].zero()
+  while got < disp_clip_max and idle_polls < 10
+    pfd = DispPollfd.new(pfds[0], disp_pollin, 0)
+    pr = d_poll(&pfd, 1, 25)
+    if pr < 0
+      break
+    elsif pr == 0
+      idle_polls += 1
+      next
+    end
+    idle_polls = 0
+    read_more = true
+    while read_more and got < disp_clip_max
+      want: Usize = 4096
+      if disp_clip_max - got < want
+        want = disp_clip_max - got
       end
-      _ = d_close(pfds[0])
+      nr = d_read(pfds[0], &chunk[0], want)
+      if nr > 0
+        n_u = nr.to_usize
+        cb_opt = wl_disp_ensure_clip_buf(w, got + n_u)
+        if cb_opt == nil or got + n_u >= w.clipboard_cap
+          read_more = false
+          idle_polls = 10
+          break
+        end
+        cb: Ptr[U8] = cb_opt
+        _ = d_memcpy(&cb[got], &chunk[0], n_u)
+        got = got + n_u
+      elsif nr == 0
+        read_more = false
+        idle_polls = 10
+      else
+        read_more = false
+      end
     end
   end
+  _ = d_close(pfds[0])
+  cb_final_opt = w.clipboard_buf
+  if cb_final_opt != nil
+    cbf: Ptr[U8] = cb_final_opt
+    cbf[got] = 0
+  end
+  w.clipboard_len = got
+  got
+end
+
+@[nogc]
+def wl_disp_get_clipboard(w: Ptr[WlDisp], out: Ptr[U8], cap: Usize) -> Usize
+  avail = wl_disp_fetch_clipboard(w)
   cb2_opt = w.clipboard_buf
-  if cb2_opt == nil
+  if cb2_opt == nil or avail == 0
     return 0
   end
   cb2: Ptr[U8] = cb2_opt
-  copy_n = w.clipboard_len
+  copy_n = avail
   if copy_n > cap
     copy_n = cap
   end
-  ci: Usize = 0
-  while ci < copy_n
-    out[ci] = cb2[ci]
-    ci += 1
+  if copy_n > 0
+    _ = d_memcpy(out, cb2, copy_n)
   end
   copy_n
 end
@@ -1983,6 +2714,7 @@ def wl_disp_close(w: Ptr[WlDisp]) -> Void
       _ = d_send_msg(w.fd, &m, -1)
     end
   end
+  wl_disp_xkb_close(w)
   wl_disp_close_recv_fds(w)
   wl_disp_destroy_shm(w)
   if w.recv_buf != nil
@@ -1993,6 +2725,7 @@ def wl_disp_close(w: Ptr[WlDisp]) -> Void
     d_free(w.clipboard_buf)
     w.clipboard_buf = nil
   end
+  w.clipboard_cap = 0
   w.clipboard_len = 0
   w.recv_len = 0
   if w.fd >= 0
@@ -2005,31 +2738,46 @@ end
 
 @[nogc]
 def wl_disp_open(w: Ptr[WlDisp], title: Ptr[U8], app_id: Ptr[U8], width: I32, height: I32, fullscreen: Bool, now_ms: I64) -> Bool
+  d_ignore_sigpipe()
   w.* = wl_disp_empty()
   w.last_now_ms = now_ms
-  xdg_opt = d_getenv("XDG_RUNTIME_DIR")
   disp_opt = d_getenv("WAYLAND_DISPLAY")
-  if xdg_opt == nil or disp_opt == nil
+  if disp_opt == nil
     return false
   end
-  xdg: Ptr[U8] = xdg_opt
   disp: Ptr[U8] = disp_opt
   if disp[0] == 0
     return false
   end
-  xdg_len = d_cstr_len(xdg)
   disp_len = d_cstr_len(disp)
-  if xdg_len + 1 + disp_len + 1 > disp_sun_path_cap
-    return false
-  end
 
-  addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
   sa = DispSockAddrUn.zero()
-  disp_set_sun_addr(&sa, addr_len)
-  _ = d_memcpy(&sa.sun_path[0], xdg, xdg_len)
-  sa.sun_path[xdg_len] = 47
-  _ = d_memcpy(&sa.sun_path[xdg_len + 1], disp, disp_len)
-  sa.sun_path[xdg_len + 1 + disp_len] = 0
+  addr_len: U32 = 0
+  if disp[0] == 47
+    if disp_len + 1 > disp_sun_path_cap
+      return false
+    end
+    addr_len = (2 + disp_len + 1).to_u32
+    disp_set_sun_addr(&sa, addr_len)
+    _ = d_memcpy(&sa.sun_path[0], disp, disp_len)
+    sa.sun_path[disp_len] = 0
+  else
+    xdg_opt = d_getenv("XDG_RUNTIME_DIR")
+    if xdg_opt == nil
+      return false
+    end
+    xdg: Ptr[U8] = xdg_opt
+    xdg_len = d_cstr_len(xdg)
+    if xdg_len + 1 + disp_len + 1 > disp_sun_path_cap
+      return false
+    end
+    addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
+    disp_set_sun_addr(&sa, addr_len)
+    _ = d_memcpy(&sa.sun_path[0], xdg, xdg_len)
+    sa.sun_path[xdg_len] = 47
+    _ = d_memcpy(&sa.sun_path[xdg_len + 1], disp, disp_len)
+    sa.sun_path[xdg_len + 1 + disp_len] = 0
+  end
 
   fd = d_socket(disp_af_unix, disp_sock_stream | disp_sock_cloexec, 0)
   if fd < 0
@@ -2191,8 +2939,14 @@ def wl_disp_pixel_buffer(w: Ptr[WlDisp]) -> DispPixelBuffer
   if p_opt == nil
     return DispPixelBuffer.new(nil, 0, 0, w.logical_w, w.logical_h, sc, 0, w.buf_gen)
   end
-  if w.buf_busy[w.back_idx] and !w.buf_busy[1 - w.back_idx]
-    w.back_idx = 1 - w.back_idx
+  if w.buf_busy[w.back_idx]
+    other: Usize = 1 - w.back_idx
+    if !w.buf_busy[other]
+      w.back_idx = other
+    else
+      # Both shm buffers are still held by the compositor: skip rendering cleanly.
+      return DispPixelBuffer.new(nil, w.phys_w, w.phys_h, w.logical_w, w.logical_h, sc, w.back_idx.to_i32, w.buf_gen)
+    end
   end
   base: Ptr[U8] = p_opt
   slot_off = w.back_idx * w.shm_slot_bytes
@@ -2201,12 +2955,12 @@ end
 
 @[nogc]
 def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, dmg_h: I32) -> Bool
-  if !w.connected or w.surface_id == 0
+  if !w.connected or w.surface_id == 0 or w.phys_w <= 0 or w.phys_h <= 0
     return false
   end
   idx = w.back_idx
   buf_id = w.buf_ids[idx]
-  if buf_id == 0
+  if buf_id == 0 or w.buf_busy[idx]
     return false
   end
 
@@ -2250,28 +3004,46 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
   d_msg_u32(&m, 0)
   d_msg_end(&m, s0, 1)
 
-  # Apply HiDPI surface scaling: wp_viewport.set_destination (preferred) or set_buffer_scale
+  # Apply HiDPI surface scaling using dimensions frozen at SHM buffer creation.
+  dest_w = w.buf_logical_w
+  dest_h = w.buf_logical_h
+  if dest_w < 1
+    dest_w = w.logical_w
+    if dest_w < 1
+      dest_w = 1
+    end
+  end
+  if dest_h < 1
+    dest_h = w.logical_h
+    if dest_h < 1
+      dest_h = 1
+    end
+  end
   if w.viewport_id != 0
     sv = d_msg_begin(&m, w.viewport_id, 2)
-    d_msg_u32(&m, w.logical_w.to_u32)
-    d_msg_u32(&m, w.logical_h.to_u32)
+    d_msg_u32(&m, dest_w.to_u32)
+    d_msg_u32(&m, dest_h.to_u32)
     d_msg_end(&m, sv, 2)
   elsif w.compositor_ver >= 3
+    isc = w.buf_int_scale
+    if isc < 1
+      isc = 1
+    end
     sb = d_msg_begin(&m, w.surface_id, 8)
-    d_msg_u32(&m, scl.scale_int_factor(w.scale_x120).to_u32)
+    d_msg_u32(&m, isc.to_u32)
     d_msg_end(&m, sb, 8)
   end
 
   # Keep xdg_surface window geometry aligned to logical size
-  if w.xdg_surface_id != 0 and (w.logical_w != w.geom_w or w.logical_h != w.geom_h)
+  if w.xdg_surface_id != 0 and (dest_w != w.geom_w or dest_h != w.geom_h)
     sg = d_msg_begin(&m, w.xdg_surface_id, 3)
     d_msg_u32(&m, 0)
     d_msg_u32(&m, 0)
-    d_msg_u32(&m, w.logical_w.to_u32)
-    d_msg_u32(&m, w.logical_h.to_u32)
+    d_msg_u32(&m, dest_w.to_u32)
+    d_msg_u32(&m, dest_h.to_u32)
     d_msg_end(&m, sg, 3)
-    w.geom_w = w.logical_w
-    w.geom_h = w.logical_h
+    w.geom_w = dest_w
+    w.geom_h = dest_h
   end
 
   # wl_surface.damage_buffer (v4+, opcode 9) or wl_surface.damage (opcode 2)
@@ -2365,13 +3137,15 @@ const dx_ev_button_release: I32 = 5
 const dx_ev_motion_notify: I32 = 6
 const dx_ev_enter_notify: I32 = 7
 const dx_ev_leave_notify: I32 = 8
+const dx_ev_focus_in: I32 = 9
+const dx_ev_focus_out: I32 = 10
 const dx_ev_expose: I32 = 12
 const dx_ev_configure_notify: I32 = 22
 const dx_ev_selection_clear: I32 = 29
 const dx_ev_selection_request: I32 = 30
 const dx_ev_selection_notify: I32 = 31
 const dx_ev_client_message: I32 = 33
-const dx_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000
+const dx_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000
 
 struct X11Disp
   connected: Bool
@@ -2380,6 +3154,8 @@ struct X11Disp
   needs_redraw: Bool
   surface_invalid: Bool
   dl_handle: Ptr[U8]?
+  xkb_dl: Ptr[U8]?
+  fn_xkb_sym_to_utf32: Ptr[U8]?
   display: Ptr[U8]?
   visual: Ptr[U8]?
   gc: Ptr[U8]?
@@ -2390,10 +3166,12 @@ struct X11Disp
   colormap: U64
   buf_gen: U32
   wm_delete_atom: U64
+  net_wm_name_atom: U64
   net_wm_state_atom: U64
   net_wm_state_fs_atom: U64
   clipboard_atom: U64
   utf8_string_atom: U64
+  text_plain_utf8_atom: U64
   targets_atom: U64
   shade_sel_atom: U64
   depth: I32
@@ -2405,7 +3183,9 @@ struct X11Disp
   active_xcursor: U64
   owns_clipboard: Bool
   clipboard_notify_done: Bool
+  clipboard_notify_ok: Bool
   clipboard_buf: Ptr[U8]?
+  clipboard_cap: Usize
   clipboard_len: Usize
 
   fn_open_display: Ptr[U8]?
@@ -2451,11 +3231,8 @@ struct X11Disp
 end
 
 @[nogc]
-def x11_disp_ensure_clip_buf(w: Ptr[X11Disp]) -> Ptr[U8]?
-  if w.clipboard_buf == nil
-    w.clipboard_buf = d_calloc(4096, 1)
-  end
-  w.clipboard_buf
+def x11_disp_ensure_clip_buf(w: Ptr[X11Disp], need: Usize) -> Ptr[U8]?
+  d_grow_clip_buf(&w.clipboard_buf, &w.clipboard_cap, need)
 end
 
 @[nogc]
@@ -2641,10 +3418,18 @@ def x11_disp_close(w: Ptr[X11Disp]) -> Void
     _ = d_dlclose(dl)
     w.dl_handle = nil
   end
+  xkb_opt = w.xkb_dl
+  if xkb_opt != nil
+    xdl: Ptr[U8] = xkb_opt
+    _ = d_dlclose(xdl)
+    w.xkb_dl = nil
+    w.fn_xkb_sym_to_utf32 = nil
+  end
   if w.clipboard_buf != nil
     d_free(w.clipboard_buf)
     w.clipboard_buf = nil
   end
+  w.clipboard_cap = 0
   w.clipboard_len = 0
   w.conn_fd = -1
   w.connected = false
@@ -2695,6 +3480,10 @@ def x11_disp_set_title(w: Ptr[X11Disp], title: Ptr[U8]) -> Void
   dpy: Ptr[U8] = dpy_opt
   store_name = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]) -> I32](sn_opt)
   _ = store_name(dpy, w.win_id, title)
+  if w.fn_change_property != nil and w.net_wm_name_atom != 0 and w.utf8_string_atom != 0
+    chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
+    _ = chg_prop(dpy, w.win_id, w.net_wm_name_atom, w.utf8_string_atom, 8, 0, title, d_cstr_len(title).to_i32)
+  end
   if fl_opt != nil
     flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
     _ = flush(dpy)
@@ -2730,6 +3519,7 @@ end
 
 @[nogc]
 def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I32, fullscreen: Bool) -> Bool
+  d_ignore_sigpipe()
   w.* = x11_disp_empty()
   if !d_env_nonempty("DISPLAY")
     return false
@@ -2885,12 +3675,31 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
     atom = intern(dpy, "WM_DELETE_WINDOW", 0)
     w.wm_delete_atom = atom
     _ = set_proto(dpy, wid, &atom, 1)
+    w.net_wm_name_atom = intern(dpy, "_NET_WM_NAME", 0)
     w.net_wm_state_atom = intern(dpy, "_NET_WM_STATE", 0)
     w.net_wm_state_fs_atom = intern(dpy, "_NET_WM_STATE_FULLSCREEN", 0)
     w.clipboard_atom = intern(dpy, "CLIPBOARD", 0)
     w.utf8_string_atom = intern(dpy, "UTF8_STRING", 0)
+    w.text_plain_utf8_atom = intern(dpy, "text/plain;charset=utf-8", 0)
     w.targets_atom = intern(dpy, "TARGETS", 0)
     w.shade_sel_atom = intern(dpy, "SHADE_CLIPBOARD", 0)
+  end
+
+  if w.fn_change_property != nil and w.net_wm_name_atom != 0 and w.utf8_string_atom != 0
+    chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
+    _ = chg_prop(dpy, wid, w.net_wm_name_atom, w.utf8_string_atom, 8, 0, title, d_cstr_len(title).to_i32)
+  end
+
+  xkb_opt = d_dlopen("libxkbcommon.so.0", dx_rtld_lazy)
+  if xkb_opt != nil
+    xdl: Ptr[U8] = xkb_opt
+    fn_u32 = d_dlsym(xdl, "xkb_keysym_to_utf32")
+    if fn_u32 != nil
+      w.xkb_dl = xkb_opt
+      w.fn_xkb_sym_to_utf32 = fn_u32
+    else
+      _ = d_dlclose(xdl)
+    end
   end
 
   _ = sel_inp(dpy, wid, dx_event_mask)
@@ -2931,6 +3740,37 @@ def x11_disp_update_mods(inp: Ptr[DispInput], state: U32) -> Void
 end
 
 @[nogc]
+def x11_disp_apply_mod_key(inp: Ptr[DispInput], ksym: U64, pressed: Bool) -> Void
+  if ksym == 0xFFE1 or ksym == 0xFFE2
+    inp.shift_down = pressed
+  elsif ksym == 0xFFE3 or ksym == 0xFFE4
+    inp.ctrl_down = pressed
+  elsif ksym == 0xFFE9 or ksym == 0xFFEA
+    inp.alt_down = pressed
+  elsif ksym == 0xFFEB or ksym == 0xFFEC
+    inp.super_down = pressed
+  end
+end
+
+@[nogc]
+def x11_keysym_to_codepoint(w: Ptr[X11Disp], ksym: U64) -> U32
+  if (ksym & 0xFF000000) == 0x01000000
+    cp = (ksym & 0x00FFFFFF).to_u32
+    if cp >= 32 and cp <= 0x10FFFF
+      return cp
+    end
+  end
+  if ksym >= 0x20 and ksym <= 0xFF and ksym != 0x7F
+    return ksym.to_u32
+  end
+  if w.fn_xkb_sym_to_utf32 != nil and ksym <= 0xFFFFFFFF
+    cb = bitcast[@[nogc] Fn(U32) -> U32](w.fn_xkb_sym_to_utf32)
+    return cb(ksym.to_u32)
+  end
+  0
+end
+
+@[nogc]
 def x11_disp_handle_sel_req(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
   requestor = dx_read_u64(ev, 40)
   selection = dx_read_u64(ev, 48)
@@ -2938,16 +3778,32 @@ def x11_disp_handle_sel_req(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
   prop = dx_read_u64(ev, 64)
   req_time = dx_read_u64(ev, 72)
 
+  # ICCCM: obsolete clients may pass property=None; use target as property name.
+  if prop == 0
+    prop = target
+  end
+
   reply_prop: U64 = 0
   if w.fn_change_property != nil and prop != 0
     chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
     if target == w.targets_atom and w.targets_atom != 0
-      atoms = StaticArray[U64, 2].zero()
-      atoms[0] = w.targets_atom
-      atoms[1] = w.utf8_string_atom
-      _ = chg_prop(dpy, requestor, prop, 4, 32, 0, bitcast[Ptr[U8]](&atoms[0]), 2)
+      atoms = StaticArray[U64, 4].zero()
+      cnt: I32 = 0
+      atoms[cnt.to_usize] = w.targets_atom
+      cnt += 1
+      if w.utf8_string_atom != 0
+        atoms[cnt.to_usize] = w.utf8_string_atom
+        cnt += 1
+      end
+      if w.text_plain_utf8_atom != 0
+        atoms[cnt.to_usize] = w.text_plain_utf8_atom
+        cnt += 1
+      end
+      atoms[cnt.to_usize] = 31 # STRING
+      cnt += 1
+      _ = chg_prop(dpy, requestor, prop, 4, 32, 0, bitcast[Ptr[U8]](&atoms[0]), cnt)
       reply_prop = prop
-    elsif (target == w.utf8_string_atom and w.utf8_string_atom != 0) or target == 31
+    elsif (target == w.utf8_string_atom and w.utf8_string_atom != 0) or (target == w.text_plain_utf8_atom and w.text_plain_utf8_atom != 0) or target == 31
       cb_opt = w.clipboard_buf
       if cb_opt != nil
         cb: Ptr[U8] = cb_opt
@@ -2979,7 +3835,9 @@ end
 def x11_disp_handle_sel_notify(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
   prop = dx_read_u64(ev, 56)
   w.clipboard_notify_done = true
+  w.clipboard_notify_ok = false
   if prop == 0 or w.fn_get_window_property == nil
+    w.clipboard_len = 0
     return
   end
   get_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I64, I64, I32, U64, Ptr[U64], Ptr[I32], Ptr[U64], Ptr[U64], Ptr[Ptr[U8]?]) -> I32](w.fn_get_window_property)
@@ -2988,23 +3846,25 @@ def x11_disp_handle_sel_notify(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Vo
   nitems: U64 = 0
   bytes_after: U64 = 0
   data_opt: Ptr[U8]? = nil
-  rc = get_prop(dpy, w.win_id, prop, 0, 1024, 1, 0, &actual_type, &actual_fmt, &nitems, &bytes_after, &data_opt)
+  rc = get_prop(dpy, w.win_id, prop, 0, 262144, 1, 0, &actual_type, &actual_fmt, &nitems, &bytes_after, &data_opt)
   if rc == 0 and data_opt != nil and actual_fmt == 8
     dp: Ptr[U8] = data_opt
     n = nitems.to_usize
-    if n > 4095
-      n = 4095
+    if n > disp_clip_max
+      n = disp_clip_max
     end
-    cb_opt = x11_disp_ensure_clip_buf(w)
+    cb_opt = x11_disp_ensure_clip_buf(w, n)
     if cb_opt != nil
       cb: Ptr[U8] = cb_opt
-      i: Usize = 0
-      while i < n
-        cb[i] = dp[i]
-        i += 1
+      if w.clipboard_cap > 0 and n >= w.clipboard_cap
+        n = w.clipboard_cap - 1
+      end
+      if n > 0
+        _ = d_memcpy(cb, dp, n)
       end
       cb[n] = 0
       w.clipboard_len = n
+      w.clipboard_notify_ok = true
     end
     if w.fn_xfree != nil
       xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_xfree)
@@ -3016,10 +3876,9 @@ def x11_disp_handle_sel_notify(w: Ptr[X11Disp], dpy: Ptr[U8], ev: Ptr[U8]) -> Vo
       xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_xfree)
       _ = xf(dp)
     end
-  end
-  if w.fn_delete_property != nil
-    del_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64) -> I32](w.fn_delete_property)
-    _ = del_prop(dpy, w.win_id, prop)
+    w.clipboard_len = 0
+  else
+    w.clipboard_len = 0
   end
 end
 
@@ -3052,6 +3911,15 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
       x11_disp_update_mods(&w.input, dx_read_u32(&ev[0], 96))
     elsif etype == dx_ev_leave_notify
       w.input.mouse_inside = false
+    elsif etype == dx_ev_focus_in
+      w.needs_redraw = true
+      w.input.focus_in = true
+    elsif etype == dx_ev_focus_out
+      w.input.shift_down = false
+      w.input.ctrl_down = false
+      w.input.alt_down = false
+      w.input.super_down = false
+      w.input.focus_out = true
     elsif etype == dx_ev_motion_notify
       mx = dx_read_i32(&ev[0], 64)
       my = dx_read_i32(&ev[0], 68)
@@ -3107,19 +3975,29 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
         kbuf = StaticArray[U8, 16].zero()
         ksym: U64 = 0
         kn = lookup(&ev[0], &kbuf[0], 16, &ksym, nil)
+        x11_disp_apply_mod_key(&w.input, ksym, true)
         if !disp_press_x11_keysym(&w.input, ksym)
-          if w.input.ctrl_down and ksym >= 32 and ksym <= 126
-            disp_record_ctrl_key(&w.input, ksym.to_u8)
-          elsif kn > 0
-            i: Usize = 0
-            while i < kn.to_usize
-              b = kbuf[i]
-              if b >= 0x80
-                disp_input_push_codepoint(&w.input, b.to_u32)
-              else
-                disp_input_push_char(&w.input, b)
+          if w.input.ctrl_down
+            if ksym >= 32 and ksym <= 126
+              disp_record_ctrl_key(&w.input, ksym.to_u8)
+            elsif kn > 0 and kbuf[0] >= 1 and kbuf[0] <= 26
+              disp_record_ctrl_key(&w.input, kbuf[0] + 96)
+            end
+          else
+            cp = x11_keysym_to_codepoint(w, ksym)
+            if cp >= 32 and cp != 127
+              disp_input_push_codepoint(&w.input, cp)
+            elsif kn > 0
+              i: Usize = 0
+              while i < kn.to_usize
+                b = kbuf[i]
+                if b >= 0x80
+                  disp_input_push_codepoint(&w.input, b.to_u32)
+                else
+                  disp_input_push_char(&w.input, b)
+                end
+                i += 1
               end
-              i += 1
             end
           end
         end
@@ -3127,6 +4005,13 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
       end
     elsif etype == dx_ev_key_release
       x11_disp_update_mods(&w.input, dx_read_u32(&ev[0], 80))
+      if w.fn_lookup_string != nil
+        lookup = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](w.fn_lookup_string)
+        kbuf = StaticArray[U8, 8].zero()
+        ksym: U64 = 0
+        _ = lookup(&ev[0], &kbuf[0], 8, &ksym, nil)
+        x11_disp_apply_mod_key(&w.input, ksym, false)
+      end
     elsif etype == dx_ev_expose
       w.needs_redraw = true
       w.surface_invalid = true
@@ -3168,7 +4053,7 @@ end
 
 @[nogc]
 def x11_disp_present_damage(w: Ptr[X11Disp], dmg_x: I32, dmg_y: I32, dmg_w: I32, dmg_h: I32) -> Bool
-  if !w.connected
+  if !w.connected or w.width <= 0 or w.height <= 0
     return false
   end
   dpy_opt = w.display
@@ -3227,19 +4112,20 @@ end
 
 @[nogc]
 def x11_disp_set_clipboard(w: Ptr[X11Disp], data: Ptr[U8], len: Usize) -> Bool
-  cb_opt = x11_disp_ensure_clip_buf(w)
+  n = len
+  if n > disp_clip_max
+    n = disp_clip_max
+  end
+  cb_opt = x11_disp_ensure_clip_buf(w, n)
   if cb_opt == nil
     return false
   end
   cb: Ptr[U8] = cb_opt
-  n = len
-  if n > 4095
-    n = 4095
+  if w.clipboard_cap > 0 and n >= w.clipboard_cap
+    n = w.clipboard_cap - 1
   end
-  i: Usize = 0
-  while i < n
-    cb[i] = data[i]
-    i += 1
+  if n > 0
+    _ = d_memcpy(cb, data, n)
   end
   cb[n] = 0
   w.clipboard_len = n
@@ -3258,40 +4144,66 @@ def x11_disp_set_clipboard(w: Ptr[X11Disp], data: Ptr[U8], len: Usize) -> Bool
 end
 
 @[nogc]
-def x11_disp_get_clipboard(w: Ptr[X11Disp], out: Ptr[U8], cap: Usize) -> Usize
+def x11_disp_request_selection(w: Ptr[X11Disp], dpy: Ptr[U8], target: U64) -> Bool
+  if w.fn_convert_selection == nil or target == 0
+    return false
+  end
+  w.clipboard_notify_done = false
+  w.clipboard_notify_ok = false
+  conv_sel = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U64, U64) -> I32](w.fn_convert_selection)
+  _ = conv_sel(dpy, w.clipboard_atom, target, w.shade_sel_atom, w.win_id, 0)
+  if w.fn_flush != nil
+    flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_flush)
+    _ = flush(dpy)
+  end
+  spins: I32 = 0
+  while spins < 16 and !w.clipboard_notify_done and !w.closed
+    _ = x11_disp_pump_events(w, 15)
+    spins += 1
+  end
+  w.clipboard_notify_ok
+end
+
+@[nogc]
+def x11_disp_fetch_clipboard(w: Ptr[X11Disp]) -> Usize
+  if w.owns_clipboard
+    return w.clipboard_len
+  end
   dpy_opt = w.display
-  if w.connected and !w.owns_clipboard and dpy_opt != nil and w.fn_get_selection_owner != nil and w.fn_convert_selection != nil and w.clipboard_atom != 0 and w.utf8_string_atom != 0 and w.shade_sel_atom != 0
-    dpy: Ptr[U8] = dpy_opt
-    get_owner = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U64](w.fn_get_selection_owner)
-    owner = get_owner(dpy, w.clipboard_atom)
-    if owner != 0 and owner != w.win_id
-      w.clipboard_notify_done = false
-      conv_sel = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U64, U64) -> I32](w.fn_convert_selection)
-      _ = conv_sel(dpy, w.clipboard_atom, w.utf8_string_atom, w.shade_sel_atom, w.win_id, 0)
-      if w.fn_flush != nil
-        flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_flush)
-        _ = flush(dpy)
-      end
-      spins: I32 = 0
-      while spins < 6 and !w.clipboard_notify_done and !w.closed
-        _ = x11_disp_pump_events(w, 15)
-        spins += 1
-      end
+  if !w.connected or dpy_opt == nil or w.fn_get_selection_owner == nil or w.fn_convert_selection == nil or w.clipboard_atom == 0 or w.shade_sel_atom == 0
+    w.clipboard_len = 0
+    return 0
+  end
+  dpy: Ptr[U8] = dpy_opt
+  get_owner = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U64](w.fn_get_selection_owner)
+  owner = get_owner(dpy, w.clipboard_atom)
+  if owner == 0
+    w.clipboard_len = 0
+    return 0
+  end
+  if owner != w.win_id
+    ok = x11_disp_request_selection(w, dpy, w.utf8_string_atom)
+    if !ok and !w.closed
+      _ = x11_disp_request_selection(w, dpy, 31) # Fallback to STRING
     end
   end
+  w.clipboard_len
+end
+
+@[nogc]
+def x11_disp_get_clipboard(w: Ptr[X11Disp], out: Ptr[U8], cap: Usize) -> Usize
+  avail = x11_disp_fetch_clipboard(w)
   cb2_opt = w.clipboard_buf
-  if cb2_opt == nil
+  if cb2_opt == nil or avail == 0
     return 0
   end
   cb2: Ptr[U8] = cb2_opt
-  copy_n = w.clipboard_len
+  copy_n = avail
   if copy_n > cap
     copy_n = cap
   end
-  ci: Usize = 0
-  while ci < copy_n
-    out[ci] = cb2[ci]
-    ci += 1
+  if copy_n > 0
+    _ = d_memcpy(out, cb2, copy_n)
   end
   copy_n
 end
@@ -3324,7 +4236,16 @@ end
 @[nogc]
 def disp_open(w: Ptr[DispWindow], title: Ptr[U8], app_id: Ptr[U8], width: I32, height: I32, requested: hlev.DisplayBackend, now_ms: I64) -> Bool
   w.* = disp_empty()
-  has_wl = d_env_nonempty("WAYLAND_DISPLAY") and d_env_nonempty("XDG_RUNTIME_DIR")
+  wl_opt = d_getenv("WAYLAND_DISPLAY")
+  has_wl = false
+  if wl_opt != nil
+    wlp: Ptr[U8] = wl_opt
+    if wlp[0] == 47
+      has_wl = true
+    elsif wlp[0] != 0 and d_env_nonempty("XDG_RUNTIME_DIR")
+      has_wl = true
+    end
+  end
   has_x11 = d_env_nonempty("DISPLAY")
   first = hlwin.choose_display_backend(requested, has_wl, has_x11)
 
@@ -3587,24 +4508,81 @@ def disp_set_clipboard(w: Ptr[DispWindow], text: String) -> Bool
   false
 end
 
+@[nogc]
+def disp_has_free_buffer(w: Ptr[DispWindow]) -> Bool
+  if w.backend == hlev.DisplayBackend.wayland
+    return w.wl.shm_ptr != nil and (!w.wl.buf_busy[0] or !w.wl.buf_busy[1])
+  elsif w.backend == hlev.DisplayBackend.x11
+    return w.x11.pixels != nil
+  elsif w.backend == hlev.DisplayBackend.win32
+    return true
+  end
+  false
+end
+
+@[nogc]
+def disp_fd(w: Ptr[DispWindow]) -> I32
+  if w.backend == hlev.DisplayBackend.wayland
+    return w.wl.fd
+  elsif w.backend == hlev.DisplayBackend.x11
+    return w.x11.conn_fd
+  end
+  -1
+end
+
+@[nogc]
+def disp_has_pending_events(w: Ptr[DispWindow]) -> Bool
+  if w.backend == hlev.DisplayBackend.wayland
+    return w.wl.recv_len > 0 or w.wl.shm_dirty
+  elsif w.backend == hlev.DisplayBackend.x11
+    dpy_opt = w.x11.display
+    if dpy_opt != nil and w.x11.fn_pending != nil
+      dpy: Ptr[U8] = dpy_opt
+      pending = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.x11.fn_pending)
+      return pending(dpy) > 0
+    end
+  end
+  false
+end
+
+@[nogc]
+def disp_next_repeat_ms(w: Ptr[DispWindow], now_ms: I64) -> I64
+  if w.backend == hlev.DisplayBackend.wayland and w.wl.repeat_active and w.wl.repeat_rate > 0
+    rem = w.wl.repeat_next_ms - now_ms
+    if rem < 0
+      return 0
+    end
+    return rem
+  end
+  -1
+end
+
+@[nogc]
+def disp_poll_fds(fds: Ptr[DispPollfd], nfds: Usize, timeout_ms: I32) -> I32
+  d_poll(fds, nfds, timeout_ms)
+end
+
 def disp_get_clipboard(w: Ptr[DispWindow]) -> String
   if w.backend == hlev.DisplayBackend.win32
     return hlwin.window_get_clipboard(&w.win32)
   end
-  buf = StaticArray[U8, 4096].zero()
+  src_opt: Ptr[U8]? = nil
   n: Usize = 0
   if w.backend == hlev.DisplayBackend.wayland
-    n = wl_disp_get_clipboard(&w.wl, &buf[0], 4095)
+    n = wl_disp_fetch_clipboard(&w.wl)
+    src_opt = w.wl.clipboard_buf
   elsif w.backend == hlev.DisplayBackend.x11
-    n = x11_disp_get_clipboard(&w.x11, &buf[0], 4095)
+    n = x11_disp_fetch_clipboard(&w.x11)
+    src_opt = w.x11.clipboard_buf
   end
-  if n == 0
+  if n == 0 or src_opt == nil
     return ""
   end
+  src: Ptr[U8] = src_opt
   out = Array[U8].new()
   i: Usize = 0
   while i < n
-    out.push(buf[i])
+    out.push(src[i])
     i += 1
   end
   out.as_slice.to_string

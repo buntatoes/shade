@@ -1,0 +1,917 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 buntatoes
+#
+# Regression tests for display, rendering, font rasterization, HiDPI scaling,
+# double-buffered dirty-row redraws, alpha compositing, clipboard, and input encoding.
+
+import "std/test" as test
+import "config" as cfgmod
+import "display" as disp
+import "font" as fnt
+import "pty" as ptymod
+import "render" as rnd
+import "scale" as scl
+import "sysprobe" as sp
+import "telemetry" as telmod
+import "term" as termmod
+import "workspace" as wsmod
+
+def make_dummy_pane(cols: I32, rows: I32, rx: I32, ry: I32, rw: I32, rh: I32) -> wsmod.Pane
+  p = wsmod.Pane.new(1, cols, rows, rw, rh, 100, ptymod.Pty.new())
+  p.rect_x = rx
+  p.rect_y = ry
+  p.rect_w = rw
+  p.rect_h = rh
+  p
+end
+
+def make_dummy_ws(cfg: cfgmod.Config, pane: wsmod.Pane) -> wsmod.Workspace
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  ws = wsmod.Workspace.new("/bin/sh", "", cfg.scrollback_limit, os_id, cfg)
+  tab = wsmod.Tab.new()
+  tab.panes.push(pane)
+  tab.active_idx = 0
+  ws.tabs.push(tab)
+  ws.active_tab = 0
+  ws
+end
+
+def test_scale_tiny_windows_and_overflow() -> Void
+  # Small window with bottom bar: pane area must not overlap status bar
+  ay: I32 = 0
+  ah: I32 = 0
+  scl.scale_compute_pane_area(300, 60, 20, 120, 1, cfgmod.bar_bottom, &ay, &ah)
+  test.assert_eq_i64(ay.to_i64, 0, "bottom bar starts pane at y=0")
+  test.assert_eq_i64(ah.to_i64, 30, "pane height stops before 30px bottom bar")
+  test.assert(ay + ah <= 60, "pane never exceeds buf_h")
+
+  # Ultra-tiny and zero/negative heights never overflow or divide by zero
+  scl.scale_compute_pane_area(100, 10, 20, 120, 2, cfgmod.bar_top, &ay, &ah)
+  test.assert(ay >= 0 and ah >= 1 and ay + ah <= 10, "tiny top-bar window stays in bounds")
+
+  scl.scale_compute_pane_area(0, 0, 0, 120, 1, cfgmod.bar_bottom, &ay, &ah)
+  test.assert(ay == 0 and ah >= 1, "zero buf_h safe")
+
+  # Grid math guards against zero/negative dims and negative padding
+  cols: I32 = 0
+  rows: I32 = 0
+  scl.scale_compute_grid(0, 0, -50, -50, 0, 0, &cols, &rows)
+  test.assert_eq_i64(cols.to_i64, 4, "zero area clamps cols to 4")
+  test.assert_eq_i64(rows.to_i64, 2, "zero area clamps rows to 2")
+
+  # Large scroll deltas do not wrap 32-bit signed integers
+  frem: I32 = 16
+  dv = scl.scroll_fixed_to_v120(&frem, 2147483600)
+  test.assert(dv > 0, "large fixed scroll delta stays positive")
+  acc = scl.scroll_accum_zero()
+  acc.rem = 30
+  st = scl.scroll_accum_feed(&acc, 2147483600, 40, false)
+  test.assert(st > 0, "large v120 scroll delta stays positive")
+end
+
+def test_font_bitmap_unpack_modes_and_negative_pitch() -> Void
+  dst = StaticArray[U8, 256].zero()
+  out_n: Usize = 0
+  is_col = false
+
+  # GRAY mode with negative pitch (bottom-up rows): row 0 in dst must equal last row in src
+  src_gray = StaticArray[U8, 12].zero()
+  # Row 0 in memory (bottom row): [10, 20, 30], pad 1
+  src_gray[0] = 10
+  src_gray[1] = 20
+  src_gray[2] = 30
+  # Row 1 in memory (middle row): [40, 50, 60], pad 1
+  src_gray[4] = 40
+  src_gray[5] = 50
+  src_gray[6] = 60
+  # Row 2 in memory (top row): [70, 80, 90], pad 1
+  src_gray[8] = 70
+  src_gray[9] = 80
+  src_gray[10] = 90
+  ok_neg = fnt.sf_unpack_ft_bitmap(&src_gray[0], 3, 3, -4, fnt.sf_pixel_mode_gray, 256, &dst[0], 256, &out_n, &is_col)
+  test.assert(ok_neg, "negative pitch gray unpack succeeds")
+  test.assert(!is_col, "gray is not color")
+  test.assert_eq_i64(out_n.to_i64, 9, "3x3 gray bytes")
+  test.assert_eq_i64(dst[0].to_i64, 70, "top-left flipped from bottom-up row 2")
+  test.assert_eq_i64(dst[2].to_i64, 90, "top-right flipped from bottom-up row 2")
+  test.assert_eq_i64(dst[6].to_i64, 10, "bottom-left flipped from row 0")
+  test.assert_eq_i64(dst[8].to_i64, 30, "bottom-right flipped from row 0")
+
+  # MONO mode (1-bit MSB-first, 10px wide -> 2 bytes per row, negative pitch)
+  src_mono = StaticArray[U8, 4].zero()
+  src_mono[0] = 0x80 # bottom row: bit 0 set
+  src_mono[1] = 0x40 # bottom row: bit 9 set
+  src_mono[2] = 0xA0 # top row: bits 0 and 2 set
+  src_mono[3] = 0x80 # top row: bit 8 set
+  ok_mono = fnt.sf_unpack_ft_bitmap(&src_mono[0], 2, 10, -2, fnt.sf_pixel_mode_mono, 2, &dst[0], 256, &out_n, &is_col)
+  test.assert(ok_mono, "mono unpack succeeds with pitch < width")
+  test.assert(!is_col, "mono is not color")
+  test.assert_eq_i64(out_n.to_i64, 20, "2x10 mono unpacked to 20 alpha bytes")
+  test.assert_eq_i64(dst[0].to_i64, 255, "mono top bit 0")
+  test.assert_eq_i64(dst[1].to_i64, 0, "mono top bit 1")
+  test.assert_eq_i64(dst[2].to_i64, 255, "mono top bit 2")
+  test.assert_eq_i64(dst[8].to_i64, 255, "mono top bit 8")
+  test.assert_eq_i64(dst[10].to_i64, 255, "mono bottom bit 0")
+  test.assert_eq_i64(dst[19].to_i64, 255, "mono bottom bit 9")
+
+  # BGRA mode (4 bytes/pixel premultiplied color)
+  src_bgra = StaticArray[U8, 16].zero()
+  src_bgra[0] = 10  # B
+  src_bgra[1] = 20  # G
+  src_bgra[2] = 30  # R
+  src_bgra[3] = 200 # A
+  src_bgra[12] = 40
+  src_bgra[13] = 50
+  src_bgra[14] = 60
+  src_bgra[15] = 255
+  ok_bgra = fnt.sf_unpack_ft_bitmap(&src_bgra[0], 2, 2, 8, fnt.sf_pixel_mode_bgra, 256, &dst[0], 256, &out_n, &is_col)
+  test.assert(ok_bgra, "bgra unpack succeeds")
+  test.assert(is_col, "bgra flagged as color")
+  test.assert_eq_i64(out_n.to_i64, 16, "2x2x4 bgra bytes")
+  test.assert_eq_i64(dst[0].to_i64, 10, "bgra pixel 0 B")
+  test.assert_eq_i64(dst[3].to_i64, 200, "bgra pixel 0 A")
+  test.assert_eq_i64(dst[14].to_i64, 60, "bgra pixel 3 R")
+
+  # Reject undersized pitch and oversized bitmaps cleanly
+  test.assert(!fnt.sf_unpack_ft_bitmap(&src_bgra[0], 2, 2, 4, fnt.sf_pixel_mode_bgra, 256, &dst[0], 256, &out_n, &is_col), "bgra short pitch rejected")
+  test.assert(!fnt.sf_unpack_ft_bitmap(&src_gray[0], 3, 3, 2, fnt.sf_pixel_mode_gray, 256, &dst[0], 256, &out_n, &is_col), "gray short pitch rejected")
+  test.assert(!fnt.sf_unpack_ft_bitmap(&src_gray[0], 3000, 3000, 3000, fnt.sf_pixel_mode_gray, 256, &dst[0], 256, &out_n, &is_col), "oversized bitmap rejected")
+end
+
+def test_font_premul_blending_and_glyph_clipping() -> Void
+  # Premultiplied BGRA SRC_OVER must not double-premultiply or overflow U8
+  pix = StaticArray[U32, 4].zero()
+  pix[0] = 0 # transparent
+  fnt.blend_premul_bgra(&pix[0], 0, 64, 96, 128, 128)
+  test.assert_eq_i64(((pix[0] >> 24) & 0xFF).to_i64, 128, "bgra over transparent A")
+  test.assert_eq_i64(((pix[0] >> 16) & 0xFF).to_i64, 128, "bgra over transparent R not double-premultiplied")
+  test.assert_eq_i64(((pix[0] >> 8) & 0xFF).to_i64, 96, "bgra over transparent G")
+  test.assert_eq_i64((pix[0] & 0xFF).to_i64, 64, "bgra over transparent B")
+
+  # Over translucent destination maintains R,G,B <= A invariant
+  pix[1] = fnt.pack_premul_argb(0xFFFFFF, 180)
+  fnt.blend_premul_bgra(&pix[0], 1, 128, 128, 128, 128)
+  oa = (pix[1] >> 24) & 0xFF
+  orr = (pix[1] >> 16) & 0xFF
+  og = (pix[1] >> 8) & 0xFF
+  ob = pix[1] & 0xFF
+  test.assert(oa <= 255 and orr <= oa and og <= oa and ob <= oa, "bgra SRC_OVER preserves premul invariant")
+
+  # Glyph clipping with negative bitmap_left and tall top must not escape clip box
+  fe = fnt.TermFont.zero()
+  fe.cell_w = 10
+  fe.cell_h = 20
+  fe.baseline = 14
+  g = fnt.GlyphEntry.zero()
+  g.used = true
+  g.width = 16
+  g.rows = 24
+  g.left = -4
+  g.top = 20
+  g.pool_off = 0
+  pool = StaticArray[U8, 512].zero()
+  pi: Usize = 0
+  while pi < 384
+    pool[pi] = 255
+    pi += 1
+  end
+  buf = StaticArray[U32, 1600].zero() # 40x40
+  fnt.draw_cached_glyph_clipped(&fe, &g, &pool[0], &buf[0], 40, 40, 10, 10, 10, 0x00FF00, 10, 10, 20, 30)
+  leaked = false
+  y: I32 = 0
+  while y < 40
+    x: I32 = 0
+    while x < 40
+      inside = (x >= 10 and x < 20 and y >= 10 and y < 30)
+      if !inside and buf[(y * 40 + x).to_usize] != 0
+        leaked = true
+      end
+      x += 1
+    end
+    y += 1
+  end
+  test.assert(!leaked, "negative bitmap_left and tall ascender strictly clipped to cell box")
+  test.assert_eq_i64(buf[(15 * 40 + 15).to_usize].to_i64, 0xFF00FF00, "interior pixel rendered")
+
+  # Oversized color glyph (64x64) scaled down into 10x20 cell stays inside clip box
+  g2 = fnt.GlyphEntry.zero()
+  g2.used = true
+  g2.is_color = true
+  g2.width = 32
+  g2.rows = 32
+  g2.pool_off = 0
+  cpool_opt = fnt.sf_calloc(4096, 1)
+  test.assert(cpool_opt != nil, "alloc color pool")
+  if cpool_opt != nil
+    cpool: Ptr[U8] = cpool_opt
+    ci: Usize = 0
+    while ci < 4096
+      cpool[ci] = 0x11     # B
+      cpool[ci + 1] = 0x22 # G
+      cpool[ci + 2] = 0xEE # R
+      cpool[ci + 3] = 0xFF # A
+      ci += 4
+    end
+    buf2 = StaticArray[U32, 1600].zero()
+    fnt.draw_cached_glyph_clipped(&fe, &g2, cpool, &buf2[0], 40, 40, 10, 10, 10, 0xFFFFFF, 10, 10, 20, 30)
+    leaked2 = false
+    y2: I32 = 0
+    while y2 < 40
+      x2: I32 = 0
+      while x2 < 40
+        inside2 = (x2 >= 10 and x2 < 20 and y2 >= 10 and y2 < 30)
+        if !inside2 and buf2[(y2 * 40 + x2).to_usize] != 0
+          leaked2 = true
+        end
+        x2 += 1
+      end
+      y2 += 1
+    end
+    test.assert(!leaked2, "oversized color glyph downscaled without bleeding outside clip box")
+    test.assert_eq_i64(buf2[(20 * 40 + 15).to_usize].to_i64, 0xFFEE2211, "scaled color glyph center matches BGRA")
+    fnt.sf_free(cpool_opt)
+  end
+
+  # UTF-8 display column measurement & safe truncation (never splits multi-byte codepoints)
+  # "a中b" = 1 + 2 + 1 = 4 display cols, 5 UTF-8 bytes
+  cjk_bytes = StaticArray[U8, 5].zero()
+  cjk_bytes[0] = 97   # 'a'
+  cjk_bytes[1] = 0xE4 # '中' (U+4E2D)
+  cjk_bytes[2] = 0xB8
+  cjk_bytes[3] = 0xAD
+  cjk_bytes[4] = 98   # 'b'
+  s_arr = Array[U8].new()
+  si: Usize = 0
+  while si < 5
+    s_arr.push(cjk_bytes[si])
+    si += 1
+  end
+  s_cjk = s_arr.as_slice.to_string
+  test.assert_eq_i64(fnt.utf8_display_cols(s_cjk).to_i64, 4, "a+CJK+b = 4 display cols")
+  trunc2 = fnt.utf8_truncate_cols(s_cjk, 2)
+  test.assert_eq_str(trunc2, "a", "truncating at 2 cols stops cleanly before 2-col CJK")
+  trunc3 = fnt.utf8_truncate_cols(s_cjk, 3)
+  test.assert_eq_i64(trunc3.len.to_i64, 4, "truncating at 3 cols keeps complete 3-byte CJK")
+end
+
+def test_render_double_buffer_dirty_rows_and_transparency() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x203040
+  cfg.fg = 0xFFFFFF
+  cfg.cursor_bg = 0xFF00AA
+  cfg.cursor_fg = 0x000000
+  cfg.cursor_style = cfgmod.cursor_block
+  cfg.status_bar = cfgmod.bar_none
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.bg_opacity_pct = 70
+
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 12)
+  cw = fe.cell_w
+  ch = fe.cell_h
+  bw = cw * 10
+  bh = ch * 4
+
+  pane = make_dummy_pane(10, 4, 0, 0, bw, bh)
+  ws = make_dummy_ws(cfg, pane)
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+  bg_a = cfgmod.cfg_bg_alpha(cfg)
+  exp_bg = fnt.pack_premul_argb(cfg.bg, bg_a)
+
+  b0_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  b1_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(b0_opt != nil and b1_opt != nil, "alloc double buffers")
+  if b0_opt == nil or b1_opt == nil
+    return
+  end
+  b0 = bitcast[Ptr[U32]](b0_opt)
+  b1 = bitcast[Ptr[U32]](b1_opt)
+
+  # Initial full paint on both buffers
+  _ = rnd.render_frame_dirty(&fe, b0, bw, bh, ws, cfg, bg_a, os_id, tel, true, scl.scale_base, 12, 0, true, true)
+  _ = rnd.render_frame_dirty(&fe, b1, bw, bh, ws, cfg, bg_a, os_id, tel, true, scl.scale_base, 12, 1, true, true)
+  test.assert(!termmod.term_has_dirty_for_buf(pane.term, 0), "buf 0 clean after full paint")
+  test.assert(!termmod.term_has_dirty_for_buf(pane.term, 1), "buf 1 clean after full paint")
+  # Verify cursor at (0,0) and translucent background at (5,2)
+  test.assert_eq_i64(b0[0].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "buf0 initial cursor block")
+  test.assert_eq_i64(b1[0].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "buf1 initial cursor block")
+  bg_idx = ((ch * 2 + 2) * bw + cw * 5 + 2).to_usize
+  test.assert_eq_i64(b0[bg_idx].to_i64, exp_bg.to_i64, "buf0 premul translucent bg")
+  test.assert_eq_i64(b1[bg_idx].to_i64, exp_bg.to_i64, "buf1 premul translucent bg")
+
+  # Move cursor from row 0 to row 1 via newline
+  termmod.term_feed_str(pane.term, "\r\n")
+  test.assert_eq_i64(pane.term.row_dirty[0].to_i64, 3, "old cursor row dirty for both buffers")
+  test.assert_eq_i64(pane.term.row_dirty[1].to_i64, 3, "new cursor row dirty for both buffers")
+  test.assert_eq_i64(pane.term.row_dirty[2].to_i64, 0, "untouched row 2 stays clean")
+
+  # Partial redraw on buf 0 only
+  dmg0 = rnd.render_frame_dirty(&fe, b0, bw, bh, ws, cfg, bg_a, os_id, tel, true, scl.scale_base, 12, 0, false, false)
+  test.assert(dmg0.valid, "partial redraw produces valid damage")
+  test.assert_eq_i64(dmg0.y.to_i64, 0, "damage starts at row 0")
+  test.assert_eq_i64(dmg0.h.to_i64, (ch * 2).to_i64, "damage covers only rows 0..1")
+  test.assert_eq_i64(b0[0].to_i64, exp_bg.to_i64, "buf0 old cursor row cleared back to exact translucent bg")
+  test.assert_eq_i64(b0[(ch * bw).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "buf0 new cursor drawn on row 1")
+  test.assert(!termmod.term_has_dirty_for_buf(pane.term, 0), "buf0 clean after partial redraw")
+  test.assert(termmod.term_has_dirty_for_buf(pane.term, 1), "buf1 still dirty until rendered")
+
+  # Partial redraw on buf 1 catches up cleanly
+  dmg1 = rnd.render_frame_dirty(&fe, b1, bw, bh, ws, cfg, bg_a, os_id, tel, true, scl.scale_base, 12, 1, false, false)
+  test.assert(dmg1.valid, "buf1 partial redraw valid")
+  test.assert_eq_i64(b1[0].to_i64, exp_bg.to_i64, "buf1 old cursor row cleared cleanly")
+  test.assert_eq_i64(b1[(ch * bw).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "buf1 new cursor on row 1")
+  test.assert(!termmod.term_has_dirty_for_buf(pane.term, 1), "buf1 clean after partial redraw")
+
+  # Off-screen rows in a tiny pane must still have dirty bits cleared (no spin-render)
+  pane.rect_h = ch
+  termmod.term_mark_row_dirty(pane.term, 3)
+  _ = rnd.render_frame_dirty(&fe, b0, bw, bh, ws, cfg, bg_a, os_id, tel, true, scl.scale_base, 12, 0, false, false)
+  test.assert(!termmod.term_has_dirty_for_buf(pane.term, 0), "off-screen dirty row cleared for buf0")
+
+  fnt.sf_free(b0_opt)
+  fnt.sf_free(b1_opt)
+end
+
+def test_render_pane_clipping_widgets_and_scrollbar() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101010
+  cfg.fg = 0xEEEEEE
+  cfg.accent = 0x00AAFF
+  cfg.border_color = 0x444444
+  cfg.bar_bg = 0x222222
+  cfg.bar_pill_bg = 0x334455
+  cfg.cursor_bg = 0xFFCC00
+  cfg.cursor_fg = 0x111111
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.status_bar = cfgmod.bar_bottom
+  cfg.widget_position = cfgmod.widget_right
+  cfg.widget_cpu = true
+  cfg.widget_ram = false
+  cfg.widget_cpu_temp = false
+  cfg.widget_gpu_temp = false
+  cfg.widget_sparkline = false
+
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 12)
+  cw = fe.cell_w
+  ch = fe.cell_h
+  bw: I32 = 320
+  bh: I32 = 160
+  status_h = ch + scl.scale_px(10, scl.scale_base)
+  pane_h = bh - status_h
+
+  # Two split panes side by side (multi_pane = true) with zero padding
+  p0 = make_dummy_pane(20, 6, 0, 0, 160, pane_h)
+  p1 = make_dummy_pane(20, 6, 162, 0, 158, pane_h)
+  ws = make_dummy_ws(cfg, p0)
+  ws.tabs[0].panes.push(p1)
+  ws.tabs[0].active_idx = 0
+
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+  tel.cpu_pct = 42
+
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc frame buffer")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+
+  # Full initial render
+  _ = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, true, true)
+  # Verify active pane top border (y=0..1) and right border (x=159) have accent color
+  exp_border = 0xFF000000 | cfg.accent
+  test.assert_eq_i64(pixels[10].to_i64, exp_border.to_i64, "top active border painted")
+  test.assert_eq_i64(pixels[(10 * bw + 159).to_usize].to_i64, exp_border.to_i64, "right active border painted")
+
+  # Partial redraw of row 0 with widget_right enabled must NOT overwrite top or right split borders
+  termmod.term_mark_row_dirty(p0.term, 0)
+  dmg_part = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, false, false)
+  test.assert(dmg_part.valid, "partial redraw + prompt widget reports damage")
+  test.assert_eq_i64(pixels[10].to_i64, exp_border.to_i64, "partial redraw preserved top split border")
+  test.assert_eq_i64(pixels[(10 * bw + 159).to_usize].to_i64, exp_border.to_i64, "prompt widget preserved right split border")
+
+  # Verify inline prompt widget clipped and unioned into DamageRect on direct call
+  wdmg = rnd.damage_empty()
+  rnd.render_prompt_widgets_clipped(&fe, pixels, bw, bh, p0, cfg, tel, scl.scale_base, true, &wdmg)
+  test.assert(wdmg.valid, "render_prompt_widgets_clipped unions into DamageRect")
+  test.assert(wdmg.x >= 1 and wdmg.x + wdmg.w <= 159, "widget damage stays inside pane borders")
+  test.assert(wdmg.y >= 2 and wdmg.y + wdmg.h <= pane_h - 1, "widget damage stays above bottom border")
+
+  # Scrollbar thumb with scrollback must stay strictly inside split borders
+  i: I32 = 0
+  while i < 20
+    termmod.term_feed_str(p0.term, "line\r\n")
+    i += 1
+  end
+  termmod.term_scroll_view(p0.term, 5)
+  _ = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, false, false)
+  test.assert_eq_i64(pixels[(10 * bw + 159).to_usize].to_i64, exp_border.to_i64, "scrollbar thumb did not overwrite right split border")
+  test.assert_eq_i64(pixels[((pane_h - 1) * bw + 10).to_usize].to_i64, exp_border.to_i64, "scrollbar thumb did not overwrite bottom split border")
+
+  # Wide character + continuation cell (cp = 0) with block cursor covers both cells
+  termmod.term_scroll_to_bottom(p0.term)
+  p0.term.cur_x = 2
+  p0.term.cur_y = 0
+  p0.term.grid[0][2] = termmod.Cell.new(0x4E2D, termmod.color_default, termmod.color_default, 0)
+  p0.term.grid[0][3] = termmod.Cell.new(0, termmod.color_default, termmod.color_default, 0)
+  termmod.term_mark_row_dirty(p0.term, 0)
+  _ = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, false, false)
+  ox = 1
+  oy = 2
+  test.assert_eq_i64(pixels[(oy * bw + ox + 2 * cw).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "wide lead cell under block cursor")
+  test.assert_eq_i64(pixels[(oy * bw + ox + 3 * cw).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "wide continuation cell under block cursor")
+
+  fnt.sf_free(px_opt)
+end
+
+def test_wayland_double_buffer_busy_repeat_and_clipboard() -> Void
+  w = disp.wl_disp_empty()
+  w.connected = true
+  w.configured = true
+  w.surface_id = 10
+  w.keyboard_id = 20
+  w.data_device_id = 30
+  w.phys_w = 100
+  w.phys_h = 100
+  w.logical_w = 100
+  w.logical_h = 100
+  w.buf_logical_w = 100
+  w.buf_logical_h = 100
+  w.shm_slot_bytes = 40000
+  shm_opt = fnt.sf_calloc(80000, 1)
+  test.assert(shm_opt != nil, "alloc mock shm")
+  w.shm_ptr = shm_opt
+  w.buf_ids[0] = 100
+  w.buf_ids[1] = 101
+  w.buf_busy[0] = false
+  w.buf_busy[1] = false
+  w.back_idx = 0
+
+  # Buffer 0 free -> returns buf 0
+  pb0 = disp.wl_disp_pixel_buffer(&w)
+  test.assert(pb0.pixels != nil and pb0.buf_idx == 0, "returns free buf 0")
+
+  # Buffer 0 busy, buffer 1 free -> switches to buf 1
+  w.buf_busy[0] = true
+  pb1 = disp.wl_disp_pixel_buffer(&w)
+  test.assert(pb1.pixels != nil and pb1.buf_idx == 1, "switches to free buf 1")
+
+  # BOTH buffers busy -> MUST return pixels == nil and refuse present!
+  w.buf_busy[1] = true
+  pb_busy = disp.wl_disp_pixel_buffer(&w)
+  test.assert(pb_busy.pixels == nil, "both buffers busy returns nil pixels")
+  test.assert_eq_i64(pb_busy.width.to_i64, 100, "busy buffer preserves dimensions")
+  test.assert(!disp.wl_disp_present_damage(&w, 0, 0, 100, 100), "present rejects busy buffer")
+
+  # Synthetic wl_buffer.release on buf 0 frees buf 0
+  empty_pl = StaticArray[U8, 4].zero()
+  disp.wl_disp_handle_event(&w, 100, 0, &empty_pl[0], 0)
+  test.assert(!w.buf_busy[0], "wl_buffer.release clears buf 0 busy flag")
+  pb_free = disp.wl_disp_pixel_buffer(&w)
+  test.assert(pb_free.pixels != nil and pb_free.buf_idx == 0, "returns newly released buf 0")
+
+  # Keyboard repeat stops on focus loss, key release, and repeat_rate == 0
+  key_pl = StaticArray[U8, 16].zero()
+  disp.d_put_u32(&key_pl[0], 0, 1)  # serial
+  disp.d_put_u32(&key_pl[0], 4, 10) # time
+  disp.d_put_u32(&key_pl[0], 8, 30) # evdev 'a'
+  disp.d_put_u32(&key_pl[0], 12, 1) # pressed
+  disp.wl_disp_handle_event(&w, 20, 3, &key_pl[0], 16)
+  test.assert(w.repeat_active and w.repeat_code == 30, "key press arms repeat")
+
+  # Focus leave stops repeat and clears modifiers
+  w.input.ctrl_down = true
+  w.input.alt_down = true
+  disp.wl_disp_handle_event(&w, 20, 2, &empty_pl[0], 0)
+  test.assert(!w.repeat_active, "wl_keyboard.leave stops key repeat")
+  test.assert(!w.input.ctrl_down and !w.input.alt_down, "wl_keyboard.leave clears modifiers")
+
+  # Repeat stops when repeat_info sets rate=0
+  disp.wl_disp_handle_event(&w, 20, 3, &key_pl[0], 16)
+  test.assert(w.repeat_active, "re-armed repeat")
+  rep_pl = StaticArray[U8, 8].zero()
+  disp.d_put_u32(&rep_pl[0], 0, 0)   # rate = 0
+  disp.d_put_u32(&rep_pl[0], 4, 400) # delay = 400
+  disp.wl_disp_handle_event(&w, 20, 5, &rep_pl[0], 8)
+  test.assert(!w.repeat_active, "repeat_info rate=0 cancels active repeat")
+
+  # Interleaved data_offer MIME priority + empty selection clears stale clipboard
+  w.connected = false # avoid socket write on destroy
+  off1 = StaticArray[U8, 4].zero()
+  disp.d_put_u32(&off1[0], 0, 0xFF000001)
+  disp.wl_disp_handle_event(&w, 30, 0, &off1[0], 4)
+  off2 = StaticArray[U8, 4].zero()
+  disp.d_put_u32(&off2[0], 0, 0xFF000002)
+  disp.wl_disp_handle_event(&w, 30, 0, &off2[0], 4)
+
+  # Offer UTF-8 MIME on first offer even after second offer arrived
+  mime_pl = StaticArray[U8, 32].zero()
+  mstr = "text/plain;charset=utf-8"
+  disp.d_put_u32(&mime_pl[0], 0, (mstr.len + 1).to_u32)
+  mi: Usize = 0
+  while mi < mstr.len
+    mime_pl[4 + mi] = mstr[mi]
+    mi += 1
+  end
+  disp.wl_disp_handle_event(&w, 0xFF000001, 0, &mime_pl[0], 32)
+  disp.wl_disp_handle_event(&w, 30, 5, &off1[0], 4)
+  test.assert(w.sel_offer_id == 0xFF000001 and w.sel_offer_has_utf8 and w.sel_offer_mime == 3, "interleaved offer preserved UTF-8 MIME priority")
+
+  # Empty selection (0) clears stale clipboard length
+  _ = disp.wl_disp_set_clipboard(&w, "stale".cstr, 5)
+  w.data_source_id = 0
+  zero_off = StaticArray[U8, 4].zero()
+  disp.wl_disp_handle_event(&w, 30, 5, &zero_off[0], 4)
+  test.assert_eq_i64(w.clipboard_len.to_i64, 0, "selection(0) clears stale clipboard")
+
+  # Corrupt Wayland message size (< 8) closes cleanly instead of looping forever
+  bad_rb = StaticArray[U8, 16].zero()
+  disp.d_put_u32(&bad_rb[0], 0, 1)
+  disp.d_put_u32(&bad_rb[0], 4, 0) # size = 0 < 8
+  w.recv_len = 8
+  w.closed = false
+  disp.wl_disp_parse_recv_buf(&w, &bad_rb[0])
+  test.assert(w.closed, "corrupt Wayland msg_size < 8 closes cleanly")
+
+  # Dynamic clipboard buffer grows past 4 KiB
+  big = Array[U8].new()
+  bi: I32 = 0
+  while bi < 10000
+    big.push(65)
+    bi += 1
+  end
+  big_s = big.as_slice.to_string
+  test.assert(disp.wl_disp_set_clipboard(&w, big_s.cstr, big_s.len), "10KB clipboard accepted without 4KB truncation")
+  test.assert_eq_i64(w.clipboard_len.to_i64, 10000, "full 10KB stored in Wayland clipboard")
+
+  w.shm_ptr = nil
+  fnt.sf_free(shm_opt)
+  if w.clipboard_buf != nil
+    fnt.sf_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+end
+
+def test_x11_keysyms_mods_damage_and_clipboard() -> Void
+  inp = disp.disp_input_empty()
+
+  # Plain F11 toggles fullscreen; Shift+F11 emits F11 key without fullscreen toggle
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFFC8), "F11 recognized")
+  test.assert(inp.f11_pressed and inp.key_fn == 11, "plain F11 sets f11_pressed and key_fn=11")
+
+  disp.disp_input_clear_edges(&inp)
+  inp.shift_down = true
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFFC8), "Shift+F11 recognized")
+  test.assert(!inp.f11_pressed and inp.key_fn == 11, "Shift+F11 does not toggle fullscreen")
+
+  # F1, F5, F12 and numpad nav keysyms
+  disp.disp_input_clear_edges(&inp)
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFFBE) and inp.key_fn == 1, "F1")
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFFC9) and inp.key_fn == 12, "F12")
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFF96) and inp.key_left, "KP_Left")
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFF9E) and inp.key_insert, "KP_Insert")
+  test.assert(disp.disp_press_x11_keysym(&inp, 0xFF9F) and inp.key_delete, "KP_Delete")
+
+  # X11 modifier key release updates flags immediately
+  inp.shift_down = true
+  inp.ctrl_down = true
+  disp.x11_disp_apply_mod_key(&inp, 0xFFE1, false)
+  disp.x11_disp_apply_mod_key(&inp, 0xFFE3, false)
+  test.assert(!inp.shift_down and !inp.ctrl_down, "X11 modifier release clears flags")
+
+  # X11 Unicode keysym conversion
+  x = disp.x11_disp_empty()
+  test.assert_eq_i64(disp.x11_keysym_to_codepoint(&x, 0x010020AC).to_i64, 0x20AC, "Euro Unicode keysym")
+  test.assert_eq_i64(disp.x11_keysym_to_codepoint(&x, 0x00E9).to_i64, 0xE9, "Latin-1 e-acute keysym")
+
+  # X11 present_damage guards zero dimensions cleanly
+  x.connected = true
+  x.width = 0
+  x.height = 0
+  test.assert(!disp.x11_disp_present_damage(&x, 0, 0, 100, 100), "X11 rejects zero-dim present")
+
+  # X11 clipboard dynamic growth past 4 KiB
+  big = Array[U8].new()
+  i: I32 = 0
+  while i < 8192
+    big.push(90)
+    i += 1
+  end
+  bs = big.as_slice.to_string
+  x.connected = false
+  test.assert(disp.x11_disp_set_clipboard(&x, bs.cstr, bs.len), "X11 stores 8KB clipboard")
+  test.assert_eq_i64(x.clipboard_len.to_i64, 8192, "X11 full 8KB preserved")
+  if x.clipboard_buf != nil
+    fnt.sf_free(x.clipboard_buf)
+    x.clipboard_buf = nil
+  end
+end
+
+def test_input_encoders_ctrl_fn_modifiers_mouse_bounds_and_paste() -> Void
+  # Control-character translation (Ctrl+A..Z, Ctrl+Space, Ctrl+3..8, Ctrl+/)
+  b: U8 = 0
+  test.assert(disp.disp_encode_ctrl_byte(99, &b) and b == 3, "Ctrl+C = 0x03")
+  test.assert(disp.disp_encode_ctrl_byte(32, &b) and b == 0, "Ctrl+Space = 0x00")
+  test.assert(disp.disp_encode_ctrl_byte(51, &b) and b == 27, "Ctrl+3 = 0x1B")
+  test.assert(disp.disp_encode_ctrl_byte(52, &b) and b == 28, "Ctrl+4 = 0x1C")
+  test.assert(disp.disp_encode_ctrl_byte(53, &b) and b == 29, "Ctrl+5 = 0x1D")
+  test.assert(disp.disp_encode_ctrl_byte(54, &b) and b == 30, "Ctrl+6 = 0x1E")
+  test.assert(disp.disp_encode_ctrl_byte(55, &b) and b == 31, "Ctrl+7 = 0x1F")
+  test.assert(disp.disp_encode_ctrl_byte(47, &b) and b == 31, "Ctrl+/ = 0x1F")
+  test.assert(disp.disp_encode_ctrl_byte(56, &b) and b == 127, "Ctrl+8 = 0x7F")
+  test.assert(disp.disp_encode_ctrl_byte(63, &b) and b == 127, "Ctrl+? = 0x7F")
+
+  # xterm modifier params 1..8
+  test.assert_eq_i64(disp.disp_xterm_mod_param(false, false, false).to_i64, 1, "mod none = 1")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(true, false, false).to_i64, 2, "mod Shift = 2")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(false, true, false).to_i64, 3, "mod Alt = 3")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(true, true, false).to_i64, 4, "mod Shift+Alt = 4")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(false, false, true).to_i64, 5, "mod Ctrl = 5")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(true, false, true).to_i64, 6, "mod Ctrl+Shift = 6")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(false, true, true).to_i64, 7, "mod Ctrl+Alt = 7")
+  test.assert_eq_i64(disp.disp_xterm_mod_param(true, true, true).to_i64, 8, "mod Ctrl+Shift+Alt = 8")
+
+  # Arrow / Home / End with DECCKM and modifiers
+  up_norm = disp.disp_encode_csi_key(65, false, 1)
+  test.assert_eq_str(up_norm.slice(1, up_norm.len).to_string, "[A", "Up normal")
+  up_app = disp.disp_encode_csi_key(65, true, 1)
+  test.assert_eq_str(up_app.slice(1, up_app.len).to_string, "OA", "Up DECCKM")
+  ctrl_right = disp.disp_encode_csi_key(67, true, 5)
+  test.assert_eq_str(ctrl_right.slice(1, ctrl_right.len).to_string, "[1;5C", "Ctrl+Right uses CSI even in DECCKM")
+  csa_home = disp.disp_encode_csi_key(72, false, 8)
+  test.assert_eq_str(csa_home.slice(1, csa_home.len).to_string, "[1;8H", "Ctrl+Shift+Alt+Home")
+
+  # Insert / Delete / PageUp / PageDown + F1..F12
+  del_alt = disp.disp_encode_tilde_key(3, 3)
+  test.assert_eq_str(del_alt.slice(1, del_alt.len).to_string, "[3;3~", "Alt+Delete")
+  f1_s = disp.disp_encode_fn_key(1, 1)
+  test.assert_eq_str(f1_s.slice(1, f1_s.len).to_string, "OP", "F1 unmodified")
+  f1_c = disp.disp_encode_fn_key(1, 5)
+  test.assert_eq_str(f1_c.slice(1, f1_c.len).to_string, "[1;5P", "Ctrl+F1")
+  f5_s = disp.disp_encode_fn_key(5, 1)
+  test.assert_eq_str(f5_s.slice(1, f5_s.len).to_string, "[15~", "F5")
+  f12_sh = disp.disp_encode_fn_key(12, 2)
+  test.assert_eq_str(f12_sh.slice(1, f12_sh.len).to_string, "[24;2~", "Shift+F12")
+
+  # Bracketed paste wrapping
+  bp = disp.disp_build_bracketed_paste("hello", true)
+  test.assert_eq_i64(bp[0].to_i64, 27, "bracketed paste starts with ESC")
+  test.assert_eq_str(bp.slice(1, 6).to_string, "[200~", "bracketed paste prefix")
+  test.assert_eq_str(bp.slice(6, 11).to_string, "hello", "bracketed paste body")
+  test.assert_eq_i64(bp[11].to_i64, 27, "bracketed paste end ESC")
+  test.assert_eq_str(bp.slice(12, bp.len).to_string, "[201~", "bracketed paste suffix")
+  test.assert_eq_str(disp.disp_build_bracketed_paste("hello", false), "hello", "unbracketed paste raw")
+
+  # Pane rect bounds check rejects status bar / tab bar clicks
+  test.assert(disp.disp_point_in_rect(50, 50, 0, 30, 800, 500), "inside pane rect")
+  test.assert(!disp.disp_point_in_rect(50, 10, 0, 30, 800, 500), "tab bar click rejected")
+  test.assert(!disp.disp_point_in_rect(50, 540, 0, 30, 800, 500), "status bar click rejected")
+  test.assert(!disp.disp_point_in_rect(-1, 50, 0, 30, 800, 500), "left out-of-bounds rejected")
+  test.assert(!disp.disp_point_in_rect(800, 50, 0, 30, 800, 500), "right edge exclusive rejected")
+end
+
+def test_font_live_cache_eviction_and_reload() -> Void
+  fe = fnt.TermFont.zero()
+  ft_ok = fnt.term_font_init(&fe, "", 16)
+  c_opt = fe.cache
+  if ft_ok and fe.has_ft and c_opt != nil
+    g_a = fnt.sf_get_glyph(&fe, 65, 0)
+    test.assert(g_a != nil, "live FreeType rasterized 'A'")
+
+    # Saturate all 32 probe slots for 'B' (cp=66, style=0) with synthetic entries
+    key_b = (66.to_u64 << 4)
+    slot_b = fnt.sf_cache_slot(key_b)
+    cache: Ptr[fnt.GlyphEntry] = c_opt
+    p: Usize = 0
+    while p < 32
+      idx = ((slot_b + p.to_u64) & (fnt.sf_cache_cap - 1).to_u64).to_usize
+      cache[idx].used = true
+      cache[idx].missing = false
+      cache[idx].key = 0xDEADBEEF0000 + p.to_u64
+      p += 1
+    end
+    # Eviction must cleanly flush and rasterize 'B' rather than returning nil forever
+    g_b = fnt.sf_get_glyph(&fe, 66, 0)
+    test.assert(g_b != nil, "saturated probe cluster evicted and rasterized 'B'")
+
+    # Resize / zoom metrics keep baseline within cell height
+    fnt.sf_apply_pixel_size(&fe, 28)
+    test.assert(fe.cell_w > 0 and fe.cell_h > 0, "zoomed cell dims valid")
+    test.assert(fe.baseline > 0 and fe.baseline < fe.cell_h, "baseline stays inside cell height")
+    test.assert(fnt.sf_get_glyph(&fe, 65, 0) != nil, "re-rasterize after zoom succeeds")
+  end
+
+  fnt.term_font_close(&fe)
+  test.assert(!fe.has_ft, "term_font_close clears has_ft")
+  test.assert(fe.face_reg == nil and fe.face_bold == nil and fe.face_italic == nil and fe.face_fallback == nil, "all FT_Face handles released")
+  test.assert(fe.ft_lib == nil and fe.dl_handle == nil and fe.alpha_pool == nil and fe.cache == nil, "FT library, dlopen, pool, and cache released")
+
+  # Re-initialize with requested family name and close cleanly
+  _ = fnt.term_font_init(&fe, "Maple", 15)
+  fnt.term_font_close(&fe)
+  test.assert(!fe.has_ft and fe.dl_handle == nil, "clean second init/close cycle")
+end
+
+def test_render_cursor_styles_decorations_and_bars() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101010
+  cfg.fg = 0xEEEEEE
+  cfg.cursor_bg = 0x00FF00
+  cfg.cursor_fg = 0x000000
+  cfg.sel_bg = 0x1122AA
+  cfg.sel_fg = 0xFFFFFF
+  cfg.status_bar = cfgmod.bar_none
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 12)
+  cw = fe.cell_w
+  ch = fe.cell_h
+  bw = cw * 10
+  bh = ch * 3
+
+  p = make_dummy_pane(10, 3, 0, 0, bw, bh)
+  ws = make_dummy_ws(cfg, p)
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc cursor test fb")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+
+  # Cell (1,0): underline + strikethrough + explicit fg
+  p.term.grid[0][1] = termmod.Cell.new(32, 0xFF0000, termmod.color_default, termmod.attr_underline | termmod.attr_strike)
+  # Cell (2,0): inverse (swaps default fg/bg so cell bg becomes cfg.fg)
+  p.term.grid[0][2] = termmod.Cell.new(32, termmod.color_default, termmod.color_default, termmod.attr_inverse)
+  # Cell (3,0): selected
+  p.term.sel_start_x = 3
+  p.term.sel_start_y = 0
+  p.term.sel_end_x = 3
+  p.term.sel_end_y = 0
+  p.term.sel_active = true
+
+  # Bar cursor at (0,0)
+  cfg.cursor_style = cfgmod.cursor_bar
+  p.term.cur_x = 0
+  p.term.cur_y = 0
+  _ = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, true, true)
+  test.assert_eq_i64(pixels[(2 * bw + 0).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "bar cursor left edge painted")
+  test.assert_eq_i64(pixels[(2 * bw + cw - 1).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "bar cursor does not fill right side")
+  test.assert_eq_i64(pixels[((ch - 2) * bw + cw + 1).to_usize].to_i64, 0xFFFF0000, "underline drawn in fg")
+  test.assert_eq_i64(pixels[((ch / 2) * bw + cw + 1).to_usize].to_i64, 0xFFFF0000, "strikethrough drawn in fg")
+  test.assert_eq_i64(pixels[(2 * bw + cw * 2 + 1).to_usize].to_i64, (0xFF000000 | cfg.fg).to_i64, "inverse cell uses fg as bg")
+  test.assert_eq_i64(pixels[(2 * bw + cw * 3 + 1).to_usize].to_i64, (0xFF000000 | cfg.sel_bg).to_i64, "selected cell uses sel_bg")
+
+  # Underline cursor at (0,0)
+  cfg.cursor_style = cfgmod.cursor_underline
+  _ = rnd.render_frame_dirty(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, true, true)
+  test.assert_eq_i64(pixels[((ch - 1) * bw + 2).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "underline cursor bottom painted")
+  test.assert_eq_i64(pixels[(2 * bw + 2).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "underline cursor top stays bg")
+
+  # Unfocused hollow outline cursor when pane is inactive
+  p2 = make_dummy_pane(10, 3, 0, 0, bw, bh)
+  ws.tabs[0].panes.push(p2)
+  ws.tabs[0].active_idx = 1
+  dmg_u = rnd.damage_empty()
+  _ = rnd.render_pane(&fe, pixels, bw, bh, p, cfg, 255, scl.scale_base, false, false, true, 0, true, &dmg_u)
+  test.assert_eq_i64(pixels[0].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "hollow cursor top-left edge")
+  test.assert_eq_i64(pixels[(3 * bw + 3).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "hollow cursor interior stays bg")
+
+  # Narrow/tiny multi-tab + status bar render never produces OOB damage
+  cfg.status_bar = cfgmod.bar_bottom
+  tab2 = wsmod.Tab.new()
+  tab2.panes.push(make_dummy_pane(10, 3, 0, 0, 120, 12))
+  ws.tabs.push(tab2)
+  tiny_opt = fnt.sf_calloc((120 * 12).to_usize, 4)
+  test.assert(tiny_opt != nil, "alloc tiny fb")
+  if tiny_opt != nil
+    tiny_px = bitcast[Ptr[U32]](tiny_opt)
+    tdmg = rnd.render_frame_dirty(&fe, tiny_px, 120, 12, ws, cfg, 255, os_id, tel, true, scl.scale_base, 12, 0, true, true)
+    test.assert(tdmg.valid and tdmg.x >= 0 and tdmg.y >= 0 and tdmg.x + tdmg.w <= 120 and tdmg.y + tdmg.h <= 12, "tiny multi-tab status bar damage clamped in bounds")
+    fnt.sf_free(tiny_opt)
+  end
+
+  fnt.sf_free(px_opt)
+end
+
+def test_wayland_hidpi_scale_and_configure() -> Void
+  w = disp.wl_disp_empty()
+  w.logical_w = 1000
+  w.logical_h = 600
+  w.scale_x120 = 180 # 1.5x
+
+  # With wp_viewporter: exact fractional physical dimensions (1500x900)
+  w.viewport_id = 50
+  pw: I32 = 0
+  ph: I32 = 0
+  disp.wl_disp_target_phys_dims(&w, &pw, &ph)
+  test.assert_eq_i64(pw.to_i64, 1500, "fractional 1.5x width with viewporter")
+  test.assert_eq_i64(ph.to_i64, 900, "fractional 1.5x height with viewporter")
+
+  # Without wp_viewporter, wl_compositor v3: integer buffer scale (2x -> 2000x1200)
+  w.viewport_id = 0
+  w.compositor_ver = 3
+  disp.wl_disp_target_phys_dims(&w, &pw, &ph)
+  test.assert_eq_i64(pw.to_i64, 2000, "int scale 2x width without viewporter")
+  test.assert_eq_i64(ph.to_i64, 1200, "int scale 2x height without viewporter")
+
+  # wp_fractional_scale_v1.preferred_scale marks shm_dirty + surface_invalid
+  w.frac_scale_id = 60
+  w.shm_dirty = false
+  w.surface_invalid = false
+  sc_pl = StaticArray[U8, 4].zero()
+  disp.d_put_u32(&sc_pl[0], 0, 240)
+  disp.wl_disp_handle_event(&w, 60, 0, &sc_pl[0], 4)
+  test.assert_eq_i64(w.scale_x120.to_i64, 240, "preferred_scale updated scale_x120 to 240")
+  test.assert(w.shm_dirty and w.surface_invalid, "scale change triggers shm_dirty and surface_invalid")
+end
+
+def test_render_reverse_video_wide_selection_and_focus_edges() -> Void
+  fe = fnt.TermFont.zero()
+  fe.cell_w = 10
+  fe.cell_h = 20
+  fe.baseline = 14
+  cfg = cfgmod.Config.new()
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.bg = 0x102030
+  cfg.fg = 0xD0E0F0
+  cfg.sel_bg = 0x334455
+  cfg.sel_fg = 0xFFFFFF
+  cfg.cursor_blink = false
+
+  bw: I32 = 80
+  bh: I32 = 40
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc fb for reverse video + wide sel")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+  p = make_dummy_pane(8, 2, 0, 0, bw, bh)
+  p.term.cursor_visible = false
+
+  # Enable DECSCNM (?5h) with translucent alpha (180): default pane & default cells invert to cfg.fg with alpha preserved
+  esc_b: U8 = 27
+  termmod.term_feed(p.term, &esc_b, 1)
+  termmod.term_feed_str(p.term, "[?5h")
+  termmod.term_feed_str(p.term, " ")
+  termmod.term_feed(p.term, &esc_b, 1)
+  termmod.term_feed_str(p.term, "[7m ") # SGR 7 double-inverts back to cfg.bg
+  termmod.term_feed(p.term, &esc_b, 1)
+  termmod.term_feed_str(p.term, "[0m")
+
+  dmg = rnd.damage_empty()
+  _ = rnd.render_pane(&fe, pixels, bw, bh, p, cfg, 180, scl.scale_base, true, false, false, 0, true, &dmg)
+  exp_rev_alpha = fnt.pack_premul_argb(cfg.fg, 180)
+  test.assert_eq_i64(pixels[(5 * bw + 5).to_usize].to_i64, exp_rev_alpha.to_i64, "DECSCNM inverts default cell bg to cfg.fg preserving alpha")
+  test.assert_eq_i64(pixels[(5 * bw + 15).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "DECSCNM + SGR 7 double-inverts back to cfg.bg")
+
+  # Disable DECSCNM (?5l): restores normal cfg.bg
+  termmod.term_feed(p.term, &esc_b, 1)
+  termmod.term_feed_str(p.term, "[?5l")
+  dmg2 = rnd.damage_empty()
+  _ = rnd.render_pane(&fe, pixels, bw, bh, p, cfg, 255, scl.scale_base, true, false, false, 0, false, &dmg2)
+  test.assert_eq_i64(pixels[(5 * bw + 5).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "DECSCNM off restores normal cfg.bg")
+
+  # Wide-char lead-only selection highlights BOTH lead and continuation columns uniformly
+  termmod.term_feed(p.term, &esc_b, 1)
+  termmod.term_feed_str(p.term, "[2;1H")
+  zh = Array[U8].new()
+  termmod.encode_cp_utf8(zh, 0x4E2D)
+  termmod.term_feed(p.term, zh.as_slice.ptr, zh.len)
+  p.term.sel_start_x = 0
+  p.term.sel_start_y = 1
+  p.term.sel_end_x = 0
+  p.term.sel_end_y = 1
+  p.term.sel_active = true
+  termmod.term_mark_all_dirty(p.term)
+  dmg3 = rnd.damage_empty()
+  _ = rnd.render_pane(&fe, pixels, bw, bh, p, cfg, 255, scl.scale_base, true, false, false, 0, true, &dmg3)
+  test.assert_eq_i64(pixels[(20 * bw + 0).to_usize].to_i64, (0xFF000000 | cfg.sel_bg).to_i64, "wide lead cell gets sel_bg")
+  test.assert_eq_i64(pixels[(20 * bw + 10).to_usize].to_i64, (0xFF000000 | cfg.sel_bg).to_i64, "wide continuation cell also gets sel_bg")
+  test.assert_eq_i64(pixels[(20 * bw + 20).to_usize].to_i64, (0xFF000000 | cfg.bg).to_i64, "column after wide char stays unselected")
+
+  fnt.sf_free(px_opt)
+
+  # Wayland wl_keyboard.enter (opcode 1) and leave (opcode 2) set focus_in / focus_out edges
+  w = disp.wl_disp_empty()
+  w.keyboard_id = 77
+  ent_pl = StaticArray[U8, 8].zero()
+  disp.d_put_u32(&ent_pl[0], 0, 99)
+  disp.wl_disp_handle_event(&w, 77, 1, &ent_pl[0], 8)
+  test.assert(w.input.focus_in and !w.input.focus_out, "wl_keyboard.enter sets focus_in")
+  disp.disp_input_clear_edges(&w.input)
+  test.assert(!w.input.focus_in and !w.input.focus_out, "clear_edges clears focus_in")
+  disp.wl_disp_handle_event(&w, 77, 2, &ent_pl[0], 8)
+  test.assert(!w.input.focus_in and w.input.focus_out, "wl_keyboard.leave sets focus_out")
+end

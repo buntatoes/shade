@@ -147,6 +147,9 @@ def render_pane(
   py = pane.rect_y
   pw = pane.rect_w
   ph = pane.rect_h
+  if pw <= 0 or ph <= 0 or buf_w <= 0 or buf_h <= 0
+    return false
+  end
   s1 = scl.scale_px(1, scale_x120)
   s2 = scl.scale_px(2, scale_x120)
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
@@ -160,33 +163,84 @@ def render_pane(
   clear_mask: U8 = 3 - buf_bit
   do_full = force_full or ((t.full_dirty_mask & buf_bit) != 0)
 
+  pane_x0 = px
+  pane_y0 = py
+  pane_x1 = px + pw
+  pane_y1 = py + ph
+  if pane_x0 < 0
+    pane_x0 = 0
+  end
+  if pane_y0 < 0
+    pane_y0 = 0
+  end
+  if pane_x1 > buf_w
+    pane_x1 = buf_w
+  end
+  if pane_y1 > buf_h
+    pane_y1 = buf_h
+  end
+
+  inner_x0 = px
+  inner_y0 = py
+  inner_x1 = px + pw
+  inner_y1 = py + ph
+  if multi_pane
+    inner_x0 = px + s1
+    inner_y0 = py + s2
+    inner_x1 = px + pw - s1
+    inner_y1 = py + ph - s1
+  end
+  if inner_x0 < pane_x0
+    inner_x0 = pane_x0
+  end
+  if inner_y0 < pane_y0
+    inner_y0 = pane_y0
+  end
+  if inner_x1 > pane_x1
+    inner_x1 = pane_x1
+  end
+  if inner_y1 > pane_y1
+    inner_y1 = pane_y1
+  end
+
+  pane_bg = cfg.bg
+  if t.reverse_video
+    pane_bg = cfg.fg
+  end
+
   if do_full
-    fnt.fill_rect_alpha(pixels, buf_w, buf_h, px, py, pw, ph, cfg.bg, bg_alpha)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, px, py, pw, ph, pane_bg, bg_alpha, pane_x0, pane_y0, pane_x1, pane_y1)
     # Subtle split border when multiple panes are visible
     if multi_pane
       bc = cfg.border_color
       if is_active
         bc = cfg.accent
       end
-      fnt.fill_rect(pixels, buf_w, buf_h, px, py, pw, s2, bc)
-      fnt.fill_rect(pixels, buf_w, buf_h, px, py + ph - s1, pw, s1, bc)
-      fnt.fill_rect(pixels, buf_w, buf_h, px, py, s1, ph, bc)
-      fnt.fill_rect(pixels, buf_w, buf_h, px + pw - s1, py, s1, ph, bc)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, px, py, pw, s2, bc, pane_x0, pane_y0, pane_x1, pane_y1)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, px, py + ph - s1, pw, s1, bc, pane_x0, pane_y0, pane_x1, pane_y1)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, px, py, s1, ph, bc, pane_x0, pane_y0, pane_x1, pane_y1)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, px + pw - s1, py, s1, ph, bc, pane_x0, pane_y0, pane_x1, pane_y1)
     end
-    damage_union(dmg, px, py, pw, ph)
+    damage_union(dmg, pane_x0, pane_y0, pane_x1 - pane_x0, pane_y1 - pane_y0)
   end
 
   cw = fe.cell_w
   ch = fe.cell_h
+  if cw < 1
+    cw = 8
+  end
+  if ch < 1
+    ch = 16
+  end
   ox = px + pad_x
   oy = py + pad_y
-  row_clear_x = px
-  row_clear_w = pw
-  pane_bot_limit = py + ph
   if multi_pane
-    row_clear_x = px + s1
-    row_clear_w = pw - s1 * 2
-    pane_bot_limit = py + ph - s1
+    if ox < inner_x0
+      ox = inner_x0
+    end
+    if oy < inner_y0
+      oy = inner_y0
+    end
   end
 
   any_row_drawn = false
@@ -203,18 +257,35 @@ def render_pane(
     end
 
     cy = oy + y * ch
-    if cy >= py + ph
+    if cy >= inner_y1
+      # Clear dirty bits for off-screen rows so tiny windows do not spin-render.
+      rem_y = y
+      while rem_y < t.row_dirty.len.to_i32
+        t.row_dirty[rem_y.to_usize] = t.row_dirty[rem_y.to_usize] & clear_mask
+        rem_y += 1
+      end
       break
     end
+
+    row_cy0 = cy
+    if row_cy0 < inner_y0
+      row_cy0 = inner_y0
+    end
+    row_cy1 = cy + ch
+    if row_cy1 > inner_y1
+      row_cy1 = inner_y1
+    end
+    if row_cy1 <= row_cy0 or inner_x1 <= inner_x0
+      if y < t.row_dirty.len.to_i32
+        t.row_dirty[y.to_usize] = t.row_dirty[y.to_usize] & clear_mask
+      end
+      y += 1
+      next
+    end
+
     if !do_full
-      clear_h = ch
-      if cy + clear_h > pane_bot_limit
-        clear_h = pane_bot_limit - cy
-      end
-      if clear_h > 0 and row_clear_w > 0
-        fnt.fill_rect_alpha(pixels, buf_w, buf_h, row_clear_x, cy, row_clear_w, clear_h, cfg.bg, bg_alpha)
-        damage_union(dmg, row_clear_x, cy, row_clear_w, clear_h)
-      end
+      fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x0, row_cy0, inner_x1 - inner_x0, row_cy1 - row_cy0, pane_bg, bg_alpha, inner_x0, inner_y0, inner_x1, inner_y1)
+      damage_union(dmg, inner_x0, row_cy0, inner_x1 - inner_x0, row_cy1 - row_cy0)
     end
 
     any_row_drawn = true
@@ -223,51 +294,94 @@ def render_pane(
     end
 
     row = termmod.term_visible_row(t, y)
-    x: I32 = 0
     limit_x = t.cols
     if row.len.to_i32 < limit_x
       limit_x = row.len.to_i32
     end
+
+    # Pass 1: cell backgrounds (keeps wide-character glyphs intact across continuation cells).
+    x: I32 = 0
     while x < limit_x
-      cell = row[x.to_usize]
       cx = ox + x * cw
-      if cx >= px + pw
+      if cx >= inner_x1
         break
       end
-
+      cell = row[x.to_usize]
       fg = resolve_fg_rgb(cell.fg, cfg, cell.flags)
       bg = resolve_bg_rgb(cell.bg, cfg)
-      bg_explicit = (cell.bg != termmod.color_default)
-      if (cell.flags & termmod.attr_inverse) != 0
+      has_cell_inv = (cell.flags & termmod.attr_inverse) != 0
+      is_inv = has_cell_inv != t.reverse_video
+      bg_explicit = (cell.bg != termmod.color_default) or has_cell_inv
+      if is_inv
         tmp = fg
         fg = bg
         bg = tmp
+      end
+      if termmod.term_is_selected(t, x, y)
+        bg = cfg.sel_bg
         bg_explicit = true
+      end
+      is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
+      is_wide_cont = (cell.cp == 0 or (cell.flags & termmod.attr_wide_cont) != 0)
+      is_cursor_wide_trail = is_wide_cont and x > 0 and t.cursor_visible and t.view_offset == 0 and (x - 1) == t.cur_x and y == t.cur_y
+      if is_active and cursor_blink_on and cfg.cursor_style == cfgmod.cursor_block and (is_cursor_cell or is_cursor_wide_trail)
+        bg = cfg.cursor_bg
+        bg_explicit = true
+      end
+      if bg_explicit or bg != pane_bg
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy, cw, ch, bg, inner_x0, row_cy0, inner_x1, row_cy1)
+      end
+      x += 1
+    end
+
+    # Pass 2: glyphs, underlines, strikethroughs, and cursor overlays clipped to cell/pane bounds.
+    x = 0
+    while x < limit_x
+      cx = ox + x * cw
+      if cx >= inner_x1
+        break
+      end
+      cell = row[x.to_usize]
+      fg = resolve_fg_rgb(cell.fg, cfg, cell.flags)
+      bg = resolve_bg_rgb(cell.bg, cfg)
+      is_inv = ((cell.flags & termmod.attr_inverse) != 0) != t.reverse_video
+      if is_inv
+        tmp = fg
+        fg = bg
+        bg = tmp
       end
       if (cell.flags & termmod.attr_dim) != 0
         fg = dim_rgb(fg)
       end
-
-      selected = termmod.term_is_selected(t, x, y)
-      if selected
-        bg = cfg.sel_bg
+      if termmod.term_is_selected(t, x, y)
         fg = cfg.sel_fg
-        bg_explicit = true
       end
 
       is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
       is_cursor = is_active and is_cursor_cell
       if is_cursor and cursor_blink_on and cfg.cursor_style == cfgmod.cursor_block
-        bg = cfg.cursor_bg
         fg = cfg.cursor_fg
-        bg_explicit = true
       end
 
-      if bg_explicit or bg != cfg.bg
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, cw, ch, bg)
+      cell_span: I32 = 1
+      if cell.cp > 32 and (cell.flags & termmod.attr_wide_cont) == 0 and x + 1 < limit_x
+        next_cell = row[(x + 1).to_usize]
+        if next_cell.cp == 0 or (next_cell.flags & termmod.attr_wide_cont) != 0 or (fnt.sf_is_wide_cp(cell.cp) and next_cell.cp <= 32)
+          cell_span = 2
+        end
+      end
+      span_w = cw * cell_span
+      cell_cx0 = cx
+      if cell_cx0 < inner_x0
+        cell_cx0 = inner_x0
+      end
+      cell_cx1 = cx + span_w
+      if cell_cx1 > inner_x1
+        cell_cx1 = inner_x1
       end
 
-      if cell.cp > 32
+      is_hidden = (cell.flags & termmod.attr_hidden) != 0
+      if cell.cp > 32 and (cell.flags & termmod.attr_wide_cont) == 0 and !is_hidden
         st: U8 = 0
         if (cell.flags & termmod.attr_bold) != 0
           st = st | 1
@@ -275,28 +389,36 @@ def render_pane(
         if (cell.flags & termmod.attr_italic) != 0
           st = st | 2
         end
-        fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, cy, cell.cp, fg, st)
+        fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, cy, span_w, cell.cp, fg, st, cell_cx0, row_cy0, cell_cx1, row_cy1)
       end
 
-      if (cell.flags & termmod.attr_underline) != 0
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s2, cw, s1, fg)
+      if !is_hidden and (cell.flags & termmod.attr_underline) != 0
+        uy = cy + ch - s2
+        if uy < cy
+          uy = cy
+        end
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, uy, cw, s1, fg, inner_x0, row_cy0, inner_x1, row_cy1)
       end
-      if (cell.flags & termmod.attr_strike) != 0
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch / 2, cw, s1, fg)
+      if !is_hidden and (cell.flags & termmod.attr_strike) != 0
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy + ch / 2, cw, s1, fg, inner_x0, row_cy0, inner_x1, row_cy1)
       end
 
       if is_cursor and cursor_blink_on
         if cfg.cursor_style == cfgmod.cursor_bar
-          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + s1, s2, ch - s2, cfg.cursor_bg)
+          fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy + s1, s2, ch - s2, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
         elsif cfg.cursor_style == cfgmod.cursor_underline
-          fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s2, cw, s2, cfg.cursor_bg)
+          uy2 = cy + ch - s2
+          if uy2 < cy
+            uy2 = cy
+          end
+          fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, uy2, span_w, s2, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
         end
       elsif is_cursor_cell and !is_active
         # Unfocused hollow outline
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, cw, s1, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy + ch - s1, cw, s1, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx, cy, s1, ch, cfg.cursor_bg)
-        fnt.fill_rect(pixels, buf_w, buf_h, cx + cw - s1, cy, s1, ch, cfg.cursor_bg)
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy, span_w, s1, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy + ch - s1, span_w, s1, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy, s1, ch, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx + span_w - s1, cy, s1, ch, cfg.cursor_bg, inner_x0, row_cy0, inner_x1, row_cy1)
       end
 
       x += 1
@@ -307,21 +429,27 @@ def render_pane(
     y += 1
   end
 
+  while y < t.row_dirty.len.to_i32
+    t.row_dirty[y.to_usize] = t.row_dirty[y.to_usize] & clear_mask
+    y += 1
+  end
+
   if do_full
     t.full_dirty_mask = t.full_dirty_mask & clear_mask
   end
 
-  # Scrollbar thumb when viewing scrollback
-  if (do_full or any_row_drawn) and t.view_offset > 0 and t.scrollback.len > 0 and ph > 0
+  # Scrollbar thumb when viewing scrollback, clipped strictly to pane interior.
+  track_h_tot = inner_y1 - inner_y0
+  if (do_full or any_row_drawn) and t.view_offset > 0 and t.scrollback.len > 0 and track_h_tot > 0 and inner_x1 > inner_x0
     sb_len = t.scrollback.len.to_i32
     total_lines = sb_len + t.rows
-    thumb_h = (ph * t.rows) / total_lines
+    thumb_h = (track_h_tot * t.rows) / total_lines
     min_thumb = scl.scale_px(20, scale_x120)
     if thumb_h < min_thumb
       thumb_h = min_thumb
     end
-    if thumb_h > ph
-      thumb_h = ph
+    if thumb_h > track_h_tot
+      thumb_h = track_h_tot
     end
     frac_from_top = sb_len - t.view_offset
     if frac_from_top < 0
@@ -329,15 +457,18 @@ def render_pane(
     elsif frac_from_top > sb_len
       frac_from_top = sb_len
     end
-    track_h = ph - thumb_h
-    thumb_y = py
+    track_h = track_h_tot - thumb_h
+    thumb_y = inner_y0
     if track_h > 0
-      thumb_y = py + (frac_from_top * track_h) / sb_len
+      thumb_y = inner_y0 + (frac_from_top * track_h) / sb_len
     end
     sb_w = scl.scale_px(3, scale_x120)
     sb_margin = scl.scale_px(2, scale_x120)
-    sb_x = px + pw - sb_w - sb_margin
-    fnt.fill_rect(pixels, buf_w, buf_h, sb_x, thumb_y, sb_w, thumb_h, cfg.accent)
+    sb_x = inner_x1 - sb_w - sb_margin
+    if sb_x < inner_x0
+      sb_x = inner_x0
+    end
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, sb_x, thumb_y, sb_w, thumb_h, cfg.accent, inner_x0, inner_y0, inner_x1, inner_y1)
     if !do_full
       damage_union(dmg, sb_x, thumb_y, sb_w, thumb_h)
     end
@@ -363,6 +494,9 @@ def draw_pill(
   next_alpha: U32,
   bold: Bool
 ) -> I32
+  if x0 >= buf_w or bar_h <= 0
+    return x0
+  end
   cw = fe.cell_w
   ch = fe.cell_h
   ty = bar_y + (bar_h - ch) / 2
@@ -372,21 +506,24 @@ def draw_pill(
   if icon_cp != 0
     icon_w = cw + icon_gap
   end
-  text_w = text.len.to_i32 * cw
+  text_cols = fnt.utf8_display_cols(text)
+  text_w = text_cols * cw
   seg_w = pad + icon_w + text_w + pad
+  clip_y0 = bar_y
+  clip_y1 = bar_y + bar_h
 
-  fnt.fill_rect(pixels, buf_w, buf_h, x0, bar_y, seg_w, bar_h, pill_bg)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, x0, bar_y, seg_w, bar_h, pill_bg, 0, clip_y0, buf_w, clip_y1)
   cx = x0 + pad
   st: U8 = 0
   if bold
     st = 1
   end
   if icon_cp != 0
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, ty, icon_cp, pill_fg, st)
+    fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, ty, cw, icon_cp, pill_fg, st, 0, clip_y0, buf_w, clip_y1)
     cx += icon_w
   end
   if text.len > 0
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, cx, ty, text.cstr, text.len, pill_fg, st)
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, cx, ty, text.cstr, text.len, pill_fg, st, 0, clip_y0, buf_w, clip_y1)
   end
 
   tri_w = bar_h / 2
@@ -394,8 +531,8 @@ def draw_pill(
   if tri_w < min_tri
     tri_w = min_tri
   end
-  fnt.fill_rect_alpha(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, next_bg, next_alpha)
-  fnt.draw_powerline_tri(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, pill_bg, true)
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, next_bg, next_alpha, 0, clip_y0, buf_w, clip_y1)
+  fnt.draw_powerline_tri_clipped(pixels, buf_w, buf_h, x0 + seg_w, bar_y, tri_w, bar_h, pill_bg, true, 0, clip_y0, buf_w, clip_y1)
   x0 + seg_w + tri_w
 end
 
@@ -411,23 +548,26 @@ def render_tab_bar(
   bar_h: I32,
   scale_x120: I32
 ) -> Void
+  _ = os_id
+  if bar_h <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
   s1 = scl.scale_px(1, scale_x120)
   s2 = scl.scale_px(2, scale_x120)
   s3 = scl.scale_px(3, scale_x120)
   s4 = scl.scale_px(4, scale_x120)
   s6 = scl.scale_px(6, scale_x120)
-  s8 = scl.scale_px(8, scale_x120)
   s10 = scl.scale_px(10, scale_x120)
   s12 = scl.scale_px(12, scale_x120)
-  fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg, bg_alpha)
-  fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_h - s1, buf_w, s1, cfg.border_color)
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg, bg_alpha, 0, 0, buf_w, bar_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, 0, bar_h - s1, buf_w, s1, cfg.border_color, 0, 0, buf_w, bar_h)
 
   cw = fe.cell_w
   ch = fe.cell_h
   ty = (bar_h - ch) / 2
   x = s6
   i: I32 = 0
-  while i < ws.tabs.len.to_i32
+  while i < ws.tabs.len.to_i32 and x < buf_w
     tab = ws.tabs[i.to_usize]
     active = (i == ws.active_tab)
     label = "tab #{i + 1}"
@@ -437,25 +577,27 @@ def render_tab_bar(
         label = "#{i + 1}: #{p.probe.cwd_short}"
       end
     end
-    if label.len > 26
-      label = label.slice(0, 26).to_string
-    end
-    tw = s10 + label.len.to_i32 * cw + s12
+    label = fnt.utf8_truncate_cols(label, 26)
+    tw = s10 + fnt.utf8_display_cols(label) * cw + s12
     tbg = cfg.bar_bg
     tfg = cfg.palette[8]
     if active
       tbg = cfg.bg
       tfg = cfg.fg
     end
-    fnt.fill_rect_alpha(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg, bg_alpha)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg, bg_alpha, 0, 0, buf_w, bar_h)
     if active
-      fnt.fill_rect(pixels, buf_w, buf_h, x, 0, tw, s2, cfg.accent)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, x, 0, tw, s2, cfg.accent, 0, 0, buf_w, bar_h)
     end
     tst: U8 = 0
     if active
       tst = 1
     end
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, x + s10, ty, label.cstr, label.len, tfg, tst)
+    tab_clip_x1 = x + tw
+    if tab_clip_x1 > buf_w
+      tab_clip_x1 = buf_w
+    end
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, x + s10, ty, label.cstr, label.len, tfg, tst, x, 0, tab_clip_x1, bar_h - s1)
     x += tw + s4
     i += 1
   end
@@ -479,7 +621,50 @@ def metric_color_temp(temp_c: I32, cfg: cfgmod.Config) -> U32
   cfg.palette[6] # cyan
 end
 
-# Draw a compact bordered telemetry chip: [icon text] and return its right X.
+# Draw a compact bordered telemetry chip clipped to [clip_x0..clip_x1, clip_y0..clip_y1).
+def draw_widget_chip_clipped(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x0: I32,
+  y0: I32,
+  h: I32,
+  scale_x120: I32,
+  icon_cp: U32,
+  text: String,
+  accent: U32,
+  chip_bg: U32,
+  text_fg: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> I32
+  cw = fe.cell_w
+  ch = fe.cell_h
+  ty = y0 + (h - ch) / 2
+  pad = scl.scale_px(6, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
+  icon_w: I32 = 0
+  if icon_cp != 0
+    icon_w = cw + s4
+  end
+  w = pad + icon_w + fnt.utf8_display_cols(text) * cw + pad
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, x0, y0, w, h, chip_bg, clip_x0, clip_y0, clip_x1, clip_y1)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, x0, y0, s2, h, accent, clip_x0, clip_y0, clip_x1, clip_y1)
+  cx = x0 + pad
+  if icon_cp != 0
+    fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, ty, cw, icon_cp, accent, 0, clip_x0, clip_y0, clip_x1, clip_y1)
+    cx += icon_w
+  end
+  if text.len > 0
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, cx, ty, text.cstr, text.len, text_fg, 0, clip_x0, clip_y0, clip_x1, clip_y1)
+  end
+  x0 + w
+end
+
 def draw_widget_chip(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
@@ -495,33 +680,12 @@ def draw_widget_chip(
   chip_bg: U32,
   text_fg: U32
 ) -> I32
-  cw = fe.cell_w
-  ch = fe.cell_h
-  ty = y0 + (h - ch) / 2
-  pad = scl.scale_px(6, scale_x120)
-  s2 = scl.scale_px(2, scale_x120)
-  s4 = scl.scale_px(4, scale_x120)
-  icon_w: I32 = 0
-  if icon_cp != 0
-    icon_w = cw + s4
-  end
-  w = pad + icon_w + text.len.to_i32 * cw + pad
-  fnt.fill_rect(pixels, buf_w, buf_h, x0, y0, w, h, chip_bg)
-  fnt.fill_rect(pixels, buf_w, buf_h, x0, y0, s2, h, accent)
-  cx = x0 + pad
-  if icon_cp != 0
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, ty, icon_cp, accent, 0)
-    cx += icon_w
-  end
-  if text.len > 0
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, cx, ty, text.cstr, text.len, text_fg, 0)
-  end
-  x0 + w
+  draw_widget_chip_clipped(fe, pixels, buf_w, buf_h, x0, y0, h, scale_x120, icon_cp, text, accent, chip_bg, text_fg, 0, 0, buf_w, buf_h)
 end
 
-# Inline right-aligned live HUD on the exact row where you type.
-# Automatically hides when cursor/text approaches it or in alt-screen apps.
-def render_prompt_widgets(
+# Inline right-aligned live HUD on the active prompt row, strictly clipped to
+# pane interior bounds and unioned into DamageRect.
+def render_prompt_widgets_clipped(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
@@ -529,7 +693,9 @@ def render_prompt_widgets(
   pane: wsmod.Pane,
   cfg: cfgmod.Config,
   tel: telmod.Telemetry,
-  scale_x120: I32
+  scale_x120: I32,
+  multi_pane: Bool,
+  dmg: Ptr[DamageRect]
 ) -> Void
   if cfg.widget_position != cfgmod.widget_right
     return
@@ -542,18 +708,70 @@ def render_prompt_widgets(
     return
   end
 
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  inner_x0 = pane.rect_x
+  inner_y0 = pane.rect_y
+  inner_x1 = pane.rect_x + pane.rect_w
+  inner_y1 = pane.rect_y + pane.rect_h
+  if multi_pane
+    inner_x0 = pane.rect_x + s1
+    inner_y0 = pane.rect_y + s2
+    inner_x1 = pane.rect_x + pane.rect_w - s1
+    inner_y1 = pane.rect_y + pane.rect_h - s1
+  end
+  if inner_x0 < 0
+    inner_x0 = 0
+  end
+  if inner_y0 < 0
+    inner_y0 = 0
+  end
+  if inner_x1 > buf_w
+    inner_x1 = buf_w
+  end
+  if inner_y1 > buf_h
+    inner_y1 = buf_h
+  end
+  if inner_x1 <= inner_x0 or inner_y1 <= inner_y0
+    return
+  end
+
   cw = fe.cell_w
   ch = fe.cell_h
+  if cw < 1
+    cw = 8
+  end
+  if ch < 1
+    ch = 16
+  end
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
   ox = pane.rect_x + pad_x
   oy = pane.rect_y + pad_y
+  if multi_pane
+    if ox < inner_x0
+      ox = inner_x0
+    end
+    if oy < inner_y0
+      oy = inner_y0
+    end
+  end
   cy = oy + t.cur_y * ch
+  row_cy0 = cy
+  if row_cy0 < inner_y0
+    row_cy0 = inner_y0
+  end
+  row_cy1 = cy + ch
+  if row_cy1 > inner_y1
+    row_cy1 = inner_y1
+  end
+  if row_cy1 <= row_cy0
+    return
+  end
 
   # Measure total width needed for enabled widgets
   gap = scl.scale_px(6, scale_x120)
   pad = scl.scale_px(6, scale_x120)
-  s2 = scl.scale_px(2, scale_x120)
   s4 = scl.scale_px(4, scale_x120)
   cpu_txt = "#{tel.cpu_pct}%"
   ram_txt = telmod.format_ram_short(tel.ram_used_mb)
@@ -568,22 +786,22 @@ def render_prompt_widgets(
   total_w: I32 = 0
   chip_count: I32 = 0
   if cfg.widget_cpu
-    total_w += pad + (cw + s4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
+    total_w += pad + (cw + s4) + (spark_cells + fnt.utf8_display_cols(cpu_txt)) * cw + pad
     if spark_cells > 0
       total_w += s4
     end
     chip_count += 1
   end
   if cfg.widget_ram and tel.ram_total_mb > 0
-    total_w += pad + (cw + s4) + ram_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + fnt.utf8_display_cols(ram_txt) * cw + pad
     chip_count += 1
   end
   if cfg.widget_cpu_temp and tel.cpu_temp_c > 0
-    total_w += pad + (cw + s4) + ct_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + fnt.utf8_display_cols(ct_txt) * cw + pad
     chip_count += 1
   end
   if cfg.widget_gpu_temp and tel.gpu_temp_c > 0
-    total_w += pad + (cw + s4) + gt_txt.len.to_i32 * cw + pad
+    total_w += pad + (cw + s4) + fnt.utf8_display_cols(gt_txt) * cw + pad
     chip_count += 1
   end
   if chip_count == 0
@@ -591,7 +809,11 @@ def render_prompt_widgets(
   end
   total_w += (chip_count - 1) * gap
 
-  hud_x = pane.rect_x + pane.rect_w - pad_x - total_w
+  right_edge = pane.rect_x + pane.rect_w - pad_x
+  if right_edge > inner_x1
+    right_edge = inner_x1
+  end
+  hud_x = right_edge - total_w
   # Check collision with cursor and any non-space characters on the active row
   row = termmod.term_visible_row(t, t.cur_y)
   last_used_col = t.cur_x
@@ -607,7 +829,7 @@ def render_prompt_widgets(
     rx -= 1
   end
   safe_min_x = ox + (last_used_col + 3) * cw
-  if hud_x < safe_min_x
+  if hud_x < safe_min_x or hud_x < inner_x0
     return
   end
 
@@ -615,14 +837,14 @@ def render_prompt_widgets(
   chip_bg = cfg.bar_pill_bg
   if cfg.widget_cpu
     acc = metric_color_pct(tel.cpu_pct, cfg)
-    w = pad + (cw + s4) + (spark_cells + cpu_txt.len.to_i32) * cw + pad
+    w = pad + (cw + s4) + (spark_cells + fnt.utf8_display_cols(cpu_txt)) * cw + pad
     if spark_cells > 0
       w += s4
     end
-    fnt.fill_rect(pixels, buf_w, buf_h, x, cy, w, ch, chip_bg)
-    fnt.fill_rect(pixels, buf_w, buf_h, x, cy, s2, ch, acc)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, x, cy, w, ch, chip_bg, inner_x0, row_cy0, inner_x1, row_cy1)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, x, cy, s2, ch, acc, inner_x0, row_cy0, inner_x1, row_cy1)
     cx = x + pad
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, cy, telmod.icon_cpu, acc, 0)
+    fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, cy, cw, telmod.icon_cpu, acc, 0, inner_x0, row_cy0, inner_x1, row_cy1)
     cx += cw + s4
     if spark_cells > 0
       si: I32 = 0
@@ -634,27 +856,50 @@ def render_prompt_widgets(
           sv = tel.cpu_hist[hi.to_usize]
         end
         scp = telmod.spark_cp_for_pct(sv)
-        fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, cx, cy, scp, acc, 0)
+        fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, cy, cw, scp, acc, 0, inner_x0, row_cy0, inner_x1, row_cy1)
         cx += cw
         si += 1
       end
       cx += s4
     end
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, cx, cy, cpu_txt.cstr, cpu_txt.len, cfg.fg, 0)
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, cx, cy, cpu_txt.cstr, cpu_txt.len, cfg.fg, 0, inner_x0, row_cy0, inner_x1, row_cy1)
     x += w + gap
   end
   if cfg.widget_ram and tel.ram_total_mb > 0
     acc = metric_color_pct(tel.ram_pct, cfg)
-    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_ram, ram_txt, acc, chip_bg, cfg.fg) + gap
+    x = draw_widget_chip_clipped(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_ram, ram_txt, acc, chip_bg, cfg.fg, inner_x0, row_cy0, inner_x1, row_cy1) + gap
   end
   if cfg.widget_cpu_temp and tel.cpu_temp_c > 0
     acc = metric_color_temp(tel.cpu_temp_c, cfg)
-    x = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_temp, ct_txt, acc, chip_bg, cfg.fg) + gap
+    x = draw_widget_chip_clipped(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_temp, ct_txt, acc, chip_bg, cfg.fg, inner_x0, row_cy0, inner_x1, row_cy1) + gap
   end
   if cfg.widget_gpu_temp and tel.gpu_temp_c > 0
     acc = metric_color_temp(tel.gpu_temp_c, cfg)
-    _ = draw_widget_chip(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_gpu, gt_txt, acc, chip_bg, cfg.fg)
+    _ = draw_widget_chip_clipped(fe, pixels, buf_w, buf_h, x, cy, ch, scale_x120, telmod.icon_gpu, gt_txt, acc, chip_bg, cfg.fg, inner_x0, row_cy0, inner_x1, row_cy1)
   end
+
+  dmg_x0 = hud_x
+  dmg_x1 = hud_x + total_w
+  if dmg_x1 > inner_x1
+    dmg_x1 = inner_x1
+  end
+  if dmg_x1 > dmg_x0
+    damage_union(dmg, dmg_x0, row_cy0, dmg_x1 - dmg_x0, row_cy1 - row_cy0)
+  end
+end
+
+def render_prompt_widgets(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  pane: wsmod.Pane,
+  cfg: cfgmod.Config,
+  tel: telmod.Telemetry,
+  scale_x120: I32
+) -> Void
+  tmp = damage_empty()
+  render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, pane, cfg, tel, scale_x120, false, &tmp)
 end
 
 def render_status_bar(
@@ -672,6 +917,11 @@ def render_status_bar(
   scale_x120: I32,
   logical_font_px: I32
 ) -> Void
+  if bar_h <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  clip_y0 = bar_y
+  clip_y1 = bar_y + bar_h
   s1 = scl.scale_px(1, scale_x120)
   s3 = scl.scale_px(3, scale_x120)
   s4 = scl.scale_px(4, scale_x120)
@@ -681,11 +931,11 @@ def render_status_bar(
   s14 = scl.scale_px(14, scale_x120)
   s16 = scl.scale_px(16, scale_x120)
 
-  fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, bar_y, buf_w, bar_h, cfg.bar_bg, bg_alpha)
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, 0, bar_y, buf_w, bar_h, cfg.bar_bg, bg_alpha, 0, clip_y0, buf_w, clip_y1)
   if bar_y > 0
-    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y, buf_w, s1, cfg.border_color)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, 0, bar_y, buf_w, s1, cfg.border_color, 0, clip_y0, buf_w, clip_y1)
   else
-    fnt.fill_rect(pixels, buf_w, buf_h, 0, bar_y + bar_h - s1, buf_w, s1, cfg.border_color)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, 0, bar_y + bar_h - s1, buf_w, s1, cfg.border_color, 0, clip_y0, buf_w, clip_y1)
   end
 
   ap_opt = wsmod.ws_active_pane(ws)
@@ -776,15 +1026,15 @@ def render_status_bar(
   end
 
   proc_chip = "#{proc_text}"
-  right_w = (pane_info.len.to_i32 + right_txt.len.to_i32) * cw + s14
-  proc_w = (proc_chip.len.to_i32 + 2) * cw + s16
+  right_w = (fnt.utf8_display_cols(pane_info) + fnt.utf8_display_cols(right_txt)) * cw + s14
+  proc_w = (fnt.utf8_display_cols(proc_chip) + 2) * cw + s16
   rx = buf_w - right_w
   left_of_right = rx
   if rx > x + proc_w + s16
     px0 = rx - proc_w - s8
-    fnt.fill_rect(pixels, buf_w, buf_h, px0, bar_y + s3, proc_w, bar_h - s6, cfg.bar_pill_bg)
-    fnt.draw_glyph_cell(fe, pixels, buf_w, buf_h, px0 + s6, ty, sp.icon_term, cfg.accent, 0)
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, px0 + s6 + cw + s4, ty, proc_chip.cstr, proc_chip.len, cfg.fg, 0)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, px0, bar_y + s3, proc_w, bar_h - s6, cfg.bar_pill_bg, 0, clip_y0, buf_w, clip_y1)
+    fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, px0 + s6, ty, cw, sp.icon_term, cfg.accent, 0, px0, clip_y0, px0 + proc_w, clip_y1)
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, px0 + s6 + cw + s4, ty, proc_chip.cstr, proc_chip.len, cfg.fg, 0, px0, clip_y0, px0 + proc_w, clip_y1)
     left_of_right = px0 - s8
   end
   if cfg.widget_position == cfgmod.widget_bar
@@ -798,16 +1048,16 @@ def render_status_bar(
     if tel.gpu_temp_c > 0
       tel_str = tel_str + "  GPU #{tel.gpu_temp_c}C"
     end
-    tw = tel_str.len.to_i32 * cw + s16
+    tw = fnt.utf8_display_cols(tel_str) * cw + s16
     if left_of_right - tw > x + s12
       tx0 = left_of_right - tw
-      fnt.fill_rect(pixels, buf_w, buf_h, tx0, bar_y + s3, tw, bar_h - s6, cfg.bar_pill_bg)
-      _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, tx0 + s8, ty, tel_str.cstr, tel_str.len, metric_color_pct(tel.cpu_pct, cfg), 0)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, tx0, bar_y + s3, tw, bar_h - s6, cfg.bar_pill_bg, 0, clip_y0, buf_w, clip_y1)
+      _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, tx0 + s8, ty, tel_str.cstr, tel_str.len, metric_color_pct(tel.cpu_pct, cfg), 0, tx0, clip_y0, tx0 + tw, clip_y1)
     end
   end
   if rx > x + s8
     full_r = pane_info + right_txt
-    _ = fnt.draw_utf8_text(fe, pixels, buf_w, buf_h, rx, ty, full_r.cstr, full_r.len, cfg.palette[7], 0)
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, rx, ty, full_r.cstr, full_r.len, cfg.palette[7], 0, rx, clip_y0, buf_w, clip_y1)
   end
 end
 
@@ -829,6 +1079,9 @@ def render_frame_dirty(
   redraw_chrome: Bool
 ) -> DamageRect
   dmg = damage_empty()
+  if buf_w <= 0 or buf_h <= 0
+    return dmg
+  end
   draw_chrome = redraw_chrome or force_full
   if force_full
     fnt.fill_rect_alpha(pixels, buf_w, buf_h, 0, 0, buf_w, buf_h, cfg.bg, bg_alpha)
@@ -839,6 +1092,9 @@ def render_frame_dirty(
   tab_h: I32 = 0
   if ws.tabs.len > 1
     tab_h = fe.cell_h + bar_pad
+    if tab_h > buf_h
+      tab_h = buf_h
+    end
     if draw_chrome
       render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tab_h, scale_x120)
       damage_union(&dmg, 0, 0, buf_w, tab_h)
@@ -851,8 +1107,18 @@ def render_frame_dirty(
     status_h = fe.cell_h + bar_pad
     if cfg.status_bar == cfgmod.bar_top
       status_y = tab_h
+      if status_y + status_h > buf_h
+        status_h = buf_h - status_y
+      end
     else
       status_y = buf_h - status_h
+      if status_y < 0
+        status_y = 0
+        status_h = buf_h
+      end
+    end
+    if status_h < 0
+      status_h = 0
     end
   end
 
@@ -864,7 +1130,7 @@ def render_frame_dirty(
       ap = t.panes[t.active_idx.to_usize]
       drew_cur = render_pane(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, &dmg)
       if drew_cur or force_full
-        render_prompt_widgets(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120)
+        render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120, false, &dmg)
       end
     else
       i: I32 = 0
@@ -873,7 +1139,7 @@ def render_frame_dirty(
         act = (i == t.active_idx)
         drew_cur = render_pane(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, &dmg)
         if act and (drew_cur or force_full)
-          render_prompt_widgets(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120)
+          render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120, multi, &dmg)
         end
         i += 1
       end

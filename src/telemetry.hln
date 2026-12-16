@@ -4,6 +4,7 @@
 # Zero-subprocess live system telemetry (CPU %, rolling sparkline, RAM used,
 # CPU temperature, GPU temperature & utilization) via Linux procfs/sysfs.
 
+import "std/env" as env
 import "std/fs" as fs
 import "std/str" as str
 
@@ -66,7 +67,11 @@ def parse_first_u64(s: String) -> U64?
   end
   acc: U64 = 0
   while i < t.len and t[i] >= 48 and t[i] <= 57
-    acc = acc * 10 + (t[i] - 48).to_u64
+    d = (t[i] - 48).to_u64
+    if acc > (0xFFFFFFFFFFFFFFFF - d) / 10
+      return 0xFFFFFFFFFFFFFFFF
+    end
+    acc = acc * 10 + d
     i += 1
   end
   acc
@@ -111,6 +116,7 @@ def parse_meminfo_text(text: String, out_used_mb: Ptr[U64], out_total_mb: Ptr[U6
   total_kb: U64 = 0
   avail_kb: U64 = 0
   free_kb: U64 = 0
+  has_avail = false
   lines = str.split(text, 10)
   for line in lines
     if str.starts_with(line, "MemTotal:")
@@ -122,6 +128,7 @@ def parse_meminfo_text(text: String, out_used_mb: Ptr[U64], out_total_mb: Ptr[U6
       v = parse_first_u64(line)
       if v != nil
         avail_kb = v
+        has_avail = true
       end
     elsif str.starts_with(line, "MemFree:")
       v = parse_first_u64(line)
@@ -133,7 +140,7 @@ def parse_meminfo_text(text: String, out_used_mb: Ptr[U64], out_total_mb: Ptr[U6
   if total_kb == 0
     return false
   end
-  if avail_kb == 0
+  if !has_avail
     avail_kb = free_kb
   end
   used_kb: U64 = 0
@@ -142,18 +149,39 @@ def parse_meminfo_text(text: String, out_used_mb: Ptr[U64], out_total_mb: Ptr[U6
   end
   out_used_mb.* = used_kb / 1024
   out_total_mb.* = total_kb / 1024
-  out_pct.* = ((used_kb * 100) / total_kb).to_i32
+  pct: I32 = 0
+  if used_kb <= 0xFFFFFFFFFFFFFFFF / 100
+    pct = ((used_kb * 100) / total_kb).to_i32
+  else
+    pct = ((used_kb / 100) * 100 / (total_kb / 100)).to_i32
+  end
+  if pct < 0
+    pct = 0
+  elsif pct > 100
+    pct = 100
+  end
+  out_pct.* = pct
   true
 end
 
 def parse_millideg_c(text: String) -> I32
-  v_opt = parse_first_u64(text)
+  t = str.trim(text)
+  if t.len == 0 or t[0] == 45 # '-' negative / disconnected sensor
+    return -1
+  end
+  v_opt = parse_first_u64(t)
   if v_opt == nil
     return -1
   end
   v: U64 = v_opt
-  if v > 1000
+  if v > 250000
+    return -1
+  end
+  if v >= 1000
     return ((v + 500) / 1000).to_i32
+  end
+  if v > 250
+    return -1
   end
   v.to_i32
 end
@@ -161,7 +189,7 @@ end
 def discover_sensors(tel: Telemetry) -> Void
   tel.sensors_probed = true
   idx: I32 = 0
-  while idx < 24
+  while idx < 32
     base = "/sys/class/hwmon/hwmon#{idx}"
     name_path = "#{base}/name"
     if fs.exists(name_path)
@@ -169,13 +197,18 @@ def discover_sensors(tel: Telemetry) -> Void
       if n_opt != nil
         n = str.to_lower(str.trim(n_opt))
         t1 = "#{base}/temp1_input"
+        t2 = "#{base}/temp2_input"
         if tel.cpu_temp_path.len == 0 and (n == "k10temp" or n == "coretemp" or n == "zenpower" or n == "cpu_thermal" or n == "acpitz")
           if fs.exists(t1)
             tel.cpu_temp_path = t1
+          elsif fs.exists(t2)
+            tel.cpu_temp_path = t2
           end
         elsif tel.gpu_temp_path.len == 0 and (n == "amdgpu" or n == "nouveau" or n == "radeon" or n == "xe" or n == "i915")
           if fs.exists(t1)
             tel.gpu_temp_path = t1
+          elsif fs.exists(t2)
+            tel.gpu_temp_path = t2
           end
         end
       end
@@ -191,7 +224,7 @@ def discover_sensors(tel: Telemetry) -> Void
   end
 
   c: I32 = 0
-  while c < 4
+  while c < 8
     bp = "/sys/class/drm/card#{c}/device/gpu_busy_percent"
     if fs.exists(bp)
       tel.gpu_busy_path = bp
@@ -277,6 +310,8 @@ def telemetry_refresh(tel: Telemetry) -> Void
     ct_opt = fs.read_file(tel.cpu_temp_path)
     if ct_opt != nil
       tel.cpu_temp_c = parse_millideg_c(ct_opt)
+    else
+      tel.cpu_temp_c = -1
     end
   end
 
@@ -285,6 +320,8 @@ def telemetry_refresh(tel: Telemetry) -> Void
     gt_opt = fs.read_file(tel.gpu_temp_path)
     if gt_opt != nil
       tel.gpu_temp_c = parse_millideg_c(gt_opt)
+    else
+      tel.gpu_temp_c = -1
     end
   end
 
@@ -294,8 +331,16 @@ def telemetry_refresh(tel: Telemetry) -> Void
     if gb_opt != nil
       v_opt = parse_first_u64(gb_opt)
       if v_opt != nil
-        tel.gpu_busy_pct = v_opt.to_i32
+        gv = v_opt.to_i32
+        if gv < 0
+          gv = 0
+        elsif gv > 100
+          gv = 100
+        end
+        tel.gpu_busy_pct = gv
       end
+    else
+      tel.gpu_busy_pct = -1
     end
   end
 end
@@ -320,13 +365,32 @@ def spark_cp_for_pct(pct: I32) -> U32
   0x2581 + lvl.to_u32
 end
 
+def telemetry_runtime_dir() -> String
+  xdg = env.get("XDG_RUNTIME_DIR") ?? ""
+  if xdg.len > 0 and fs.is_dir(xdg)
+    return xdg
+  end
+  "/tmp"
+end
+
 def telemetry_env_path() -> String
   uid = tel_getuid()
-  "/tmp/shade-tel-#{uid}.env"
+  dir = telemetry_runtime_dir()
+  "#{dir}/shade-tel-#{uid}.env"
 end
 
 def telemetry_write_env(tel: Telemetry) -> Void
   ram_s = format_ram_short(tel.ram_used_mb)
   body = "SHADE_CPU=#{tel.cpu_pct}\nSHADE_RAM='#{ram_s}'\nSHADE_RAMP=#{tel.ram_pct}\nSHADE_CT=#{tel.cpu_temp_c}\nSHADE_GT=#{tel.gpu_temp_c}\n"
-  _ = fs.write_file(telemetry_env_path(), body)
+  dst = telemetry_env_path()
+  tmp = "#{dst}.tmp"
+  if fs.write_file(tmp, body)
+    _ = fs.chmod(tmp, 384) # 0600 owner-only
+    if !fs.rename(tmp, dst)
+      _ = fs.write_file(dst, body)
+      _ = fs.remove(tmp)
+    end
+  else
+    _ = fs.write_file(dst, body)
+  end
 end

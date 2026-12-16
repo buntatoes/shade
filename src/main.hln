@@ -78,19 +78,206 @@ def apply_logical_font_size(
   fnt.sf_apply_pixel_size(fe, phys_px)
 end
 
-def pty_write_esc(p: ptymod.Pty, suffix: String) -> Void
+class PtyPendingWrite
+  pane_id: I32
+  data: Array[U8]
+  offset: Usize
+
+  def initialize(pane_id: I32)
+    @pane_id = pane_id
+    @data = Array[U8].new()
+    @offset = 0
+  end
+end
+
+class PtyWriteQueue
+  entries: Array[PtyPendingWrite]
+
+  def initialize()
+    @entries = Array[PtyPendingWrite].new()
+  end
+end
+
+def pty_find_queue(wq: PtyWriteQueue, pane_id: I32) -> PtyPendingWrite?
+  i: Usize = 0
+  while i < wq.entries.len
+    if wq.entries[i].pane_id == pane_id
+      return wq.entries[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def pty_pane_has_queued(wq: PtyWriteQueue, pane_id: I32) -> Bool
+  e_opt = pty_find_queue(wq, pane_id)
+  if e_opt == nil
+    return false
+  end
+  e: PtyPendingWrite = e_opt
+  e.offset < e.data.len
+end
+
+def pty_enqueue_bytes(wq: PtyWriteQueue, pane: wsmod.Pane, data: Ptr[U8], len: Usize) -> Void
+  if len == 0 or !pane.pty.alive or pane.pty.master_fd < 0
+    return
+  end
+  start: Usize = 0
+  existing_opt = pty_find_queue(wq, pane.id)
+  if existing_opt == nil
+    nw = ptymod.pty_write_nonblock(pane.pty, data, len)
+    if nw < 0
+      return
+    end
+    if nw >= len.to_isize
+      return
+    end
+    if nw > 0
+      start = nw.to_usize
+    end
+    entry = PtyPendingWrite.new(pane.id)
+    i = start
+    while i < len
+      entry.data.push(data[i])
+      i += 1
+    end
+    wq.entries.push(entry)
+    return
+  end
+  existing: PtyPendingWrite = existing_opt
+  i: Usize = 0
+  while i < len
+    existing.data.push(data[i])
+    i += 1
+  end
+end
+
+def pty_enqueue_str(wq: PtyWriteQueue, pane: wsmod.Pane, s: String) -> Void
+  if s.len == 0
+    return
+  end
+  pty_enqueue_bytes(wq, pane, s.cstr, s.len)
+end
+
+def pty_enqueue_esc(wq: PtyWriteQueue, pane: wsmod.Pane, suffix: String) -> Void
   eb: U8 = 27
-  _ = ptymod.pty_write_bytes(p, &eb, 1)
-  _ = ptymod.pty_write_str(p, suffix)
+  pty_enqueue_bytes(wq, pane, &eb, 1)
+  pty_enqueue_str(wq, pane, suffix)
+end
+
+def ws_find_pane_by_id(ws: wsmod.Workspace, pane_id: I32) -> wsmod.Pane?
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      if t.panes[pi].id == pane_id
+        return t.panes[pi]
+      end
+      pi += 1
+    end
+    ti += 1
+  end
+  nil
+end
+
+def pty_flush_queues(wq: PtyWriteQueue, ws: wsmod.Workspace) -> Bool
+  if wq.entries.len == 0
+    return false
+  end
+  any_progressed = false
+  kept = Array[PtyPendingWrite].new()
+  ei: Usize = 0
+  while ei < wq.entries.len
+    e = wq.entries[ei]
+    p_opt = ws_find_pane_by_id(ws, e.pane_id)
+    if p_opt != nil
+      p: wsmod.Pane = p_opt
+      if p.pty.alive and p.pty.master_fd >= 0
+        writes: I32 = 0
+        hard_err = false
+        while e.offset < e.data.len and writes < 16
+          rem = e.data.len - e.offset
+          chunk_len = rem
+          if chunk_len > 4096
+            chunk_len = 4096
+          end
+          tmp = StaticArray[U8, 4096].zero()
+          ci: Usize = 0
+          while ci < chunk_len
+            tmp[ci] = e.data[e.offset + ci]
+            ci += 1
+          end
+          nw = ptymod.pty_write_nonblock(p.pty, &tmp[0], chunk_len)
+          if nw > 0
+            e.offset = e.offset + nw.to_usize
+            any_progressed = true
+            writes += 1
+          elsif nw < 0
+            hard_err = true
+            break
+          else
+            break
+          end
+        end
+        if !hard_err and e.offset < e.data.len
+          kept.push(e)
+        end
+      end
+    end
+    ei += 1
+  end
+  wq.entries = kept
+  any_progressed
+end
+
+def apply_scrollback_limit_all(ws: wsmod.Workspace, new_limit: I32) -> Void
+  lim = new_limit
+  if lim < 0
+    lim = 0
+  end
+  ws.scrollback_limit = lim
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      term = t.panes[pi].term
+      term.scrollback_limit = lim
+      if term.scrollback.len.to_i32 > lim
+        drop = term.scrollback.len.to_i32 - lim
+        kept = Array[Array[termmod.Cell]].new()
+        si: Usize = drop.to_usize
+        while si < term.scrollback.len
+          kept.push(term.scrollback[si])
+          si += 1
+        end
+        term.scrollback = kept
+      end
+      if term.view_offset > term.scrollback.len.to_i32
+        clamped = term.view_offset - term.scrollback.len.to_i32
+        term.view_offset = term.scrollback.len.to_i32
+        if term.sel_active or term.sel_dragging
+          term.sel_start_y -= clamped
+          term.sel_end_y -= clamped
+        end
+      end
+      termmod.term_mark_all_dirty(term)
+      pi += 1
+    end
+    ti += 1
+  end
 end
 
 def handle_wheel_scroll(
   pane: wsmod.Pane,
+  wq: PtyWriteQueue,
   cfg: cfgmod.Config,
   fe: Ptr[fnt.TermFont],
   inp: disp.DispInput,
   scale_x120: I32
 ) -> Bool
+  in_pane = disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, pane.rect_x, pane.rect_y, pane.rect_w, pane.rect_h)
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
   raw_cx = scl.scale_pixel_to_cell(inp.mouse_x, pane.rect_x + pad_x, fe.cell_w)
@@ -100,6 +287,9 @@ def handle_wheel_scroll(
 
   # Mode 1: Application mouse reporting (?1000h/?1002h/?1003h) unless Shift bypasses it
   if pane.term.mouse_reporting and !inp.shift_down
+    if !in_pane
+      return false
+    end
     notches = scl.scroll_accum_feed(&pane.mouse_wheel_accum, inp.scroll_v120_y, scl.wheel_notch_v120, inp.scroll_stop_y)
     if notches == 0
       return false
@@ -116,10 +306,14 @@ def handle_wheel_scroll(
     seq = termmod.term_encode_mouse_event(pane.term, btn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
     i: I32 = 0
     while i < cnt
-      _ = ptymod.pty_write_str(pane.pty, seq)
+      pty_enqueue_str(wq, pane, seq)
       i += 1
     end
     return true
+  end
+
+  if !in_pane
+    return false
   end
 
   unit = scl.scroll_lines_unit_v120(cfg.scroll_lines)
@@ -144,7 +338,7 @@ def handle_wheel_scroll(
     seq = termmod.term_encode_alt_scroll(pane.term, up)
     i: I32 = 0
     while i < cnt
-      _ = ptymod.pty_write_str(pane.pty, seq)
+      pty_enqueue_str(wq, pane, seq)
       i += 1
     end
     return true
@@ -180,6 +374,7 @@ end
 def handle_input(
   w: Ptr[disp.DispWindow],
   ws: wsmod.Workspace,
+  wq: PtyWriteQueue,
   cfg: cfgmod.Config,
   os_id: sp.OsIdentity,
   fe: Ptr[fnt.TermFont],
@@ -189,14 +384,15 @@ def handle_input(
   buf_h: I32,
   scale_x120: I32,
   full_mask: Ptr[U8],
-  chrome_mask: Ptr[U8]
+  chrome_mask: Ptr[U8],
+  mouse_rep_mask: Ptr[U8]
 ) -> Bool
   need_relayout = false
   had_activity = false
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
 
-  # Fullscreen toggle (F11)
+  # Fullscreen toggle (plain F11 without modifiers)
   if inp.f11_pressed
     disp.disp_set_fullscreen(w, !disp.disp_is_fullscreen(w))
     full_mask.* = 3
@@ -206,6 +402,12 @@ def handle_input(
 
   # Ctrl+Shift shortcuts
   if inp.ctrl_down and inp.shift_down
+    if inp.key_tab and ws.tabs.len > 1
+      ws.active_tab = (ws.active_tab + ws.tabs.len.to_i32 - 1) % ws.tabs.len.to_i32
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    end
     ck = inp.ctrl_key
     if ck == 84 or ck == 116 # Ctrl+Shift+T: new tab
       cwd = ""
@@ -272,13 +474,8 @@ def handle_input(
         ap: wsmod.Pane = ap_opt
         clip = disp.disp_get_clipboard(w)
         if clip.len > 0
-          if ap.term.bracketed_paste
-            pty_write_esc(ap.pty, "[200~")
-            _ = ptymod.pty_write_str(ap.pty, clip)
-            pty_write_esc(ap.pty, "[201~")
-          else
-            _ = ptymod.pty_write_str(ap.pty, clip)
-          end
+          payload = disp.disp_build_bracketed_paste(clip, ap.term.bracketed_paste)
+          pty_enqueue_str(wq, ap, payload)
           if ap.term.view_offset > 0
             ap.term.view_offset = 0
             termmod.term_mark_all_dirty(ap.term)
@@ -289,6 +486,16 @@ def handle_input(
       return true
     elsif ck == 44 or ck == 60 # Ctrl+Shift+,: reload config & theme
       reloaded = cfgmod.load_config(cfg.config_path)
+      old_family = cfg.font_family
+      cfg.theme_name = reloaded.theme_name
+      cfg.font_family = reloaded.font_family
+      cfg.font_size = reloaded.font_size
+      cfg.padding_x = reloaded.padding_x
+      cfg.padding_y = reloaded.padding_y
+      cfg.scrollback_limit = reloaded.scrollback_limit
+      cfg.shell_integration = reloaded.shell_integration
+      cfg.shell = reloaded.shell
+      ws.shell_cmd = reloaded.shell
       cfg.bg = reloaded.bg
       cfg.fg = reloaded.fg
       cfg.accent = reloaded.accent
@@ -312,6 +519,20 @@ def handle_input(
       cfg.widget_cpu_temp = reloaded.widget_cpu_temp
       cfg.widget_gpu_temp = reloaded.widget_gpu_temp
       cfg.widget_sparkline = reloaded.widget_sparkline
+      if cfg.font_family != old_family
+        fnt.term_font_close(fe)
+        logical_font_px.* = cfg.font_size
+        if logical_font_px.* < 8
+          logical_font_px.* = 8
+        elsif logical_font_px.* > 40
+          logical_font_px.* = 40
+        end
+        _ = fnt.term_font_init(fe, cfg.font_family, scl.scale_px(logical_font_px.*, scale_x120))
+      else
+        apply_logical_font_size(fe, logical_font_px, cfg.font_size, scale_x120)
+      end
+      apply_scrollback_limit_all(ws, cfg.scrollback_limit)
+      wsmod.ws_sync_term_colors(ws)
       if cfg.shell_integration and cfg.widget_position == cfgmod.widget_inline
         _ = shp.write_bash_init(os_id, cfg)
         _ = shp.write_zsh_zdotdir(os_id, cfg)
@@ -401,8 +622,8 @@ def handle_input(
     end
   end
 
-  # Alt+1..9 tab switching
-  if inp.alt_down and !inp.ctrl_down and inp.key_char_count > 0
+  # Alt+1..9 tab switching only when multiple tabs exist (single-tab forwards Alt+1..9)
+  if ws.tabs.len > 1 and inp.alt_down and !inp.ctrl_down and inp.key_char_count > 0
     ch0 = inp.key_chars[0]
     if ch0 >= 49 and ch0 <= 57
       idx = (ch0 - 49).to_i32
@@ -420,6 +641,16 @@ def handle_input(
     return false
   end
   ap: wsmod.Pane = ap_opt
+
+  # Focus reporting (?1004h)
+  if ap.term.focus_reporting
+    if inp.focus_in
+      pty_enqueue_esc(wq, ap, "[I")
+    end
+    if inp.focus_out
+      pty_enqueue_esc(wq, ap, "[O")
+    end
+  end
 
   # Keyboard scrollback: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End
   if inp.shift_down and !inp.ctrl_down and !inp.alt_down and !ap.term.in_alt_screen
@@ -457,7 +688,7 @@ def handle_input(
     if hp_opt != nil
       target = hp_opt
     end
-    if handle_wheel_scroll(target, cfg, fe, inp, scale_x120)
+    if handle_wheel_scroll(target, wq, cfg, fe, inp, scale_x120)
       chrome_mask.* = 3
       had_activity = true
     end
@@ -472,8 +703,10 @@ def handle_input(
         pi: I32 = 0
         while pi < at.panes.len.to_i32
           p = at.panes[pi.to_usize]
-          if inp.mouse_x >= p.rect_x and inp.mouse_x < p.rect_x + p.rect_w and inp.mouse_y >= p.rect_y and inp.mouse_y < p.rect_y + p.rect_h
+          if disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, p.rect_x, p.rect_y, p.rect_w, p.rect_h)
             if at.active_idx != pi
+              ap.term.sel_dragging = false
+              mouse_rep_mask.* = 0
               at.active_idx = pi
               full_mask.* = 3
               chrome_mask.* = 3
@@ -489,59 +722,70 @@ def handle_input(
   end
 
   # Mouse button / drag handling: forward to PTY if mouse_reporting active (unless Shift held)
+  in_pane = disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, ap.rect_x, ap.rect_y, ap.rect_w, ap.rect_h)
   if ap.term.mouse_reporting and !inp.shift_down
     raw_cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
     raw_cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
     mcx = scl.scale_clamp_cell(raw_cx, ap.term.cols)
     mcy = scl.scale_clamp_cell(raw_cy, ap.term.rows)
-    if inp.mouse_pressed
+    if inp.mouse_pressed and in_pane
       seq = termmod.term_encode_mouse_event(ap.term, 0, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      pty_enqueue_str(wq, ap, seq)
       ap.last_mouse_cell_x = mcx
       ap.last_mouse_cell_y = mcy
-    elsif inp.mouse_released
+      mouse_rep_mask.* = mouse_rep_mask.* | 1
+    end
+    if inp.mouse_released and (mouse_rep_mask.* & 1) != 0
       seq = termmod.term_encode_mouse_event(ap.term, 0, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      pty_enqueue_str(wq, ap, seq)
+      mouse_rep_mask.* = mouse_rep_mask.* & (255 - 1)
     end
-    if inp.middle_pressed
+    if inp.middle_pressed and in_pane
       seq = termmod.term_encode_mouse_event(ap.term, 1, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      pty_enqueue_str(wq, ap, seq)
       ap.last_mouse_cell_x = mcx
       ap.last_mouse_cell_y = mcy
-    elsif inp.middle_released
+      mouse_rep_mask.* = mouse_rep_mask.* | 2
+    end
+    if inp.middle_released and (mouse_rep_mask.* & 2) != 0
       seq = termmod.term_encode_mouse_event(ap.term, 1, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      pty_enqueue_str(wq, ap, seq)
+      mouse_rep_mask.* = mouse_rep_mask.* & (255 - 2)
     end
-    if inp.right_pressed
+    if inp.right_pressed and in_pane
       seq = termmod.term_encode_mouse_event(ap.term, 2, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      pty_enqueue_str(wq, ap, seq)
       ap.last_mouse_cell_x = mcx
       ap.last_mouse_cell_y = mcy
-    elsif inp.right_released
-      seq = termmod.term_encode_mouse_event(ap.term, 2, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
-      _ = ptymod.pty_write_str(ap.pty, seq)
+      mouse_rep_mask.* = mouse_rep_mask.* | 4
     end
-    if ap.term.mouse_motion and inp.mouse_moved and (inp.mouse_down or inp.middle_down or inp.right_down)
+    if inp.right_released and (mouse_rep_mask.* & 4) != 0
+      seq = termmod.term_encode_mouse_event(ap.term, 2, mcx, mcy, false, inp.shift_down, inp.alt_down, inp.ctrl_down)
+      pty_enqueue_str(wq, ap, seq)
+      mouse_rep_mask.* = mouse_rep_mask.* & (255 - 4)
+    end
+    if ap.term.mouse_motion and inp.mouse_moved and ((mouse_rep_mask.* & 7) != 0) and (inp.mouse_down or inp.middle_down or inp.right_down)
       if mcx != ap.last_mouse_cell_x or mcy != ap.last_mouse_cell_y
         mbtn: I32 = 32
-        if inp.middle_down
+        if inp.middle_down and (mouse_rep_mask.* & 2) != 0
           mbtn = 33
-        elsif inp.right_down
+        elsif inp.right_down and (mouse_rep_mask.* & 4) != 0
           mbtn = 34
         end
         seq = termmod.term_encode_mouse_event(ap.term, mbtn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
-        _ = ptymod.pty_write_str(ap.pty, seq)
+        pty_enqueue_str(wq, ap, seq)
         ap.last_mouse_cell_x = mcx
         ap.last_mouse_cell_y = mcy
       end
     end
   else
-    # Local text selection in physical pixel coordinates
+    mouse_rep_mask.* = 0
+    # Local text selection in physical pixel coordinates (evaluate press, drag, release independently)
     if inp.mouse_pressed
       was_sel = ap.term.sel_active
       cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
       cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
-      if cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
+      if in_pane and cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
         ap.term.sel_start_x = cx
         ap.term.sel_start_y = cy
         ap.term.sel_end_x = cx
@@ -558,7 +802,8 @@ def handle_input(
         termmod.term_mark_all_dirty(ap.term)
         had_activity = true
       end
-    elsif inp.mouse_down and ap.term.sel_dragging
+    end
+    if inp.mouse_down and ap.term.sel_dragging and !inp.mouse_pressed
       cx = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w), ap.term.cols)
       cy = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h), ap.term.rows)
       if cx != ap.term.sel_end_x or cy != ap.term.sel_end_y
@@ -568,159 +813,137 @@ def handle_input(
         termmod.term_mark_all_dirty(ap.term)
         had_activity = true
       end
-    elsif inp.mouse_released and ap.term.sel_dragging
+    end
+    if inp.mouse_released and ap.term.sel_dragging
+      ap.term.sel_dragging = false
+    elsif ap.term.sel_dragging and !inp.mouse_down and !inp.mouse_pressed
       ap.term.sel_dragging = false
     end
   end
 
   # Forward keyboard input to active pane's PTY
   sent_key = false
+  mod_param = disp.disp_xterm_mod_param(inp.shift_down, inp.alt_down, inp.ctrl_down)
   if inp.ctrl_down and inp.ctrl_key != 0
-    ck = inp.ctrl_key
     code: U8 = 0
-    send_nul = false
-    if ck >= 97 and ck <= 122
-      code = (ck - 96).to_u8
-    elsif ck >= 65 and ck <= 90
-      code = (ck - 64).to_u8
-    elsif ck == 91 # Ctrl+[
-      code = 27
-    elsif ck == 92 # Ctrl+\
-      code = 28
-    elsif ck == 93 # Ctrl+]
-      code = 29
-    elsif ck == 94 or ck == 54 # Ctrl+^ / Ctrl+6
-      code = 30
-    elsif ck == 95 or ck == 47 # Ctrl+_ / Ctrl+/
-      code = 31
-    elsif ck == 32 or ck == 50 or ck == 64 # Ctrl+Space / Ctrl+@
-      send_nul = true
-    end
-    if send_nul
-      nul: U8 = 0
-      _ = ptymod.pty_write_bytes(ap.pty, &nul, 1)
-      sent_key = true
-    elsif code != 0
-      _ = ptymod.pty_write_bytes(ap.pty, &code, 1)
+    if disp.disp_encode_ctrl_byte(inp.ctrl_key, &code)
+      if inp.alt_down
+        esc_b: U8 = 27
+        pty_enqueue_bytes(wq, ap, &esc_b, 1)
+      end
+      pty_enqueue_bytes(wq, ap, &code, 1)
       sent_key = true
     end
   elsif inp.text_len > 0
     if inp.alt_down
       esc_b: U8 = 27
-      _ = ptymod.pty_write_bytes(ap.pty, &esc_b, 1)
+      pty_enqueue_bytes(wq, ap, &esc_b, 1)
     end
     tbuf = inp.text_utf8
-    _ = ptymod.pty_write_bytes(ap.pty, &tbuf[0], inp.text_len)
+    pty_enqueue_bytes(wq, ap, &tbuf[0], inp.text_len)
     sent_key = true
   elsif inp.key_char_count > 0
     if inp.alt_down
       esc_b: U8 = 27
-      _ = ptymod.pty_write_bytes(ap.pty, &esc_b, 1)
+      pty_enqueue_bytes(wq, ap, &esc_b, 1)
     end
     kbuf = inp.key_chars
-    _ = ptymod.pty_write_bytes(ap.pty, &kbuf[0], inp.key_char_count)
+    pty_enqueue_bytes(wq, ap, &kbuf[0], inp.key_char_count)
     sent_key = true
   end
 
   if inp.key_enter
+    if inp.alt_down
+      esc_b: U8 = 27
+      pty_enqueue_bytes(wq, ap, &esc_b, 1)
+    end
     cr: U8 = 13
-    _ = ptymod.pty_write_bytes(ap.pty, &cr, 1)
+    pty_enqueue_bytes(wq, ap, &cr, 1)
     sent_key = true
   end
   if inp.key_backspace
-    bs: U8 = 127
-    _ = ptymod.pty_write_bytes(ap.pty, &bs, 1)
+    if inp.alt_down
+      esc_b: U8 = 27
+      pty_enqueue_bytes(wq, ap, &esc_b, 1)
+      bs_del: U8 = 127
+      pty_enqueue_bytes(wq, ap, &bs_del, 1)
+    elsif inp.ctrl_down
+      bs_h: U8 = 8
+      pty_enqueue_bytes(wq, ap, &bs_h, 1)
+    else
+      bs: U8 = 127
+      pty_enqueue_bytes(wq, ap, &bs, 1)
+    end
     sent_key = true
   end
   if inp.key_delete
-    pty_write_esc(ap.pty, "[3~")
+    pty_enqueue_str(wq, ap, disp.disp_encode_tilde_key(3, mod_param))
     sent_key = true
   end
   if inp.key_insert
-    pty_write_esc(ap.pty, "[2~")
+    pty_enqueue_str(wq, ap, disp.disp_encode_tilde_key(2, mod_param))
     sent_key = true
   end
   if inp.key_page_up
-    if inp.shift_down
-      pty_write_esc(ap.pty, "[5;2~")
-    else
-      pty_write_esc(ap.pty, "[5~")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_tilde_key(5, mod_param))
     sent_key = true
   end
   if inp.key_page_down
-    if inp.shift_down
-      pty_write_esc(ap.pty, "[6;2~")
-    else
-      pty_write_esc(ap.pty, "[6~")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_tilde_key(6, mod_param))
     sent_key = true
   end
   if inp.key_tab
     if inp.shift_down
-      pty_write_esc(ap.pty, "[Z")
+      pty_enqueue_esc(wq, ap, "[Z")
     else
+      if inp.alt_down
+        esc_b: U8 = 27
+        pty_enqueue_bytes(wq, ap, &esc_b, 1)
+      end
       tb: U8 = 9
-      _ = ptymod.pty_write_bytes(ap.pty, &tb, 1)
+      pty_enqueue_bytes(wq, ap, &tb, 1)
     end
     sent_key = true
   end
   if inp.key_escape
+    if inp.alt_down
+      esc_b: U8 = 27
+      pty_enqueue_bytes(wq, ap, &esc_b, 1)
+    end
     eb: U8 = 27
-    _ = ptymod.pty_write_bytes(ap.pty, &eb, 1)
+    pty_enqueue_bytes(wq, ap, &eb, 1)
     sent_key = true
   end
   if inp.key_up
-    if ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OA")
-    else
-      pty_write_esc(ap.pty, "[A")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(65, ap.term.app_cursor_keys, mod_param))
     sent_key = true
   end
   if inp.key_down
-    if ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OB")
-    else
-      pty_write_esc(ap.pty, "[B")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(66, ap.term.app_cursor_keys, mod_param))
     sent_key = true
   end
   if inp.key_right
-    if ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OC")
-    else
-      pty_write_esc(ap.pty, "[C")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(67, ap.term.app_cursor_keys, mod_param))
     sent_key = true
   end
   if inp.key_left
-    if ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OD")
-    else
-      pty_write_esc(ap.pty, "[D")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(68, ap.term.app_cursor_keys, mod_param))
     sent_key = true
   end
   if inp.key_home
-    if inp.shift_down
-      pty_write_esc(ap.pty, "[1;2H")
-    elsif ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OH")
-    else
-      pty_write_esc(ap.pty, "[H")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(72, ap.term.app_cursor_keys, mod_param))
     sent_key = true
   end
   if inp.key_end
-    if inp.shift_down
-      pty_write_esc(ap.pty, "[1;2F")
-    elsif ap.term.app_cursor_keys
-      pty_write_esc(ap.pty, "OF")
-    else
-      pty_write_esc(ap.pty, "[F")
-    end
+    pty_enqueue_str(wq, ap, disp.disp_encode_csi_key(70, ap.term.app_cursor_keys, mod_param))
     sent_key = true
+  end
+  if inp.key_fn >= 1 and inp.key_fn <= 12
+    fseq = disp.disp_encode_fn_key(inp.key_fn, mod_param)
+    if fseq.len > 0
+      pty_enqueue_str(wq, ap, fseq)
+      sent_key = true
+    end
   end
 
   if sent_key
@@ -943,116 +1166,257 @@ def main() -> I32
   last_title = init_title
   full_mask: U8 = 3
   chrome_mask: U8 = 3
+  mouse_rep_mask: U8 = 0
+  wq = PtyWriteQueue.new()
+  need_present = true
   last_blink_ms = time.now_ms()
   last_probe_ms = time.now_ms()
   last_tel_ms = time.now_ms()
+  sync_hold_since_ms: I64 = 0
   blink_on = true
 
   while !disp.disp_is_closed(&w)
+    now_pre = time.now_ms()
+    wait_ms: I32 = 1000
+    rem_probe = 350 - (now_pre - last_probe_ms)
+    if rem_probe < wait_ms.to_i64
+      wait_ms = rem_probe.to_i32
+    end
+    rem_tel = 1000 - (now_pre - last_tel_ms)
+    if rem_tel < wait_ms.to_i64
+      wait_ms = rem_tel.to_i32
+    end
+    if cfg.cursor_blink
+      rem_blink = 530 - (now_pre - last_blink_ms)
+      if rem_blink < wait_ms.to_i64
+        wait_ms = rem_blink.to_i32
+      end
+    end
+    rem_rep = disp.disp_next_repeat_ms(&w, now_pre)
+    if rem_rep >= 0 and rem_rep < wait_ms.to_i64
+      wait_ms = rem_rep.to_i32
+    end
+    if sync_hold_since_ms > 0
+      rem_sync = 200 - (now_pre - sync_hold_since_ms)
+      if rem_sync < wait_ms.to_i64
+        wait_ms = rem_sync.to_i32
+      end
+    end
+    if disp.disp_has_pending_events(&w) or (need_present and disp.disp_has_free_buffer(&w) and sync_hold_since_ms == 0)
+      wait_ms = 0
+    end
+    if wait_ms < 0
+      wait_ms = 0
+    end
+
+    dfd = disp.disp_fd(&w)
+    hup_without_in = false
+    if dfd >= 0
+      pfds = StaticArray[disp.DispPollfd, 65].zero()
+      nfds: Usize = 0
+      pfds[0] = disp.DispPollfd.new(dfd, disp.disp_pollin, 0)
+      nfds = 1
+      ti_p: Usize = 0
+      while ti_p < ws.tabs.len and nfds < 65
+        tab_p = ws.tabs[ti_p]
+        pi_p: Usize = 0
+        while pi_p < tab_p.panes.len and nfds < 65
+          pane_p = tab_p.panes[pi_p]
+          if pane_p.pty.alive and pane_p.pty.master_fd >= 0
+            ev_mask: I16 = disp.disp_pollin
+            if pty_pane_has_queued(wq, pane_p.id)
+              ev_mask = ev_mask | disp.disp_pollout
+            end
+            pfds[nfds] = disp.DispPollfd.new(pane_p.pty.master_fd, ev_mask, 0)
+            nfds += 1
+          end
+          pi_p += 1
+        end
+        ti_p += 1
+      end
+      pr = disp.disp_poll_fds(&pfds[0], nfds, wait_ms)
+      if pr > 0
+        fi: Usize = 1
+        while fi < nfds
+          rev = pfds[fi].revents
+          if (rev & 0x0018) != 0 and (rev & disp.disp_pollin) == 0
+            hup_without_in = true
+          end
+          fi += 1
+        end
+      end
+    end
+
     disp.disp_begin_frame_input(&w)
-    _ = disp.disp_pump_events(&w, 8, time.now_ms())
+    pump_wait: I32 = 0
+    if dfd < 0
+      pump_wait = wait_ms
+      if pump_wait > 16
+        pump_wait = 16
+      end
+    end
+    _ = disp.disp_pump_events(&w, pump_wait, time.now_ms())
     if disp.disp_is_closed(&w)
       break
     end
 
     pb = disp.disp_pixel_buffer(&w)
-    px_opt = pb.pixels
-    if px_opt != nil and pb.width > 0 and pb.height > 0
-      px_ptr: Ptr[U32] = px_opt
-      pb_scale = scl.scale_clamp_x120(pb.scale_x120)
-      if pb.buf_gen != last_buf_gen
-        last_buf_gen = pb.buf_gen
-        full_mask = 3
-        chrome_mask = 3
-      end
+    cur_w = pb.width
+    cur_h = pb.height
+    if cur_w <= 0
+      cur_w = last_w
+    end
+    if cur_h <= 0
+      cur_h = last_h
+    end
+    pb_scale = scl.scale_clamp_x120(pb.scale_x120)
+
+    if pb.buf_gen != last_buf_gen
+      last_buf_gen = pb.buf_gen
+      full_mask = 3
+      chrome_mask = 3
+      need_present = true
+    end
+    if cur_w > 0 and cur_h > 0
       if pb_scale != last_scale
         last_scale = pb_scale
         fnt.sf_apply_pixel_size(&fe, scl.scale_px(logical_font_px, pb_scale))
-        last_w = pb.width
-        last_h = pb.height
-        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
+        last_w = cur_w
+        last_h = cur_h
+        relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
         full_mask = 3
         chrome_mask = 3
-      elsif pb.width != last_w or pb.height != last_h
-        last_w = pb.width
-        last_h = pb.height
-        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
+        need_present = true
+      elsif cur_w != last_w or cur_h != last_h
+        last_w = cur_w
+        last_h = cur_h
+        relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
         full_mask = 3
         chrome_mask = 3
+        need_present = true
       end
-      if disp.disp_surface_invalid(&w)
-        full_mask = 3
+    end
+    if disp.disp_surface_invalid(&w)
+      full_mask = 3
+      chrome_mask = 3
+      need_present = true
+    end
+
+    inp = disp.disp_input(&w)
+    if handle_input(&w, ws, wq, cfg, os_id, &fe, &logical_font_px, inp, cur_w, cur_h, pb_scale, &full_mask, &chrome_mask, &mouse_rep_mask)
+      if !blink_on
+        blink_on = true
+        ap_b = wsmod.ws_active_pane(ws)
+        if ap_b != nil
+          termmod.term_mark_row_dirty(ap_b.term, ap_b.term.cur_y)
+        end
+      end
+      last_blink_ms = time.now_ms()
+      need_present = true
+    end
+    if ws.tabs.len == 0
+      break
+    end
+
+    _ = pty_flush_queues(wq, ws)
+
+    io_got = wsmod.ws_poll_io(ws)
+    if io_got
+      ap_io = wsmod.ws_active_pane(ws)
+      if ap_io != nil and ap_io.term.view_offset > 0
         chrome_mask = 3
       end
+      need_present = true
+    end
 
-      inp = disp.disp_input(&w)
-      if handle_input(&w, ws, cfg, os_id, &fe, &logical_font_px, inp, pb.width, pb.height, pb_scale, &full_mask, &chrome_mask)
-        if !blink_on
-          blink_on = true
-          ap_b = wsmod.ws_active_pane(ws)
-          if ap_b != nil
-            termmod.term_mark_row_dirty(ap_b.term, ap_b.term.cur_y)
-          end
-        end
-        last_blink_ms = time.now_ms()
+    ap_title_opt = wsmod.ws_active_pane(ws)
+    if ap_title_opt != nil
+      ap_t: wsmod.Pane = ap_title_opt
+      if ap_t.term.title.len > 0 and ap_t.term.title != last_title
+        last_title = ap_t.term.title
+        disp.disp_set_title(&w, last_title)
       end
-
-      if wsmod.ws_poll_io(ws)
-        ap_io = wsmod.ws_active_pane(ws)
-        if ap_io != nil and ap_io.term.view_offset > 0
-          chrome_mask = 3
-        end
+      osc52_opt = termmod.term_take_osc52_clipboard(ap_t.term)
+      if osc52_opt != nil
+        _ = disp.disp_set_clipboard(&w, osc52_opt)
       end
+    end
 
-      ap_title_opt = wsmod.ws_active_pane(ws)
-      if ap_title_opt != nil
-        ap_t: wsmod.Pane = ap_title_opt
-        if ap_t.term.title.len > 0 and ap_t.term.title != last_title
-          last_title = ap_t.term.title
-          disp.disp_set_title(&w, last_title)
-        end
+    reaped = wsmod.ws_reap_dead(ws)
+    if reaped
+      if ws.tabs.len == 0
+        break
       end
+      relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+      full_mask = 3
+      chrome_mask = 3
+      need_present = true
+    elsif hup_without_in and !io_got
+      time.sleep_ms(4)
+    end
 
-      if wsmod.ws_reap_dead(ws)
-        if ws.tabs.len == 0
-          break
-        end
-        relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
-        full_mask = 3
+    now = time.now_ms()
+    if now - last_probe_ms >= 350
+      if wsmod.ws_refresh_probes(ws, home)
         chrome_mask = 3
+        need_present = true
       end
+      last_probe_ms = now
+    end
 
-      now = time.now_ms()
-      if now - last_probe_ms >= 350
-        if wsmod.ws_refresh_probes(ws, home)
-          chrome_mask = 3
-        end
-        last_probe_ms = now
-      end
-
-      if now - last_tel_ms >= 1000
-        telmod.telemetry_refresh(tel)
-        telmod.telemetry_write_env(tel)
-        last_tel_ms = now
-        if cfg.widget_position == cfgmod.widget_bar
-          chrome_mask = 3
-        elsif cfg.widget_position == cfgmod.widget_right
-          ap_w = wsmod.ws_active_pane(ws)
-          if ap_w != nil
-            termmod.term_mark_row_dirty(ap_w.term, ap_w.term.cur_y)
-          end
+    if now - last_tel_ms >= 1000
+      telmod.telemetry_refresh(tel)
+      telmod.telemetry_write_env(tel)
+      last_tel_ms = now
+      if cfg.widget_position == cfgmod.widget_bar
+        chrome_mask = 3
+        need_present = true
+      elsif cfg.widget_position == cfgmod.widget_right
+        ap_w = wsmod.ws_active_pane(ws)
+        if ap_w != nil
+          termmod.term_mark_row_dirty(ap_w.term, ap_w.term.cur_y)
+          need_present = true
         end
       end
+    end
 
-      if cfg.cursor_blink and now - last_blink_ms >= 530
-        blink_on = !blink_on
-        last_blink_ms = now
-        ap_bl = wsmod.ws_active_pane(ws)
-        if ap_bl != nil
-          termmod.term_mark_row_dirty(ap_bl.term, ap_bl.term.cur_y)
+    if !cfg.cursor_blink
+      if !blink_on
+        blink_on = true
+        ap_bl0 = wsmod.ws_active_pane(ws)
+        if ap_bl0 != nil
+          termmod.term_mark_row_dirty(ap_bl0.term, ap_bl0.term.cur_y)
+          need_present = true
         end
       end
+    elsif now - last_blink_ms >= 530
+      blink_on = !blink_on
+      last_blink_ms = now
+      ap_bl = wsmod.ws_active_pane(ws)
+      if ap_bl != nil and ap_bl.term.view_offset == 0 and ap_bl.term.cursor_visible
+        termmod.term_mark_row_dirty(ap_bl.term, ap_bl.term.cur_y)
+        need_present = true
+      end
+    end
 
+    # Honor DECSET 2026 synchronized output with a bounded 200ms safety timeout.
+    sync_defer = false
+    ap_sync = wsmod.ws_active_pane(ws)
+    if ap_sync != nil and ap_sync.term.sync_output
+      if sync_hold_since_ms == 0
+        sync_hold_since_ms = now
+      end
+      if now - sync_hold_since_ms < 200
+        sync_defer = true
+      end
+    else
+      sync_hold_since_ms = 0
+    end
+
+    # Only render and commit when a free back buffer is available (never overwrite a busy Wayland shm buffer).
+    px_opt = pb.pixels
+    if px_opt != nil and pb.width > 0 and pb.height > 0 and need_present and !sync_defer
+      px_ptr: Ptr[U32] = px_opt
       buf_bit: U8 = 1
       if pb.buf_idx != 0
         buf_bit = 2
@@ -1065,13 +1429,15 @@ def main() -> I32
         if disp.disp_supports_alpha(&w)
           bg_a = cfgmod.cfg_bg_alpha(cfg)
         end
-        dmg = rnd.render_frame_dirty(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, blink_on, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome)
+        eff_blink = !cfg.cursor_blink or blink_on
+        dmg = rnd.render_frame_dirty(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, eff_blink, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome)
         full_mask = full_mask & clear_mask
         chrome_mask = chrome_mask & clear_mask
         if dmg.valid
           _ = disp.disp_present_damage(&w, dmg.x, dmg.y, dmg.w, dmg.h)
         end
       end
+      need_present = false
     end
   end
 
