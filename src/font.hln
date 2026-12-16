@@ -235,7 +235,16 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
     dl_opt = sf_dlopen("/usr/local/lib/libfreetype.so.6", sf_rtld_lazy)
   end
   if dl_opt == nil
+    dl_opt = sf_dlopen("/home/linuxbrew/.linuxbrew/lib/libfreetype.so.6", sf_rtld_lazy)
+  end
+  if dl_opt == nil
     dl_opt = sf_dlopen("libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/opt/homebrew/lib/libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/usr/local/lib/libfreetype.6.dylib", sf_rtld_lazy)
   end
   if dl_opt == nil
     sf_apply_pixel_size(fe, px_size)
@@ -335,7 +344,9 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
       "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
       "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
       "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-      "/usr/local/share/fonts/Liberation/LiberationMono-Regular.ttf"
+      "/usr/local/share/fonts/Liberation/LiberationMono-Regular.ttf",
+      "/System/Library/Fonts/SFNSMono.ttf",
+      "/System/Library/Fonts/Supplemental/Courier New.ttf"
     ], &reg)
       sf_copy_label(fe, "System Mono")
       _ = sf_open_candidate_list(fe, [
@@ -560,6 +571,22 @@ def sf_get_glyph(fe: Ptr[TermFont], cp: U32, style: U8) -> Ptr[GlyphEntry]?
 end
 
 @[nogc]
+def pack_premul_argb(rgb: U32, alpha: U32) -> U32
+  if alpha >= 255
+    return 0xFF000000 | (rgb & 0x00FFFFFF)
+  end
+  if alpha == 0
+    return 0
+  end
+  r = (((rgb >> 16) & 0xFF) * alpha + 127) / 255
+  g = (((rgb >> 8) & 0xFF) * alpha + 127) / 255
+  b = ((rgb & 0xFF) * alpha + 127) / 255
+  (alpha << 24) | (r << 16) | (g << 8) | b
+end
+
+# Premultiplied Porter-Duff SRC_OVER blend for crisp anti-aliased glyphs over
+# both opaque and translucent ARGB8888 surfaces without dark halos.
+@[nogc]
 def blend_pixel(dst: Ptr[U32], idx: Usize, fg_rgb: U32, alpha: U32) -> Void
   if alpha == 0
     return
@@ -569,21 +596,35 @@ def blend_pixel(dst: Ptr[U32], idx: Usize, fg_rgb: U32, alpha: U32) -> Void
     return
   end
   bg = dst[idx]
+  da = (bg >> 24) & 0xFF
   inv = 255 - alpha
+  out_a = alpha + (da * inv + 127) / 255
+  if out_a > 255
+    out_a = 255
+  end
   fr = (fg_rgb >> 16) & 0xFF
   fg = (fg_rgb >> 8) & 0xFF
   fb = fg_rgb & 0xFF
   br = (bg >> 16) & 0xFF
   bg_c = (bg >> 8) & 0xFF
   bb = bg & 0xFF
-  r = (fr * alpha + br * inv) / 255
-  g = (fg * alpha + bg_c * inv) / 255
-  b = (fb * alpha + bb * inv) / 255
-  dst[idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+  r = (fr * alpha + br * inv + 127) / 255
+  g = (fg * alpha + bg_c * inv + 127) / 255
+  b = (fb * alpha + bb * inv + 127) / 255
+  if r > out_a
+    r = out_a
+  end
+  if g > out_a
+    g = out_a
+  end
+  if b > out_a
+    b = out_a
+  end
+  dst[idx] = (out_a << 24) | (r << 16) | (g << 8) | b
 end
 
 @[nogc]
-def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32) -> Void
+def fill_rect_alpha(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32, alpha: U32) -> Void
   if w <= 0 or h <= 0
     return
   end
@@ -603,7 +644,10 @@ def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32
   if ey > buf_h
     ey = buf_h
   end
-  col = 0xFF000000 | (rgb & 0x00FFFFFF)
+  if sx >= ex or sy >= ey
+    return
+  end
+  col = pack_premul_argb(rgb, alpha)
   y = sy
   while y < ey
     row_base = (y * buf_w).to_usize
@@ -614,6 +658,11 @@ def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32
     end
     y += 1
   end
+end
+
+@[nogc]
+def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32) -> Void
+  fill_rect_alpha(pixels, buf_w, buf_h, x0, y0, w, h, rgb, 255)
 end
 
 # Crisp pixel-perfect Powerline triangles (U+E0B0 right, U+E0B2 left)

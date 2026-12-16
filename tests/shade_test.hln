@@ -9,6 +9,7 @@ import "std/test" as test
 import "config" as cfgmod
 import "font" as fnt
 import "pty" as ptymod
+import "render" as rnd
 import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
@@ -288,20 +289,143 @@ end
 
 def test_ghostty_config_parser() -> Void
   c = cfgmod.Config.new()
-  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\nscroll-lines = 5\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\npalette = 4=#123456\n")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 100, "default opaque 100%")
+  test.assert_eq_i64(c.os_logo_mode.to_i64, cfgmod.os_logo_none.to_i64, "default os logo none")
+  test.assert(!cfgmod.cfg_show_logo_bar(c), "bar logo hidden by default")
+  test.assert(!cfgmod.cfg_show_logo_prompt(c), "prompt logo hidden by default")
+
+  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\nscroll-lines = 5\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\nbackground-opacity = 0.85\nshow-os-logo = bar\npalette = 4=#123456\n")
   test.assert_eq_i64(c.bg.to_i64, 0x282A36, "dracula bg")
   test.assert_eq_i64(c.font_size.to_i64, 18, "font size")
   test.assert_eq_i64(c.scroll_lines.to_i64, 5, "scroll lines")
   test.assert_eq_i64(c.cursor_style.to_i64, cfgmod.cursor_bar.to_i64, "cursor bar")
   test.assert(!c.cursor_blink, "blink disabled")
   test.assert_eq_i64(c.status_bar.to_i64, cfgmod.bar_top.to_i64, "status bar top")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 85, "0.85 opacity => 85%")
+  test.assert_eq_i64(cfgmod.cfg_bg_alpha(c).to_i64, 217, "85% alpha => 217")
+  test.assert(cfgmod.cfg_show_logo_bar(c), "show-os-logo bar enables bar logo")
+  test.assert(!cfgmod.cfg_show_logo_prompt(c), "show-os-logo bar keeps prompt logo hidden")
   test.assert_eq_i64(c.palette[4].to_i64, 0x123456, "palette override")
+
+  cfgmod.apply_config_text(c, "background-opacity = 70%\nshow-os-logo = prompt\n")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 70, "70% opacity parsed")
+  test.assert(!cfgmod.cfg_show_logo_bar(c), "prompt mode hides bar logo")
+  test.assert(cfgmod.cfg_show_logo_prompt(c), "prompt mode shows prompt logo")
+
+  cfgmod.apply_config_text(c, "opacity = .5\nshow-os-logo = both\n")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 50, ".5 opacity => 50%")
+  test.assert(cfgmod.cfg_show_logo_bar(c) and cfgmod.cfg_show_logo_prompt(c), "both mode enables bar and prompt")
+
+  cfgmod.apply_config_text(c, "show-os-logo = none\n")
+  test.assert(!cfgmod.cfg_show_logo_bar(c) and !cfgmod.cfg_show_logo_prompt(c), "none mode hides both logos")
+end
+
+def test_premul_alpha_and_dirty_row_tracking() -> Void
+  # Premultiplied ARGB8888 packing preserves valid premul invariant (R,G,B <= A)
+  p_opaque = fnt.pack_premul_argb(0x804020, 255)
+  test.assert_eq_i64(p_opaque.to_i64, 0xFF804020, "opaque premul unchanged")
+  p_clear = fnt.pack_premul_argb(0xFFFFFF, 0)
+  test.assert_eq_i64(p_clear.to_i64, 0, "zero alpha => 0")
+  p_half = fnt.pack_premul_argb(0xFF8000, 128)
+  test.assert_eq_i64(((p_half >> 24) & 0xFF).to_i64, 128, "half alpha byte")
+  test.assert_eq_i64(((p_half >> 16) & 0xFF).to_i64, 128, "half premul red")
+  test.assert_eq_i64(((p_half >> 8) & 0xFF).to_i64, 64, "half premul green")
+
+  # Premultiplied SRC_OVER glyph blending over transparent background produces zero dark halo
+  pix = StaticArray[U32, 2].zero()
+  pix[0] = fnt.pack_premul_argb(0x1A1B26, 0)
+  fnt.blend_pixel(&pix[0], 0, 0xFFFFFF, 128)
+  test.assert_eq_i64(((pix[0] >> 24) & 0xFF).to_i64, 128, "glyph over transparent alpha")
+  test.assert_eq_i64(((pix[0] >> 16) & 0xFF).to_i64, 128, "glyph over transparent red == alpha")
+
+  pix[1] = fnt.pack_premul_argb(0x1A1B26, 204)
+  fnt.blend_pixel(&pix[0], 1, 0xFFFFFF, 255)
+  test.assert_eq_i64(pix[1].to_i64, 0xFFFFFFFF, "solid glyph core stays 100% opaque")
+
+  # 2-bit double-buffered dirty row tracking
+  t = termmod.Terminal.new(20, 6, 50)
+  test.assert(termmod.term_has_dirty_for_buf(t, 0), "initial buf 0 dirty")
+  test.assert(termmod.term_has_dirty_for_buf(t, 1), "initial buf 1 dirty")
+  # Simulate full paint of both buffers
+  t.full_dirty_mask = 0
+  ri: Usize = 0
+  while ri < t.row_dirty.len
+    t.row_dirty[ri] = 0
+    ri += 1
+  end
+  test.assert(!termmod.term_has_dirty_for_buf(t, 0), "clean buf 0")
+  test.assert(!termmod.term_has_dirty_for_buf(t, 1), "clean buf 1")
+
+  # Writing to row 0 marks ONLY row 0 dirty for both buffers
+  termmod.term_feed_str(t, "hi")
+  test.assert_eq_i64(t.row_dirty[0].to_i64, 3, "row 0 dirty for both buffers")
+  test.assert_eq_i64(t.row_dirty[1].to_i64, 0, "row 1 stays clean")
+  # Clearing buf 0 leaves buf 1 dirty so double-buffer never goes stale
+  t.row_dirty[0] = t.row_dirty[0] & 2
+  test.assert(!termmod.term_has_dirty_for_buf(t, 0), "buf 0 clean after render")
+  test.assert(termmod.term_has_dirty_for_buf(t, 1), "buf 1 still dirty until rendered")
+
+  # DamageRect union and clamp
+  d = rnd.damage_empty()
+  test.assert(!d.valid, "empty damage invalid")
+  rnd.damage_union(&d, 10, 40, 200, 20)
+  rnd.damage_union(&d, 0, 80, 300, 30)
+  test.assert(d.valid, "union valid")
+  test.assert_eq_i64(d.x.to_i64, 0, "union min x")
+  test.assert_eq_i64(d.y.to_i64, 40, "union min y")
+  test.assert_eq_i64(d.w.to_i64, 300, "union width")
+  test.assert_eq_i64(d.h.to_i64, 70, "union height")
+  rnd.damage_clamp(&d, 250, 100)
+  test.assert_eq_i64(d.w.to_i64, 250, "clamped width")
+  test.assert_eq_i64(d.h.to_i64, 60, "clamped height")
 end
 
 def test_sysprobe_paths_and_os() -> Void
   os_id = sp.detect_os_identity()
   test.assert(os_id.label.len > 0, "os label detected")
   test.assert(os_id.icon_cp != 0, "os icon cp set")
+
+  # Multi-distro and OS status adaptation
+  sol = sp.parse_os_release_identity("linux", "NAME=\"Solus\"\nID=solus\n")
+  test.assert_eq_str(sol.label, "solus", "Solus detected")
+  test.assert_eq_i64(sol.icon_cp.to_i64, sp.icon_solus.to_i64, "Solus icon")
+
+  tw = sp.parse_os_release_identity("linux", "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n")
+  test.assert_eq_str(tw.label, "tumbleweed", "openSUSE Tumbleweed label")
+  test.assert_eq_i64(tw.icon_cp.to_i64, sp.icon_opensuse.to_i64, "openSUSE icon")
+
+  lp = sp.parse_os_release_identity("linux", "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n")
+  test.assert_eq_str(lp.label, "leap", "openSUSE Leap label")
+  test.assert_eq_i64(lp.icon_cp.to_i64, sp.icon_opensuse.to_i64, "openSUSE Leap icon")
+
+  fbsd = sp.parse_os_release_identity("freebsd", "")
+  test.assert_eq_str(fbsd.label, "freebsd", "FreeBSD detected")
+  test.assert_eq_i64(fbsd.icon_cp.to_i64, sp.icon_freebsd.to_i64, "FreeBSD icon")
+
+  vd = sp.parse_os_release_identity("linux", "ID=\"void\"\n")
+  test.assert_eq_str(vd.label, "void", "Void Linux detected")
+  test.assert_eq_i64(vd.icon_cp.to_i64, sp.icon_void.to_i64, "Void icon")
+
+  mj = sp.parse_os_release_identity("linux", "ID=manjaro\nID_LIKE=arch\n")
+  test.assert_eq_str(mj.label, "manjaro", "Manjaro not shadowed by ID_LIKE=arch")
+  test.assert_eq_i64(mj.icon_cp.to_i64, sp.icon_manjaro.to_i64, "Manjaro icon")
+
+  mnt = sp.parse_os_release_identity("linux", "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n")
+  test.assert_eq_str(mnt.label, "mint", "Linux Mint detected")
+  test.assert_eq_i64(mnt.icon_cp.to_i64, sp.icon_mint.to_i64, "Mint icon")
+
+  rk = sp.parse_os_release_identity("linux", "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n")
+  test.assert_eq_str(rk.label, "rocky", "Rocky Linux detected")
+  test.assert_eq_i64(rk.icon_cp.to_i64, sp.icon_rocky.to_i64, "Rocky icon")
+
+  mac = sp.parse_os_release_identity("macos", "")
+  test.assert_eq_str(mac.label, "macos", "macOS detected")
+  test.assert_eq_i64(mac.icon_cp.to_i64, sp.icon_apple.to_i64, "macOS icon")
+
+  custom = sp.parse_os_release_identity("linux", "ID=chimera\n")
+  test.assert_eq_str(custom.label, "chimera", "custom Linux distro preserves ID label")
+  test.assert_eq_i64(custom.icon_cp.to_i64, sp.icon_linux.to_i64, "custom Linux fallback icon")
+
   test.assert_eq_str(sp.shorten_path("/home/user", "/home/user"), "~", "home tilde")
   test.assert_eq_str(sp.shorten_path("/home/user/proj", "/home/user"), "~/proj", "short home subpath")
   test.assert_eq_str(sp.parse_osc7_path("file://box/var/log/test%20dir"), "/var/log/test dir", "osc7 uri")

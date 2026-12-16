@@ -14,6 +14,7 @@ import "font" as fnt
 import "pty" as ptymod
 import "render" as rnd
 import "scale" as scl
+import "shell_prompt" as shp
 import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
@@ -37,6 +38,8 @@ def print_help() -> Void
   puts("  -e <command...>        Run command inside the initial shell")
   puts("  --backend=<name>       Display backend (auto, wayland, x11)")
   puts("  --status-bar=<pos>     Status bar position (bottom, top, none)")
+  puts("  --opacity=<0.0..1.0>   Background opacity (e.g. 0.85 or 85%)")
+  puts("  --os-logo=<mode>       OS logo placement (none, bar, prompt, both)")
   puts("  --smoke-test           Run headless PTY + VT + font + renderer self-check and exit")
   puts("  -V, --version          Print version")
   puts("  -h, --help             Show this help")
@@ -155,25 +158,49 @@ def handle_wheel_scroll(
   pane.term.view_offset != before
 end
 
+def ws_active_tab_has_dirty(ws: wsmod.Workspace, buf_idx: I32) -> Bool
+  t_opt = wsmod.ws_active_tab(ws)
+  if t_opt == nil
+    return false
+  end
+  t: wsmod.Tab = t_opt
+  if t.zoomed and t.active_idx >= 0 and t.active_idx < t.panes.len.to_i32
+    return termmod.term_has_dirty_for_buf(t.panes[t.active_idx.to_usize].term, buf_idx)
+  end
+  i: Usize = 0
+  while i < t.panes.len
+    if termmod.term_has_dirty_for_buf(t.panes[i].term, buf_idx)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
 def handle_input(
   w: Ptr[disp.DispWindow],
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
+  os_id: sp.OsIdentity,
   fe: Ptr[fnt.TermFont],
   logical_font_px: Ptr[I32],
   inp: disp.DispInput,
   buf_w: I32,
   buf_h: I32,
-  scale_x120: I32
+  scale_x120: I32,
+  full_mask: Ptr[U8],
+  chrome_mask: Ptr[U8]
 ) -> Bool
   need_relayout = false
-  need_redraw = false
+  had_activity = false
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
 
   # Fullscreen toggle (F11)
   if inp.f11_pressed
     disp.disp_set_fullscreen(w, !disp.disp_is_fullscreen(w))
+    full_mask.* = 3
+    chrome_mask.* = 3
     return true
   end
 
@@ -194,30 +221,40 @@ def handle_input(
       scl.scale_compute_grid(buf_w, ah, pad_x, pad_y, fe.cell_w, fe.cell_h, &ic, &ir)
       wsmod.ws_new_tab(ws, cwd, ic, ir, buf_w, ah, false)
       need_relayout = true
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 87 or ck == 119 # Ctrl+Shift+W: close pane/tab
       _ = wsmod.ws_close_active_pane(ws)
       need_relayout = true
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 68 or ck == 100 # Ctrl+Shift+D: split right
       ay: I32 = 0
       ah: I32 = buf_h
       scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
       wsmod.ws_split_active(ws, wsmod.split_horizontal, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, pad_x, pad_y, scale_x120)
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 69 or ck == 101 # Ctrl+Shift+E: split down
       ay: I32 = 0
       ah: I32 = buf_h
       scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
       wsmod.ws_split_active(ws, wsmod.split_vertical, fe.cell_w, fe.cell_h, 0, ay, buf_w, ah, pad_x, pad_y, scale_x120)
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 90 or ck == 122 # Ctrl+Shift+Z: zoom/unzoom active pane
       at_opt = wsmod.ws_active_tab(ws)
       if at_opt != nil
         at: wsmod.Tab = at_opt
         at.zoomed = !at.zoomed
         need_relayout = true
-        need_redraw = true
+        full_mask.* = 3
+        chrome_mask.* = 3
+        had_activity = true
       end
     elsif ck == 67 or ck == 99 # Ctrl+Shift+C: copy selection
       ap_opt = wsmod.ws_active_pane(ws)
@@ -242,7 +279,11 @@ def handle_input(
           else
             _ = ptymod.pty_write_str(ap.pty, clip)
           end
-          ap.term.view_offset = 0
+          if ap.term.view_offset > 0
+            ap.term.view_offset = 0
+            termmod.term_mark_all_dirty(ap.term)
+            chrome_mask.* = 3
+          end
         end
       end
       return true
@@ -262,6 +303,8 @@ def handle_input(
       cfg.cursor_style = reloaded.cursor_style
       cfg.cursor_blink = reloaded.cursor_blink
       cfg.status_bar = reloaded.status_bar
+      cfg.os_logo_mode = reloaded.os_logo_mode
+      cfg.bg_opacity_pct = reloaded.bg_opacity_pct
       cfg.scroll_lines = reloaded.scroll_lines
       cfg.widget_position = reloaded.widget_position
       cfg.widget_cpu = reloaded.widget_cpu
@@ -269,18 +312,30 @@ def handle_input(
       cfg.widget_cpu_temp = reloaded.widget_cpu_temp
       cfg.widget_gpu_temp = reloaded.widget_gpu_temp
       cfg.widget_sparkline = reloaded.widget_sparkline
+      if cfg.shell_integration and cfg.widget_position == cfgmod.widget_inline
+        _ = shp.write_bash_init(os_id, cfg)
+        _ = shp.write_zsh_zdotdir(os_id, cfg)
+      end
       need_relayout = true
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 72 or ck == 104 # Ctrl+Shift+H: cycle widget position
       cfg.widget_position = (cfg.widget_position + 1) % 4
-      need_redraw = true
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
     elsif ck == 43 or ck == 61 # Ctrl+Shift++: zoom in
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     elsif ck == 45 or ck == 95 # Ctrl+Shift+-: zoom out
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     end
 
@@ -290,7 +345,9 @@ def handle_input(
         at: wsmod.Tab = at_opt
         if at.panes.len > 1
           at.active_idx = (at.active_idx + at.panes.len.to_i32 - 1) % at.panes.len.to_i32
-          need_redraw = true
+          full_mask.* = 3
+          chrome_mask.* = 3
+          had_activity = true
         end
       end
     elsif inp.key_right or inp.key_down
@@ -299,7 +356,9 @@ def handle_input(
         at: wsmod.Tab = at_opt
         if at.panes.len > 1
           at.active_idx = (at.active_idx + 1) % at.panes.len.to_i32
-          need_redraw = true
+          full_mask.* = 3
+          chrome_mask.* = 3
+          had_activity = true
         end
       end
     end
@@ -307,7 +366,7 @@ def handle_input(
     if need_relayout
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
     end
-    if need_redraw
+    if had_activity
       return true
     end
   end
@@ -316,20 +375,28 @@ def handle_input(
   if inp.ctrl_down and !inp.shift_down
     if inp.key_tab and ws.tabs.len > 1
       ws.active_tab = (ws.active_tab + 1) % ws.tabs.len.to_i32
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     end
     ck = inp.ctrl_key
     if ck == 61 or ck == 43 # '=' / '+'
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     elsif ck == 45 # '-'
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     elsif ck == 48 # '0'
       apply_logical_font_size(fe, logical_font_px, cfg.font_size, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      full_mask.* = 3
+      chrome_mask.* = 3
       return true
     end
   end
@@ -341,6 +408,8 @@ def handle_input(
       idx = (ch0 - 49).to_i32
       if idx < ws.tabs.len.to_i32
         ws.active_tab = idx
+        full_mask.* = 3
+        chrome_mask.* = 3
         return true
       end
     end
@@ -360,6 +429,7 @@ def handle_input(
         page = 1
       end
       termmod.term_scroll_view(ap.term, page)
+      chrome_mask.* = 3
       return true
     elsif inp.key_page_down
       page = ap.term.rows - 1
@@ -367,12 +437,15 @@ def handle_input(
         page = 1
       end
       termmod.term_scroll_view(ap.term, -page)
+      chrome_mask.* = 3
       return true
     elsif inp.key_home
       termmod.term_scroll_to_top(ap.term)
+      chrome_mask.* = 3
       return true
     elsif inp.key_end
       termmod.term_scroll_to_bottom(ap.term)
+      chrome_mask.* = 3
       return true
     end
   end
@@ -385,7 +458,8 @@ def handle_input(
       target = hp_opt
     end
     if handle_wheel_scroll(target, cfg, fe, inp, scale_x120)
-      need_redraw = true
+      chrome_mask.* = 3
+      had_activity = true
     end
   end
 
@@ -401,7 +475,9 @@ def handle_input(
           if inp.mouse_x >= p.rect_x and inp.mouse_x < p.rect_x + p.rect_w and inp.mouse_y >= p.rect_y and inp.mouse_y < p.rect_y + p.rect_h
             if at.active_idx != pi
               at.active_idx = pi
-              need_redraw = true
+              full_mask.* = 3
+              chrome_mask.* = 3
+              had_activity = true
             end
             ap = p
             break
@@ -462,6 +538,7 @@ def handle_input(
   else
     # Local text selection in physical pixel coordinates
     if inp.mouse_pressed
+      was_sel = ap.term.sel_active
       cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
       cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
       if cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
@@ -471,11 +548,15 @@ def handle_input(
         ap.term.sel_end_y = cy
         ap.term.sel_dragging = true
         ap.term.sel_active = false
-        need_redraw = true
-      elsif ap.term.sel_active
+        if was_sel
+          termmod.term_mark_all_dirty(ap.term)
+        end
+        had_activity = true
+      elsif was_sel
         ap.term.sel_active = false
         ap.term.sel_dragging = false
-        need_redraw = true
+        termmod.term_mark_all_dirty(ap.term)
+        had_activity = true
       end
     elsif inp.mouse_down and ap.term.sel_dragging
       cx = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w), ap.term.cols)
@@ -484,7 +565,8 @@ def handle_input(
         ap.term.sel_end_x = cx
         ap.term.sel_end_y = cy
         ap.term.sel_active = true
-        need_redraw = true
+        termmod.term_mark_all_dirty(ap.term)
+        had_activity = true
       end
     elsif inp.mouse_released and ap.term.sel_dragging
       ap.term.sel_dragging = false
@@ -642,12 +724,18 @@ def handle_input(
   end
 
   if sent_key
-    ap.term.view_offset = 0
-    ap.term.sel_active = false
-    ap.term.sel_dragging = false
-    need_redraw = true
+    if ap.term.view_offset > 0 or ap.term.sel_active
+      ap.term.view_offset = 0
+      ap.term.sel_active = false
+      ap.term.sel_dragging = false
+      termmod.term_mark_all_dirty(ap.term)
+      chrome_mask.* = 3
+    else
+      ap.term.sel_dragging = false
+    end
+    had_activity = true
   end
-  need_redraw
+  had_activity
 end
 
 def run_smoke_test(cfg: cfgmod.Config) -> I32
@@ -671,7 +759,7 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
   end
   telmod.telemetry_refresh(tel)
   home = env.get("HOME") ?? ""
-  wsmod.ws_refresh_probes(ws, home)
+  _ = wsmod.ws_refresh_probes(ws, home)
 
   bw: I32 = 960
   bh: I32 = 600
@@ -718,6 +806,8 @@ def main() -> I32
   cmd_arg = ""
   backend_name = "auto"
   bar_override = ""
+  opacity_override = ""
+  os_logo_override = ""
   font_override: I32 = 0
   smoke_test = false
 
@@ -751,6 +841,14 @@ def main() -> I32
       backend_name = a.slice(10, a.len).to_string
     elsif str.starts_with(a, "--status-bar=")
       bar_override = a.slice(13, a.len).to_string
+    elsif str.starts_with(a, "--opacity=")
+      opacity_override = a.slice(10, a.len).to_string
+    elsif str.starts_with(a, "--background-opacity=")
+      opacity_override = a.slice(21, a.len).to_string
+    elsif str.starts_with(a, "--os-logo=")
+      os_logo_override = a.slice(10, a.len).to_string
+    elsif str.starts_with(a, "--show-os-logo=")
+      os_logo_override = a.slice(15, a.len).to_string
     elsif str.starts_with(a, "--font-size=")
       n_opt = str.parse_i64(a.slice(12, a.len).to_string)
       if n_opt != nil and n_opt >= 8 and n_opt <= 40
@@ -781,6 +879,12 @@ def main() -> I32
   end
   if bar_override.len > 0
     cfgmod.apply_config_text(cfg, "status-bar = #{bar_override}\n")
+  end
+  if opacity_override.len > 0
+    cfgmod.apply_config_text(cfg, "background-opacity = #{opacity_override}\n")
+  end
+  if os_logo_override.len > 0
+    cfgmod.apply_config_text(cfg, "show-os-logo = #{os_logo_override}\n")
   end
 
   if smoke_test
@@ -830,13 +934,15 @@ def main() -> I32
   ws = wsmod.Workspace.new(cfg.shell, cmd_arg, cfg.scrollback_limit, os_id, cfg)
   wsmod.ws_new_tab(ws, init_dir, init_cols, init_rows, init_w, init_ah, true)
   relayout_workspace(ws, cfg, &fe, init_w, init_h, cur_scale)
-  wsmod.ws_refresh_probes(ws, home)
+  _ = wsmod.ws_refresh_probes(ws, home)
 
   last_w = init_w
   last_h = init_h
   last_scale = cur_scale
+  last_buf_gen = init_pb.buf_gen
   last_title = init_title
-  needs_draw = true
+  full_mask: U8 = 3
+  chrome_mask: U8 = 3
   last_blink_ms = time.now_ms()
   last_probe_ms = time.now_ms()
   last_tel_ms = time.now_ms()
@@ -854,29 +960,48 @@ def main() -> I32
     if px_opt != nil and pb.width > 0 and pb.height > 0
       px_ptr: Ptr[U32] = px_opt
       pb_scale = scl.scale_clamp_x120(pb.scale_x120)
+      if pb.buf_gen != last_buf_gen
+        last_buf_gen = pb.buf_gen
+        full_mask = 3
+        chrome_mask = 3
+      end
       if pb_scale != last_scale
         last_scale = pb_scale
         fnt.sf_apply_pixel_size(&fe, scl.scale_px(logical_font_px, pb_scale))
         last_w = pb.width
         last_h = pb.height
         relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
-        needs_draw = true
+        full_mask = 3
+        chrome_mask = 3
       elsif pb.width != last_w or pb.height != last_h
         last_w = pb.width
         last_h = pb.height
         relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
-        needs_draw = true
+        full_mask = 3
+        chrome_mask = 3
+      end
+      if disp.disp_surface_invalid(&w)
+        full_mask = 3
+        chrome_mask = 3
       end
 
       inp = disp.disp_input(&w)
-      if handle_input(&w, ws, cfg, &fe, &logical_font_px, inp, pb.width, pb.height, pb_scale)
-        needs_draw = true
-        blink_on = true
+      if handle_input(&w, ws, cfg, os_id, &fe, &logical_font_px, inp, pb.width, pb.height, pb_scale, &full_mask, &chrome_mask)
+        if !blink_on
+          blink_on = true
+          ap_b = wsmod.ws_active_pane(ws)
+          if ap_b != nil
+            termmod.term_mark_row_dirty(ap_b.term, ap_b.term.cur_y)
+          end
+        end
         last_blink_ms = time.now_ms()
       end
 
       if wsmod.ws_poll_io(ws)
-        needs_draw = true
+        ap_io = wsmod.ws_active_pane(ws)
+        if ap_io != nil and ap_io.term.view_offset > 0
+          chrome_mask = 3
+        end
       end
 
       ap_title_opt = wsmod.ws_active_pane(ws)
@@ -893,33 +1018,59 @@ def main() -> I32
           break
         end
         relayout_workspace(ws, cfg, &fe, pb.width, pb.height, pb_scale)
-        needs_draw = true
+        full_mask = 3
+        chrome_mask = 3
       end
 
       now = time.now_ms()
       if now - last_probe_ms >= 350
-        wsmod.ws_refresh_probes(ws, home)
+        if wsmod.ws_refresh_probes(ws, home)
+          chrome_mask = 3
+        end
         last_probe_ms = now
-        needs_draw = true
       end
 
       if now - last_tel_ms >= 1000
         telmod.telemetry_refresh(tel)
         telmod.telemetry_write_env(tel)
         last_tel_ms = now
-        needs_draw = true
+        if cfg.widget_position == cfgmod.widget_bar
+          chrome_mask = 3
+        elsif cfg.widget_position == cfgmod.widget_right
+          ap_w = wsmod.ws_active_pane(ws)
+          if ap_w != nil
+            termmod.term_mark_row_dirty(ap_w.term, ap_w.term.cur_y)
+          end
+        end
       end
 
       if cfg.cursor_blink and now - last_blink_ms >= 530
         blink_on = !blink_on
         last_blink_ms = now
-        needs_draw = true
+        ap_bl = wsmod.ws_active_pane(ws)
+        if ap_bl != nil
+          termmod.term_mark_row_dirty(ap_bl.term, ap_bl.term.cur_y)
+        end
       end
 
-      if needs_draw or disp.disp_needs_redraw(&w)
-        rnd.render_frame(&fe, px_ptr, pb.width, pb.height, ws, cfg, os_id, tel, blink_on, pb_scale, logical_font_px)
-        _ = disp.disp_present(&w)
-        needs_draw = false
+      buf_bit: U8 = 1
+      if pb.buf_idx != 0
+        buf_bit = 2
+      end
+      clear_mask: U8 = 3 - buf_bit
+      do_full = (full_mask & buf_bit) != 0
+      do_chrome = (chrome_mask & buf_bit) != 0
+      if do_full or do_chrome or ws_active_tab_has_dirty(ws, pb.buf_idx)
+        bg_a: U32 = 255
+        if disp.disp_supports_alpha(&w)
+          bg_a = cfgmod.cfg_bg_alpha(cfg)
+        end
+        dmg = rnd.render_frame_dirty(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, blink_on, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome)
+        full_mask = full_mask & clear_mask
+        chrome_mask = chrome_mask & clear_mask
+        if dmg.valid
+          _ = disp.disp_present_damage(&w, dmg.x, dmg.y, dmg.w, dmg.h)
+        end
       end
     end
   end

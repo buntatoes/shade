@@ -168,6 +168,8 @@ class Terminal
   has_prompt_marker: Bool
   reply_queue: Array[U8]
   dirty: Bool
+  row_dirty: Array[U8]
+  full_dirty_mask: U8
 
   # Mouse selection (in viewport row/col coordinates)
   sel_active: Bool
@@ -193,10 +195,13 @@ class Terminal
     @grid = Array[Array[Cell]].new()
     @alt_grid = Array[Array[Cell]].new()
     @scrollback = Array[Array[Cell]].new()
+    @row_dirty = Array[U8].new()
+    @full_dirty_mask = 3
     y: I32 = 0
     while y < r
       @grid.push(make_blank_row(c, color_default, color_default))
       @alt_grid.push(make_blank_row(c, color_default, color_default))
+      @row_dirty.push(3)
       y += 1
     end
 
@@ -255,6 +260,59 @@ def term_active_grid(t: Terminal) -> Array[Array[Cell]]
     return t.alt_grid
   end
   t.grid
+end
+
+def term_mark_row_dirty(t: Terminal, y: I32) -> Void
+  if y >= 0 and y < t.row_dirty.len.to_i32
+    t.row_dirty[y.to_usize] = 3
+  end
+  t.dirty = true
+end
+
+def term_mark_range_dirty(t: Terminal, y0: I32, y1: I32) -> Void
+  lo = y0
+  hi = y1
+  if lo < 0
+    lo = 0
+  end
+  lim = t.row_dirty.len.to_i32 - 1
+  if hi > lim
+    hi = lim
+  end
+  y = lo
+  while y <= hi
+    t.row_dirty[y.to_usize] = 3
+    y += 1
+  end
+  t.dirty = true
+end
+
+def term_mark_all_dirty(t: Terminal) -> Void
+  t.full_dirty_mask = 3
+  i: Usize = 0
+  while i < t.row_dirty.len
+    t.row_dirty[i] = 3
+    i += 1
+  end
+  t.dirty = true
+end
+
+def term_has_dirty_for_buf(t: Terminal, buf_idx: I32) -> Bool
+  bit: U8 = 1
+  if buf_idx != 0
+    bit = 2
+  end
+  if (t.full_dirty_mask & bit) != 0
+    return true
+  end
+  i: Usize = 0
+  while i < t.row_dirty.len
+    if (t.row_dirty[i] & bit) != 0
+      return true
+    end
+    i += 1
+  end
+  false
 end
 
 def term_queue_esc(t: Terminal, suffix: String) -> Void
@@ -328,6 +386,11 @@ def term_scroll_up_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Voi
     g[bottom.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
     step += 1
   end
+  if t.view_offset > 0
+    term_mark_all_dirty(t)
+  else
+    term_mark_range_dirty(t, top, bottom)
+  end
 end
 
 def term_scroll_down_region(t: Terminal, top: I32, bottom: I32, count: I32) -> Void
@@ -349,6 +412,7 @@ def term_scroll_down_region(t: Terminal, top: I32, bottom: I32, count: I32) -> V
     g[top.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
     step += 1
   end
+  term_mark_range_dirty(t, top, bottom)
 end
 
 def term_newline(t: Terminal) -> Void
@@ -391,6 +455,7 @@ def term_put_cp(t: Terminal, cp: U32) -> Void
   g = term_active_grid(t)
   row = g[t.cur_y.to_usize]
   row[t.cur_x.to_usize] = Cell.new(cp, t.cur_fg, t.cur_bg, t.cur_flags)
+  term_mark_row_dirty(t, t.cur_y)
 
   if t.cur_x >= t.cols - 1
     t.pending_wrap = true
@@ -514,6 +579,14 @@ def term_resize(t: Terminal, new_cols: I32, new_rows: I32) -> Void
   t.alt_grid = new_alt
   t.cols = c
   t.rows = r
+  new_dirty = Array[U8].new()
+  dy: I32 = 0
+  while dy < r
+    new_dirty.push(3)
+    dy += 1
+  end
+  t.row_dirty = new_dirty
+  t.full_dirty_mask = 3
   t.scroll_top = 0
   t.scroll_bottom = r - 1
   if t.cur_x < 0
@@ -574,7 +647,7 @@ def term_reset(t: Terminal) -> Void
     t.alt_grid[y.to_usize] = make_blank_row(t.cols, color_default, color_default)
     y += 1
   end
-  t.dirty = true
+  term_mark_all_dirty(t)
 end
 
 def term_parse_csi_params(buf: Array[U8]) -> Array[I32]
@@ -709,6 +782,7 @@ def term_handle_dec_mode(t: Terminal, mode: I32, enable: Bool) -> Void
     t.auto_wrap = enable
   elsif mode == 25
     t.cursor_visible = enable
+    term_mark_row_dirty(t, t.cur_y)
   elsif mode == 1000
     t.mouse_reporting = enable
     if !enable
@@ -741,6 +815,7 @@ def term_handle_dec_mode(t: Terminal, mode: I32, enable: Bool) -> Void
       t.cur_x = 0
       t.cur_y = 0
       t.pending_wrap = false
+      term_mark_all_dirty(t)
     elsif !enable and t.in_alt_screen
       t.in_alt_screen = false
       t.view_offset = 0
@@ -757,6 +832,7 @@ def term_handle_dec_mode(t: Terminal, mode: I32, enable: Bool) -> Void
         end
       end
       t.pending_wrap = false
+      term_mark_all_dirty(t)
     end
   end
 end
@@ -872,6 +948,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         g[y.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
         y += 1
       end
+      term_mark_range_dirty(t, t.cur_y, t.rows - 1)
     elsif mode == 1
       y: I32 = 0
       while y < t.cur_y
@@ -884,6 +961,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         row[x.to_usize] = cell_blank(color_default, t.cur_bg)
         x += 1
       end
+      term_mark_range_dirty(t, 0, t.cur_y)
     elsif mode == 2 or mode == 3
       if mode == 2 and !t.in_alt_screen
         last_nb: I32 = -1
@@ -910,6 +988,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         t.scrollback = Array[Array[Cell]].new()
         t.view_offset = 0
       end
+      term_mark_all_dirty(t)
     end
   elsif final == 75 # 'K' EL
     mode = csi_param_raw(params, 0, 0)
@@ -933,6 +1012,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         x += 1
       end
     end
+    term_mark_row_dirty(t, t.cur_y)
   elsif final == 76 # 'L' IL
     n = csi_param(params, 0, 1)
     if t.cur_y >= t.scroll_top and t.cur_y <= t.scroll_bottom
@@ -955,6 +1035,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       end
       x += 1
     end
+    term_mark_row_dirty(t, t.cur_y)
   elsif final == 64 # '@' ICH
     n = csi_param(params, 0, 1)
     row = g[t.cur_y.to_usize]
@@ -967,6 +1048,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       end
       x -= 1
     end
+    term_mark_row_dirty(t, t.cur_y)
   elsif final == 88 # 'X' ECH
     n = csi_param(params, 0, 1)
     row = g[t.cur_y.to_usize]
@@ -975,6 +1057,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       row[(t.cur_x + i).to_usize] = cell_blank(color_default, t.cur_bg)
       i += 1
     end
+    term_mark_row_dirty(t, t.cur_y)
   elsif final == 83 # 'S' SU
     term_scroll_up_region(t, t.scroll_top, t.scroll_bottom, csi_param(params, 0, 1))
   elsif final == 84 # 'T' SD
@@ -1225,10 +1308,17 @@ def term_feed(t: Terminal, data: Ptr[U8], len: Usize) -> Void
   if len == 0
     return
   end
+  old_x = t.cur_x
+  old_y = t.cur_y
+  old_vis = t.cursor_visible
   i: Usize = 0
   while i < len
     term_feed_byte(t, data[i])
     i += 1
+  end
+  if t.cur_x != old_x or t.cur_y != old_y or t.cursor_visible != old_vis
+    term_mark_row_dirty(t, old_y)
+    term_mark_row_dirty(t, t.cur_y)
   end
   t.dirty = true
 end
@@ -1259,7 +1349,7 @@ def term_scroll_view(t: Terminal, delta_lines: I32) -> Void
       t.sel_start_y += actual_delta
       t.sel_end_y += actual_delta
     end
-    t.dirty = true
+    term_mark_all_dirty(t)
   end
 end
 
