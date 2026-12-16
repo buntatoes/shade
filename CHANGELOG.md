@@ -2,6 +2,12 @@
 
 All notable changes to `shade` are documented in this file.
 
+## [0.1.1] - 2026-12-16
+
+### Changed
+- Added Homebrew install instructions (`brew install buntatoes/tap/shade`) alongside `hlpkg` in `README.md`.
+- Updated `Required Notice` copyright metadata in `LICENSE`.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

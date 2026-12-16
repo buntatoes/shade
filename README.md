@@ -11,6 +11,15 @@ Runs natively on **Wayland** and **X11** on any GPU (NVIDIA, AMD, Intel, or soft
 
 ## Install
 
+With [Homebrew](https://brew.sh) (Linux):
+
+```sh
+brew install buntatoes/tap/shade
+shade
+```
+
+With `hlpkg`:
+
 ```sh
 hlpkg install buntatoes/shade
 shade
