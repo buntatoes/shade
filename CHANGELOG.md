@@ -2,7 +2,7 @@
 
 All notable changes to `shade` are documented in this file.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-16
 
 ### Fixed
 - **VT Emulator, Wide Characters & Selection (`src/term.hln`, `tests/shade_core_bugs_test.hln`):**
