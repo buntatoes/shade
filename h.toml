@@ -1,0 +1,9 @@
+[package]
+name = "shade"
+version = "0.1.2"
+license = "BSD-3-Clause"
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlwin = { github = "buntatoes/hllibs", tag = "v0.4.2", subdir = "hlwin" }

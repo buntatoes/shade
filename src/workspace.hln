@@ -1,0 +1,554 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Multi-tab and split-pane workspace manager. Each pane owns an independent
+# POSIX PTY, VT terminal state machine, and live OS/CWD/git probe.
+
+import "config" as cfgmod
+import "pty" as ptymod
+import "scale" as scl
+import "sysprobe" as sp
+import "term" as termmod
+
+const split_horizontal: I32 = 0  # Left | Right
+const split_vertical: I32 = 1    # Top / Bottom
+
+class Pane
+  id: I32
+  pty: ptymod.Pty
+  term: termmod.Terminal
+  probe: sp.PaneProbe
+  rect_x: I32
+  rect_y: I32
+  rect_w: I32
+  rect_h: I32
+  last_pty_px_w: I32
+  last_pty_px_h: I32
+  scroll_accum: scl.ScrollAccum
+  mouse_wheel_accum: scl.ScrollAccum
+  last_mouse_cell_x: I32
+  last_mouse_cell_y: I32
+
+  def initialize(id: I32, cols: I32, rows: I32, px_w: I32, px_h: I32, sb_limit: I32, p: ptymod.Pty)
+    @id = id
+    @pty = p
+    @term = termmod.Terminal.new(cols, rows, sb_limit)
+    @probe = sp.PaneProbe.new()
+    @rect_x = 0
+    @rect_y = 0
+    @rect_w = 0
+    @rect_h = 0
+    @last_pty_px_w = px_w
+    @last_pty_px_h = px_h
+    @scroll_accum = scl.scroll_accum_zero()
+    @mouse_wheel_accum = scl.scroll_accum_zero()
+    @last_mouse_cell_x = -1
+    @last_mouse_cell_y = -1
+  end
+end
+
+class Tab
+  panes: Array[Pane]
+  active_idx: I32
+  split_mode: I32
+  zoomed: Bool
+
+  def initialize()
+    @panes = Array[Pane].new()
+    @active_idx = 0
+    @split_mode = split_horizontal
+    @zoomed = false
+  end
+end
+
+class Workspace
+  tabs: Array[Tab]
+  active_tab: I32
+  next_pane_id: I32
+  shell_cmd: String
+  init_cmd: String
+  scrollback_limit: I32
+  os_id: sp.OsIdentity
+  cfg: cfgmod.Config
+
+  def initialize(shell_cmd: String, init_cmd: String, sb_limit: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config)
+    @tabs = Array[Tab].new()
+    @active_tab = 0
+    @next_pane_id = 1
+    @shell_cmd = shell_cmd
+    @init_cmd = init_cmd
+    @scrollback_limit = sb_limit
+    @os_id = os_id
+    @cfg = cfg
+  end
+end
+
+def ws_active_tab(ws: Workspace) -> Tab?
+  if ws.tabs.len == 0
+    return nil
+  end
+  if ws.active_tab < 0 or ws.active_tab >= ws.tabs.len.to_i32
+    ws.active_tab = 0
+  end
+  ws.tabs[ws.active_tab.to_usize]
+end
+
+def ws_active_pane(ws: Workspace) -> Pane?
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return nil
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return nil
+  end
+  if t.active_idx < 0 or t.active_idx >= t.panes.len.to_i32
+    t.active_idx = 0
+  end
+  t.panes[t.active_idx.to_usize]
+end
+
+def ws_pane_at_point(ws: Workspace, mx: I32, my: I32) -> Pane?
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return nil
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return nil
+  end
+  if !t.zoomed and t.panes.len > 1
+    pi: I32 = 0
+    while pi < t.panes.len.to_i32
+      p = t.panes[pi.to_usize]
+      if mx >= p.rect_x and mx < p.rect_x + p.rect_w and my >= p.rect_y and my < p.rect_y + p.rect_h
+        return p
+      end
+      pi += 1
+    end
+  end
+  ws_active_pane(ws)
+end
+
+def ws_spawn_pane(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Pane
+  cmd = ""
+  if use_init_cmd
+    cmd = ws.init_cmd
+  end
+  p = ptymod.pty_spawn(ws.shell_cmd, cmd, cwd, cols, rows, px_w, px_h, ws.os_id, ws.cfg)
+  id = ws.next_pane_id
+  ws.next_pane_id += 1
+  pane = Pane.new(id, cols, rows, px_w, px_h, ws.scrollback_limit, p)
+  pane.term.default_fg_rgb = ws.cfg.fg
+  pane.term.default_bg_rgb = ws.cfg.bg
+  pane
+end
+
+def ws_sync_term_colors(ws: Workspace) -> Void
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      t.panes[pi].term.default_fg_rgb = ws.cfg.fg
+      t.panes[pi].term.default_bg_rgb = ws.cfg.bg
+      pi += 1
+    end
+    ti += 1
+  end
+end
+
+def ws_new_tab(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Void
+  tab = Tab.new()
+  pane = ws_spawn_pane(ws, cwd, cols, rows, px_w, px_h, use_init_cmd)
+  tab.panes.push(pane)
+  tab.active_idx = 0
+  ws.tabs.push(tab)
+  ws.active_tab = ws.tabs.len.to_i32 - 1
+end
+
+def ws_split_active(
+  ws: Workspace,
+  mode: I32,
+  cell_w: I32,
+  cell_h: I32,
+  area_x: I32,
+  area_y: I32,
+  area_w: I32,
+  area_h: I32,
+  pad_x: I32,
+  pad_y: I32,
+  scale_x120: I32
+) -> Void
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return
+  end
+  t: Tab = t_opt
+  if t.panes.len >= 4
+    return
+  end
+  cwd = ""
+  ap_opt = ws_active_pane(ws)
+  if ap_opt != nil
+    ap: Pane = ap_opt
+    cwd = ap.probe.cwd_full
+  end
+  t.split_mode = mode
+  t.zoomed = false
+  n_after = t.panes.len.to_i32 + 1
+  gap = scl.scale_px(2, scale_x120)
+  est_w = area_w
+  est_h = area_h
+  if est_w < 1
+    est_w = 1
+  end
+  if est_h < 1
+    est_h = 1
+  end
+  if mode == split_horizontal
+    avail_w = est_w - gap * (n_after - 1)
+    if avail_w < n_after
+      avail_w = est_w
+    end
+    est_w = avail_w / n_after
+    if est_w < 1
+      est_w = 1
+    end
+  else
+    avail_h = est_h - gap * (n_after - 1)
+    if avail_h < n_after
+      avail_h = est_h
+    end
+    est_h = avail_h / n_after
+    if est_h < 1
+      est_h = 1
+    end
+  end
+  ic: I32 = 80
+  ir: I32 = 24
+  scl.scale_compute_grid(est_w, est_h, pad_x, pad_y, cell_w, cell_h, &ic, &ir)
+  pane = ws_spawn_pane(ws, cwd, ic, ir, est_w, est_h, false)
+  t.panes.push(pane)
+  t.active_idx = t.panes.len.to_i32 - 1
+  ws_layout(ws, cell_w, cell_h, area_x, area_y, area_w, area_h, pad_x, pad_y, scale_x120)
+end
+
+def ws_close_active_pane(ws: Workspace) -> Bool
+  t_opt = ws_active_tab(ws)
+  if t_opt == nil
+    return false
+  end
+  t: Tab = t_opt
+  if t.panes.len == 0
+    return false
+  end
+  idx = t.active_idx
+  if idx < 0 or idx >= t.panes.len.to_i32
+    idx = 0
+  end
+  t.active_idx = idx
+  ptymod.pty_close(t.panes[idx.to_usize].pty)
+
+  next_panes = Array[Pane].new()
+  i: I32 = 0
+  while i < t.panes.len.to_i32
+    if i != idx
+      next_panes.push(t.panes[i.to_usize])
+    end
+    i += 1
+  end
+  t.panes = next_panes
+  if t.panes.len == 0
+    # Close entire tab
+    next_tabs = Array[Tab].new()
+    ti: I32 = 0
+    while ti < ws.tabs.len.to_i32
+      if ti != ws.active_tab
+        next_tabs.push(ws.tabs[ti.to_usize])
+      end
+      ti += 1
+    end
+    ws.tabs = next_tabs
+    if ws.tabs.len == 0
+      ws.active_tab = 0
+    elsif ws.active_tab >= ws.tabs.len.to_i32
+      ws.active_tab = ws.tabs.len.to_i32 - 1
+    end
+    return ws.tabs.len > 0
+  end
+  if t.active_idx >= t.panes.len.to_i32
+    t.active_idx = t.panes.len.to_i32 - 1
+  elsif t.active_idx < 0
+    t.active_idx = 0
+  end
+  t.zoomed = false
+  true
+end
+
+def ws_apply_pane_rect(p: Pane, rx: I32, ry: I32, rw: I32, rh: I32, pad_x: I32, pad_y: I32, cw: I32, ch: I32) -> Void
+  w = rw
+  h = rh
+  if w < 1
+    w = 1
+  end
+  if h < 1
+    h = 1
+  end
+  p.rect_x = rx
+  p.rect_y = ry
+  p.rect_w = w
+  p.rect_h = h
+  cols: I32 = 80
+  rows: I32 = 24
+  scl.scale_compute_grid(w, h, pad_x, pad_y, cw, ch, &cols, &rows)
+  grid_changed = (p.term.cols != cols or p.term.rows != rows)
+  px_changed = (p.last_pty_px_w != w or p.last_pty_px_h != h)
+  if grid_changed
+    termmod.term_resize(p.term, cols, rows)
+  end
+  if grid_changed or px_changed
+    ptymod.pty_resize(p.pty, cols, rows, w, h)
+    p.last_pty_px_w = w
+    p.last_pty_px_h = h
+  end
+end
+
+def ws_layout(
+  ws: Workspace,
+  cell_w: I32,
+  cell_h: I32,
+  area_x: I32,
+  area_y: I32,
+  area_w: I32,
+  area_h: I32,
+  pad_x: I32,
+  pad_y: I32,
+  scale_x120: I32
+) -> Void
+  cw = cell_w
+  ch = cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+  aw = area_w
+  ah = area_h
+  if aw < 1
+    aw = 1
+  end
+  if ah < 1
+    ah = 1
+  end
+  gap = scl.scale_px(2, scale_x120)
+
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    n = t.panes.len.to_i32
+    if n == 0
+      ti += 1
+      next
+    end
+    if n == 1 and t.zoomed
+      t.zoomed = false
+    end
+    if t.zoomed or n == 1
+      pi: I32 = 0
+      while pi < n
+        ws_apply_pane_rect(t.panes[pi.to_usize], area_x, area_y, aw, ah, pad_x, pad_y, cw, ch)
+        pi += 1
+      end
+    elsif t.split_mode == split_horizontal
+      eff_gap = gap
+      if aw < n + eff_gap * (n - 1)
+        eff_gap = 0
+      end
+      avail = aw - eff_gap * (n - 1)
+      if avail < 1
+        avail = 1
+      end
+      each_w = avail / n
+      rem = avail % n
+      cur_x = area_x
+      pi: I32 = 0
+      while pi < n
+        pw = each_w
+        if pi < rem
+          pw += 1
+        end
+        if pw < 1
+          pw = 1
+        end
+        ws_apply_pane_rect(t.panes[pi.to_usize], cur_x, area_y, pw, ah, pad_x, pad_y, cw, ch)
+        cur_x += pw + eff_gap
+        pi += 1
+      end
+    else
+      eff_gap = gap
+      if ah < n + eff_gap * (n - 1)
+        eff_gap = 0
+      end
+      avail = ah - eff_gap * (n - 1)
+      if avail < 1
+        avail = 1
+      end
+      each_h = avail / n
+      rem = avail % n
+      cur_y = area_y
+      pi: I32 = 0
+      while pi < n
+        ph = each_h
+        if pi < rem
+          ph += 1
+        end
+        if ph < 1
+          ph = 1
+        end
+        ws_apply_pane_rect(t.panes[pi.to_usize], area_x, cur_y, aw, ph, pad_x, pad_y, cw, ch)
+        cur_y += ph + eff_gap
+        pi += 1
+      end
+    end
+    ti += 1
+  end
+end
+
+def ws_poll_io(ws: Workspace) -> Bool
+  any_data = false
+  buf = StaticArray[U8, 8192].zero()
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      p = t.panes[pi]
+      reads: I32 = 0
+      while reads < 16
+        n = ptymod.pty_read_nonblock(p.pty, &buf[0], 8192)
+        if n > 0
+          termmod.term_feed(p.term, &buf[0], n.to_usize)
+          any_data = true
+          reads += 1
+        else
+          break
+        end
+      end
+      reply = termmod.term_take_reply(p.term)
+      if reply.len > 0
+        _ = ptymod.pty_write_str(p.pty, reply)
+      end
+      pi += 1
+    end
+    ti += 1
+  end
+  any_data
+end
+
+def ws_reap_dead(ws: Workspace) -> Bool
+  changed = false
+  ti: I32 = 0
+  while ti < ws.tabs.len.to_i32
+    t = ws.tabs[ti.to_usize]
+    kept = Array[Pane].new()
+    removed_before: I32 = 0
+    active_died = false
+    pi: I32 = 0
+    while pi < t.panes.len.to_i32
+      p = t.panes[pi.to_usize]
+      if ptymod.pty_poll_alive(p.pty)
+        kept.push(p)
+      else
+        ptymod.pty_close(p.pty)
+        if pi < t.active_idx
+          removed_before += 1
+        elsif pi == t.active_idx
+          active_died = true
+        end
+        changed = true
+      end
+      pi += 1
+    end
+    t.panes = kept
+    if t.panes.len == 0
+      t.active_idx = 0
+      t.zoomed = false
+    else
+      t.active_idx -= removed_before
+      if t.active_idx >= t.panes.len.to_i32
+        t.active_idx = t.panes.len.to_i32 - 1
+      elsif t.active_idx < 0
+        t.active_idx = 0
+      end
+      if active_died or t.panes.len <= 1
+        t.zoomed = false
+      end
+    end
+    ti += 1
+  end
+
+  if changed
+    kept_tabs = Array[Tab].new()
+    removed_tabs_before: I32 = 0
+    i: I32 = 0
+    while i < ws.tabs.len.to_i32
+      if ws.tabs[i.to_usize].panes.len > 0
+        kept_tabs.push(ws.tabs[i.to_usize])
+      elsif i < ws.active_tab
+        removed_tabs_before += 1
+      end
+      i += 1
+    end
+    ws.tabs = kept_tabs
+    if ws.tabs.len == 0
+      ws.active_tab = 0
+    else
+      ws.active_tab -= removed_tabs_before
+      if ws.active_tab >= ws.tabs.len.to_i32
+        ws.active_tab = ws.tabs.len.to_i32 - 1
+      elsif ws.active_tab < 0
+        ws.active_tab = 0
+      end
+    end
+  end
+  changed
+end
+
+def ws_refresh_probes(ws: Workspace, home_dir: String) -> Bool
+  changed = false
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      p = t.panes[pi]
+      old_cwd = p.probe.cwd_short
+      old_git = p.probe.git_branch
+      old_proc = p.probe.proc_name
+      old_proj = p.probe.project_badge
+      fg_pid = ptymod.pty_fg_pid(p.pty)
+      sp.refresh_pane_probe(p.probe, p.term.osc7_cwd, fg_pid, p.pty.child_pid, home_dir)
+      if p.probe.cwd_short != old_cwd or p.probe.git_branch != old_git or p.probe.proc_name != old_proc or p.probe.project_badge != old_proj
+        changed = true
+      end
+      pi += 1
+    end
+    ti += 1
+  end
+  changed
+end
+
+def ws_close_all(ws: Workspace) -> Void
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    t = ws.tabs[ti]
+    pi: Usize = 0
+    while pi < t.panes.len
+      ptymod.pty_close(t.panes[pi].pty)
+      pi += 1
+    end
+    ti += 1
+  end
+end

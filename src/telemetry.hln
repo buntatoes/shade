@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Zero-subprocess live system telemetry (CPU %, rolling sparkline, RAM used,
+# CPU temperature, GPU temperature & utilization) via Linux procfs/sysfs.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/str" as str
+
+extern "C" def tel_getuid() -> U32 = "getuid"
+
+const icon_cpu: U32 = 0xF4BC     # nf-oct-cpu (verified in JetBrainsMono NF)
+const icon_ram: U32 = 0xEFC5     # nf-fa-memory / nf-md-memory (verified)
+const icon_temp: U32 = 0xF2C9    # nf-fa-thermometer_half (verified)
+const icon_gpu: U32 = 0xF08AE    # nf-md-expansion_card (verified)
+
+class Telemetry
+  prev_total: U64
+  prev_idle: U64
+  has_prev_cpu: Bool
+  cpu_pct: I32
+  cpu_hist: StaticArray[I32, 8]
+  cpu_hist_len: I32
+
+  ram_used_mb: U64
+  ram_total_mb: U64
+  ram_pct: I32
+
+  cpu_temp_c: I32
+  gpu_temp_c: I32
+  gpu_busy_pct: I32
+
+  cpu_temp_path: String
+  gpu_temp_path: String
+  gpu_busy_path: String
+  sensors_probed: Bool
+
+  def initialize()
+    @prev_total = 0
+    @prev_idle = 0
+    @has_prev_cpu = false
+    @cpu_pct = 0
+    @cpu_hist = StaticArray[I32, 8].zero()
+    @cpu_hist_len = 0
+    @ram_used_mb = 0
+    @ram_total_mb = 0
+    @ram_pct = 0
+    @cpu_temp_c = -1
+    @gpu_temp_c = -1
+    @gpu_busy_pct = -1
+    @cpu_temp_path = ""
+    @gpu_temp_path = ""
+    @gpu_busy_path = ""
+    @sensors_probed = false
+  end
+end
+
+def parse_first_u64(s: String) -> U64?
+  t = str.trim(s)
+  i: Usize = 0
+  while i < t.len and (t[i] < 48 or t[i] > 57)
+    i += 1
+  end
+  if i >= t.len
+    return nil
+  end
+  acc: U64 = 0
+  while i < t.len and t[i] >= 48 and t[i] <= 57
+    d = (t[i] - 48).to_u64
+    if acc > (0xFFFFFFFFFFFFFFFF - d) / 10
+      return 0xFFFFFFFFFFFFFFFF
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  acc
+end
+
+def parse_proc_stat_line(line: String, out_total: Ptr[U64], out_idle: Ptr[U64]) -> Bool
+  if !str.starts_with(line, "cpu ")
+    return false
+  end
+  parts = str.split(line, 32)
+  nums = Array[U64].new()
+  i: Usize = 1
+  while i < parts.len
+    t = str.trim(parts[i])
+    if t.len > 0
+      v = str.parse_u64(t)
+      if v != nil
+        nums.push(v)
+      end
+    end
+    i += 1
+  end
+  if nums.len < 4
+    return false
+  end
+  total: U64 = 0
+  j: Usize = 0
+  while j < nums.len
+    total += nums[j]
+    j += 1
+  end
+  idle = nums[3]
+  if nums.len >= 5
+    idle += nums[4] # iowait
+  end
+  out_total.* = total
+  out_idle.* = idle
+  true
+end
+
+def parse_meminfo_text(text: String, out_used_mb: Ptr[U64], out_total_mb: Ptr[U64], out_pct: Ptr[I32]) -> Bool
+  total_kb: U64 = 0
+  avail_kb: U64 = 0
+  free_kb: U64 = 0
+  has_avail = false
+  lines = str.split(text, 10)
+  for line in lines
+    if str.starts_with(line, "MemTotal:")
+      v = parse_first_u64(line)
+      if v != nil
+        total_kb = v
+      end
+    elsif str.starts_with(line, "MemAvailable:")
+      v = parse_first_u64(line)
+      if v != nil
+        avail_kb = v
+        has_avail = true
+      end
+    elsif str.starts_with(line, "MemFree:")
+      v = parse_first_u64(line)
+      if v != nil
+        free_kb = v
+      end
+    end
+  end
+  if total_kb == 0
+    return false
+  end
+  if !has_avail
+    avail_kb = free_kb
+  end
+  used_kb: U64 = 0
+  if total_kb > avail_kb
+    used_kb = total_kb - avail_kb
+  end
+  out_used_mb.* = used_kb / 1024
+  out_total_mb.* = total_kb / 1024
+  pct: I32 = 0
+  if used_kb <= 0xFFFFFFFFFFFFFFFF / 100
+    pct = ((used_kb * 100) / total_kb).to_i32
+  else
+    pct = ((used_kb / 100) * 100 / (total_kb / 100)).to_i32
+  end
+  if pct < 0
+    pct = 0
+  elsif pct > 100
+    pct = 100
+  end
+  out_pct.* = pct
+  true
+end
+
+def parse_millideg_c(text: String) -> I32
+  t = str.trim(text)
+  if t.len == 0 or t[0] == 45 # '-' negative / disconnected sensor
+    return -1
+  end
+  v_opt = parse_first_u64(t)
+  if v_opt == nil
+    return -1
+  end
+  v: U64 = v_opt
+  if v > 250000
+    return -1
+  end
+  if v >= 1000
+    return ((v + 500) / 1000).to_i32
+  end
+  if v > 250
+    return -1
+  end
+  v.to_i32
+end
+
+def discover_sensors(tel: Telemetry) -> Void
+  tel.sensors_probed = true
+  idx: I32 = 0
+  while idx < 32
+    base = "/sys/class/hwmon/hwmon#{idx}"
+    name_path = "#{base}/name"
+    if fs.exists(name_path)
+      n_opt = fs.read_file(name_path)
+      if n_opt != nil
+        n = str.to_lower(str.trim(n_opt))
+        t1 = "#{base}/temp1_input"
+        t2 = "#{base}/temp2_input"
+        if tel.cpu_temp_path.len == 0 and (n == "k10temp" or n == "coretemp" or n == "zenpower" or n == "cpu_thermal" or n == "acpitz")
+          if fs.exists(t1)
+            tel.cpu_temp_path = t1
+          elsif fs.exists(t2)
+            tel.cpu_temp_path = t2
+          end
+        elsif tel.gpu_temp_path.len == 0 and (n == "amdgpu" or n == "nouveau" or n == "radeon" or n == "xe" or n == "i915")
+          if fs.exists(t1)
+            tel.gpu_temp_path = t1
+          elsif fs.exists(t2)
+            tel.gpu_temp_path = t2
+          end
+        end
+      end
+    end
+    idx += 1
+  end
+
+  if tel.cpu_temp_path.len == 0
+    tz0 = "/sys/class/thermal/thermal_zone0/temp"
+    if fs.exists(tz0)
+      tel.cpu_temp_path = tz0
+    end
+  end
+
+  c: I32 = 0
+  while c < 8
+    bp = "/sys/class/drm/card#{c}/device/gpu_busy_percent"
+    if fs.exists(bp)
+      tel.gpu_busy_path = bp
+      break
+    end
+    c += 1
+  end
+end
+
+def push_cpu_sample(tel: Telemetry, pct: I32) -> Void
+  v = pct
+  if v < 0
+    v = 0
+  elsif v > 100
+    v = 100
+  end
+  tel.cpu_pct = v
+  if tel.cpu_hist_len < 8
+    tel.cpu_hist[tel.cpu_hist_len.to_usize] = v
+    tel.cpu_hist_len += 1
+  else
+    i: Usize = 0
+    while i < 7
+      tel.cpu_hist[i] = tel.cpu_hist[i + 1]
+      i += 1
+    end
+    tel.cpu_hist[7] = v
+  end
+end
+
+def telemetry_refresh(tel: Telemetry) -> Void
+  if !tel.sensors_probed
+    discover_sensors(tel)
+  end
+
+  # CPU usage from /proc/stat
+  st_opt = fs.read_file("/proc/stat")
+  if st_opt != nil
+    st: String = st_opt
+    nl_opt = str.index_of(st, "\n")
+    first = st
+    if nl_opt != nil
+      nl: Usize = nl_opt
+      first = st.slice(0, nl).to_string
+    end
+    tot: U64 = 0
+    idl: U64 = 0
+    if parse_proc_stat_line(first, &tot, &idl)
+      if tel.has_prev_cpu and tot > tel.prev_total
+        dt = tot - tel.prev_total
+        di: U64 = 0
+        if idl > tel.prev_idle
+          di = idl - tel.prev_idle
+        end
+        busy: U64 = 0
+        if dt > di
+          busy = dt - di
+        end
+        pct = ((busy * 100) / dt).to_i32
+        push_cpu_sample(tel, pct)
+      end
+      tel.prev_total = tot
+      tel.prev_idle = idl
+      tel.has_prev_cpu = true
+    end
+  end
+
+  # RAM from /proc/meminfo
+  mi_opt = fs.read_file("/proc/meminfo")
+  if mi_opt != nil
+    um: U64 = 0
+    tm: U64 = 0
+    rp: I32 = 0
+    if parse_meminfo_text(mi_opt, &um, &tm, &rp)
+      tel.ram_used_mb = um
+      tel.ram_total_mb = tm
+      tel.ram_pct = rp
+    end
+  end
+
+  # CPU temp
+  if tel.cpu_temp_path.len > 0
+    ct_opt = fs.read_file(tel.cpu_temp_path)
+    if ct_opt != nil
+      tel.cpu_temp_c = parse_millideg_c(ct_opt)
+    else
+      tel.cpu_temp_c = -1
+    end
+  end
+
+  # GPU temp
+  if tel.gpu_temp_path.len > 0
+    gt_opt = fs.read_file(tel.gpu_temp_path)
+    if gt_opt != nil
+      tel.gpu_temp_c = parse_millideg_c(gt_opt)
+    else
+      tel.gpu_temp_c = -1
+    end
+  end
+
+  # GPU busy %
+  if tel.gpu_busy_path.len > 0
+    gb_opt = fs.read_file(tel.gpu_busy_path)
+    if gb_opt != nil
+      v_opt = parse_first_u64(gb_opt)
+      if v_opt != nil
+        gv = v_opt.to_i32
+        if gv < 0
+          gv = 0
+        elsif gv > 100
+          gv = 100
+        end
+        tel.gpu_busy_pct = gv
+      end
+    else
+      tel.gpu_busy_pct = -1
+    end
+  end
+end
+
+def format_ram_short(used_mb: U64) -> String
+  if used_mb >= 1024
+    tenths = (used_mb * 10) / 1024
+    whole = tenths / 10
+    frac = tenths % 10
+    return "#{whole}.#{frac}G"
+  end
+  "#{used_mb}M"
+end
+
+def spark_cp_for_pct(pct: I32) -> U32
+  lvl = (pct * 7) / 100
+  if lvl < 0
+    lvl = 0
+  elsif lvl > 7
+    lvl = 7
+  end
+  0x2581 + lvl.to_u32
+end
+
+def telemetry_runtime_dir() -> String
+  xdg = env.get("XDG_RUNTIME_DIR") ?? ""
+  if xdg.len > 0 and fs.is_dir(xdg)
+    return xdg
+  end
+  "/tmp"
+end
+
+def telemetry_env_path() -> String
+  uid = tel_getuid()
+  dir = telemetry_runtime_dir()
+  "#{dir}/shade-tel-#{uid}.env"
+end
+
+def telemetry_write_env(tel: Telemetry) -> Void
+  ram_s = format_ram_short(tel.ram_used_mb)
+  body = "SHADE_CPU=#{tel.cpu_pct}\nSHADE_RAM='#{ram_s}'\nSHADE_RAMP=#{tel.ram_pct}\nSHADE_CT=#{tel.cpu_temp_c}\nSHADE_GT=#{tel.gpu_temp_c}\n"
+  dst = telemetry_env_path()
+  tmp = "#{dst}.tmp"
+  if fs.write_file(tmp, body)
+    _ = fs.chmod(tmp, 384) # 0600 owner-only
+    if !fs.rename(tmp, dst)
+      _ = fs.write_file(dst, body)
+      _ = fs.remove(tmp)
+    end
+  else
+    _ = fs.write_file(dst, body)
+  end
+end

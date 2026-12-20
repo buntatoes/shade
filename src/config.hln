@@ -1,0 +1,740 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Ghostty-compatible plain-text configuration loader with built-in color
+# schemes and automatic Omarchy theme sync (~/.config/omarchy/current/theme/colors.toml).
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/str" as str
+
+const cursor_block: I32 = 0
+const cursor_bar: I32 = 1
+const cursor_underline: I32 = 2
+
+const bar_bottom: I32 = 0
+const bar_top: I32 = 1
+const bar_none: I32 = 2
+
+const widget_inline: I32 = 0
+const widget_right: I32 = 1
+const widget_bar: I32 = 2
+const widget_none: I32 = 3
+
+const os_logo_none: I32 = 0
+const os_logo_bar: I32 = 1
+const os_logo_prompt: I32 = 2
+const os_logo_both: I32 = 3
+
+class Config
+  theme_name: String
+  font_family: String
+  font_size: I32
+  padding_x: I32
+  padding_y: I32
+  scrollback_limit: I32
+  scroll_lines: I32
+  cursor_style: I32
+  cursor_blink: Bool
+  status_bar: I32
+  os_logo_mode: I32
+  bg_opacity_pct: I32
+  widget_position: I32
+  widget_cpu: Bool
+  widget_ram: Bool
+  widget_cpu_temp: Bool
+  widget_gpu_temp: Bool
+  widget_sparkline: Bool
+  shell_integration: Bool
+  shell: String
+  config_path: String
+
+  bg: U32
+  fg: U32
+  accent: U32
+  cursor_bg: U32
+  cursor_fg: U32
+  sel_bg: U32
+  sel_fg: U32
+  bar_bg: U32
+  bar_pill_bg: U32
+  border_color: U32
+  palette: StaticArray[U32, 16]
+
+  def initialize()
+    @theme_name = "auto"
+    @font_family = ""
+    @font_size = 15
+    @padding_x = 10
+    @padding_y = 8
+    @scrollback_limit = 10000
+    @scroll_lines = 3
+    @cursor_style = cursor_block
+    @cursor_blink = true
+    @status_bar = bar_bottom
+    @os_logo_mode = os_logo_none
+    @bg_opacity_pct = 100
+    @widget_position = widget_inline
+    @widget_cpu = true
+    @widget_ram = true
+    @widget_cpu_temp = true
+    @widget_gpu_temp = true
+    @widget_sparkline = true
+    @shell_integration = true
+    @shell = ""
+    @config_path = ""
+
+    @bg = 0x1A1B26
+    @fg = 0xC0CAF5
+    @accent = 0x7AA2F7
+    @cursor_bg = 0xC0CAF5
+    @cursor_fg = 0x1A1B26
+    @sel_bg = 0x33467C
+    @sel_fg = 0xC0CAF5
+    @bar_bg = 0x13141C
+    @bar_pill_bg = 0x24283B
+    @border_color = 0x292E42
+    @palette = StaticArray[U32, 16].zero()
+    apply_theme_preset(self, "tokyo-night")
+  end
+end
+
+def parse_config_value(raw: String) -> String
+  s = str.trim(raw)
+  if s.len == 0
+    return ""
+  end
+  # Quoted string value: strip surrounding quotes and ignore trailing inline comments
+  if s[0] == 34 or s[0] == 39
+    q = s[0]
+    out = Array[U8].new()
+    i: Usize = 1
+    while i < s.len
+      ch = s[i]
+      if q == 34 and ch == 92 and i + 1 < s.len
+        nxt = s[i + 1]
+        if nxt == 34 or nxt == 92
+          out.push(nxt)
+          i += 2
+          next
+        end
+      end
+      if ch == q
+        return out.as_slice.to_string
+      end
+      out.push(ch)
+      i += 1
+    end
+    return s
+  end
+
+  # Unquoted value: strip trailing "# comment" preceded by whitespace,
+  # while preserving leading hex prefixes (e.g. "#1a1b26" or "4 = #7aa2f7").
+  prev_non_ws: U8 = 0
+  seen_ws_after_token = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == 32 or ch == 9
+      if prev_non_ws != 0
+        seen_ws_after_token = true
+      end
+    elsif ch == 35 and seen_ws_after_token and prev_non_ws != 61
+      return str.trim(s.slice(0, i).to_string)
+    else
+      prev_non_ws = ch
+      seen_ws_after_token = false
+    end
+    i += 1
+  end
+  s
+end
+
+def hex_digit_val(ch: U8) -> I32
+  if ch >= 48 and ch <= 57
+    return (ch - 48).to_i32
+  elsif ch >= 65 and ch <= 70
+    return (ch - 55).to_i32
+  elsif ch >= 97 and ch <= 102
+    return (ch - 87).to_i32
+  end
+  -1
+end
+
+def parse_hex_color(raw: String) -> U32?
+  s = parse_config_value(raw)
+  if s.len > 0 and s[0] == 35
+    s = s.slice(1, s.len).to_string
+  elsif s.len >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88)
+    s = s.slice(2, s.len).to_string
+  end
+  if s.len == 3
+    r = hex_digit_val(s[0])
+    g = hex_digit_val(s[1])
+    b = hex_digit_val(s[2])
+    if r < 0 or g < 0 or b < 0
+      return nil
+    end
+    rr = ((r << 4) | r).to_u32
+    gg = ((g << 4) | g).to_u32
+    bb = ((b << 4) | b).to_u32
+    return (rr << 16) | (gg << 8) | bb
+  end
+  if s.len != 6
+    return nil
+  end
+  acc: U32 = 0
+  i: Usize = 0
+  while i < 6
+    v = hex_digit_val(s[i])
+    if v < 0
+      return nil
+    end
+    acc = (acc << 4) | v.to_u32
+    i += 1
+  end
+  acc
+end
+
+def clamp_byte_i32(v: I32) -> U32
+  if v < 0
+    return 0
+  elsif v > 255
+    return 255
+  end
+  v.to_u32
+end
+
+def darken_rgb(rgb: U32, factor_pct: I32) -> U32
+  f = factor_pct
+  if f < 0
+    f = 0
+  end
+  r = clamp_byte_i32((((rgb >> 16) & 0xFF).to_i32 * f) / 100)
+  g = clamp_byte_i32((((rgb >> 8) & 0xFF).to_i32 * f) / 100)
+  b = clamp_byte_i32(((rgb & 0xFF).to_i32 * f) / 100)
+  (r << 16) | (g << 8) | b
+end
+
+def blend_rgb_u32(a: U32, b: U32, pct_b: I32) -> U32
+  pb = pct_b
+  if pb < 0
+    pb = 0
+  elsif pb > 100
+    pb = 100
+  end
+  pa = 100 - pb
+  r = clamp_byte_i32(((((a >> 16) & 0xFF).to_i32 * pa) + (((b >> 16) & 0xFF).to_i32 * pb)) / 100)
+  g = clamp_byte_i32(((((a >> 8) & 0xFF).to_i32 * pa) + (((b >> 8) & 0xFF).to_i32 * pb)) / 100)
+  bl = clamp_byte_i32((((a & 0xFF).to_i32 * pa) + ((b & 0xFF).to_i32 * pb)) / 100)
+  (r << 16) | (g << 8) | bl
+end
+
+def apply_theme_preset(cfg: Config, name_in: String) -> Void
+  name = str.to_lower(str.trim(name_in))
+  if name == "catppuccin-mocha" or name == "catppuccin"
+    cfg.bg = 0x1E1E2E
+    cfg.fg = 0xCDD6F4
+    cfg.accent = 0x89B4FA
+    cfg.cursor_bg = 0xF5E0DC
+    cfg.cursor_fg = 0x1E1E2E
+    cfg.sel_bg = 0x45475A
+    cfg.sel_fg = 0xCDD6F4
+    cfg.palette[0] = 0x45475A
+    cfg.palette[1] = 0xF38BA8
+    cfg.palette[2] = 0xA6E3A1
+    cfg.palette[3] = 0xF9E2AF
+    cfg.palette[4] = 0x89B4FA
+    cfg.palette[5] = 0xF5C2E7
+    cfg.palette[6] = 0x94E2D5
+    cfg.palette[7] = 0xBAC2DE
+    cfg.palette[8] = 0x585B70
+    cfg.palette[9] = 0xF38BA8
+    cfg.palette[10] = 0xA6E3A1
+    cfg.palette[11] = 0xF9E2AF
+    cfg.palette[12] = 0x89B4FA
+    cfg.palette[13] = 0xF5C2E7
+    cfg.palette[14] = 0x94E2D5
+    cfg.palette[15] = 0xA6ADC8
+  elsif name == "gruvbox-dark" or name == "gruvbox"
+    cfg.bg = 0x282828
+    cfg.fg = 0xEBDBB2
+    cfg.accent = 0xFE8019
+    cfg.cursor_bg = 0xEBDBB2
+    cfg.cursor_fg = 0x282828
+    cfg.sel_bg = 0x504945
+    cfg.sel_fg = 0xEBDBB2
+    cfg.palette[0] = 0x282828
+    cfg.palette[1] = 0xCC241D
+    cfg.palette[2] = 0x98971A
+    cfg.palette[3] = 0xD79921
+    cfg.palette[4] = 0x458588
+    cfg.palette[5] = 0xB16286
+    cfg.palette[6] = 0x689D6A
+    cfg.palette[7] = 0xA89984
+    cfg.palette[8] = 0x928374
+    cfg.palette[9] = 0xFB4934
+    cfg.palette[10] = 0xB8BB26
+    cfg.palette[11] = 0xFABD2F
+    cfg.palette[12] = 0x83A598
+    cfg.palette[13] = 0xD3869B
+    cfg.palette[14] = 0x8EC07C
+    cfg.palette[15] = 0xEBDBB2
+  elsif name == "dracula"
+    cfg.bg = 0x282A36
+    cfg.fg = 0xF8F8F2
+    cfg.accent = 0xBD93F9
+    cfg.cursor_bg = 0xF8F8F2
+    cfg.cursor_fg = 0x282A36
+    cfg.sel_bg = 0x44475A
+    cfg.sel_fg = 0xF8F8F2
+    cfg.palette[0] = 0x21222C
+    cfg.palette[1] = 0xFF5555
+    cfg.palette[2] = 0x50FA7B
+    cfg.palette[3] = 0xF1FA8C
+    cfg.palette[4] = 0xBD93F9
+    cfg.palette[5] = 0xFF79C6
+    cfg.palette[6] = 0x8BE9FD
+    cfg.palette[7] = 0xF8F8F2
+    cfg.palette[8] = 0x6272A4
+    cfg.palette[9] = 0xFF6E6E
+    cfg.palette[10] = 0x69FF94
+    cfg.palette[11] = 0xFFFFA5
+    cfg.palette[12] = 0xD6ACFF
+    cfg.palette[13] = 0xFF92DF
+    cfg.palette[14] = 0xA4FFFF
+    cfg.palette[15] = 0xFFFFFF
+  elsif name == "nord"
+    cfg.bg = 0x2E3440
+    cfg.fg = 0xD8DEE9
+    cfg.accent = 0x88C0D0
+    cfg.cursor_bg = 0xD8DEE9
+    cfg.cursor_fg = 0x2E3440
+    cfg.sel_bg = 0x434C5E
+    cfg.sel_fg = 0xECEFF4
+    cfg.palette[0] = 0x3B4252
+    cfg.palette[1] = 0xBF616A
+    cfg.palette[2] = 0xA3BE8C
+    cfg.palette[3] = 0xEBCB8B
+    cfg.palette[4] = 0x81A1C1
+    cfg.palette[5] = 0xB48EAD
+    cfg.palette[6] = 0x88C0D0
+    cfg.palette[7] = 0xE5E9F0
+    cfg.palette[8] = 0x4C566A
+    cfg.palette[9] = 0xBF616A
+    cfg.palette[10] = 0xA3BE8C
+    cfg.palette[11] = 0xEBCB8B
+    cfg.palette[12] = 0x81A1C1
+    cfg.palette[13] = 0xB48EAD
+    cfg.palette[14] = 0x8FBCBB
+    cfg.palette[15] = 0xECEFF4
+  else
+    # Tokyo Night (default)
+    cfg.bg = 0x1A1B26
+    cfg.fg = 0xC0CAF5
+    cfg.accent = 0x7AA2F7
+    cfg.cursor_bg = 0xC0CAF5
+    cfg.cursor_fg = 0x1A1B26
+    cfg.sel_bg = 0x33467C
+    cfg.sel_fg = 0xC0CAF5
+    cfg.palette[0] = 0x15161E
+    cfg.palette[1] = 0xF7768E
+    cfg.palette[2] = 0x9ECE6A
+    cfg.palette[3] = 0xE0AF68
+    cfg.palette[4] = 0x7AA2F7
+    cfg.palette[5] = 0xBB9AF7
+    cfg.palette[6] = 0x7DCFFF
+    cfg.palette[7] = 0xA9B1D6
+    cfg.palette[8] = 0x414868
+    cfg.palette[9] = 0xF7768E
+    cfg.palette[10] = 0x9ECE6A
+    cfg.palette[11] = 0xE0AF68
+    cfg.palette[12] = 0x7AA2F7
+    cfg.palette[13] = 0xBB9AF7
+    cfg.palette[14] = 0x7DCFFF
+    cfg.palette[15] = 0xC0CAF5
+  end
+  cfg.bar_bg = darken_rgb(cfg.bg, 78)
+  cfg.bar_pill_bg = blend_rgb_u32(cfg.bg, cfg.fg, 12)
+  cfg.border_color = blend_rgb_u32(cfg.bg, cfg.fg, 18)
+end
+
+def try_load_omarchy_theme(cfg: Config) -> Bool
+  home = env.get("HOME") ?? ""
+  if home.len == 0
+    return false
+  end
+  p = "#{home}/.config/omarchy/current/theme/colors.toml"
+  if !fs.exists(p)
+    return false
+  end
+  raw_opt = fs.read_file(p)
+  if raw_opt == nil
+    return false
+  end
+  raw: String = raw_opt
+
+  applied = false
+  lines = str.split(raw, 10)
+  for line in lines
+    t = str.trim(line)
+    if t.len == 0 or t[0] == 35
+      next
+    end
+    eq_opt = str.index_of(t, "=")
+    if eq_opt == nil
+      next
+    end
+    eq: Usize = eq_opt
+    k = str.to_lower(str.trim(t.slice(0, eq).to_string))
+    v = str.trim(t.slice(eq + 1, t.len).to_string)
+    c_opt = parse_hex_color(v)
+    if c_opt == nil
+      next
+    end
+    c: U32 = c_opt
+    if k == "background"
+      cfg.bg = c
+      cfg.cursor_fg = c
+      applied = true
+    elsif k == "foreground"
+      cfg.fg = c
+      applied = true
+    elsif k == "accent"
+      cfg.accent = c
+      applied = true
+    elsif k == "cursor"
+      cfg.cursor_bg = c
+    elsif k == "selection_background"
+      cfg.sel_bg = c
+    elsif k == "selection_foreground"
+      cfg.sel_fg = c
+    elsif str.starts_with(k, "color")
+      idx_opt = str.parse_u64(k.slice(5, k.len).to_string)
+      if idx_opt != nil and idx_opt < 16
+        cfg.palette[idx_opt.to_usize] = c
+      end
+    end
+  end
+  if applied
+    cfg.bar_bg = darken_rgb(cfg.bg, 78)
+    cfg.bar_pill_bg = blend_rgb_u32(cfg.bg, cfg.fg, 12)
+    cfg.border_color = blend_rgb_u32(cfg.bg, cfg.fg, 18)
+  end
+  applied
+end
+
+def parse_bool_cfg(v: String) -> Bool
+  low = str.to_lower(str.trim(v))
+  low == "true" or low == "1" or low == "yes" or low == "on"
+end
+
+def parse_opacity_pct(raw: String) -> I32?
+  s = str.trim(parse_config_value(raw))
+  if s.len == 0
+    return nil
+  end
+  is_pct = false
+  if s[s.len - 1] == 37 # '%'
+    is_pct = true
+    s = str.trim(s.slice(0, s.len - 1).to_string)
+    if s.len == 0
+      return nil
+    end
+  end
+
+  whole: I32 = 0
+  frac: I32 = 0
+  frac_scale: I32 = 1000
+  seen_dot = false
+  has_digit = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch >= 48 and ch <= 57
+      has_digit = true
+      d = (ch - 48).to_i32
+      if !seen_dot
+        if whole < 10000
+          whole = whole * 10 + d
+        end
+      elsif frac_scale > 1
+        frac_scale = frac_scale / 10
+        frac = frac + d * frac_scale
+      end
+    elsif ch == 46 and !seen_dot
+      seen_dot = true
+    else
+      return nil
+    end
+    i += 1
+  end
+  if !has_digit
+    return nil
+  end
+
+  pct: I32 = 100
+  if is_pct
+    pct = whole
+    if frac >= 500
+      pct += 1
+    end
+  elsif seen_dot or whole <= 1
+    pct = (whole * 1000 + frac + 5) / 10
+  else
+    pct = whole
+  end
+  if pct < 0
+    pct = 0
+  elsif pct > 100
+    pct = 100
+  end
+  pct
+end
+
+def cfg_bg_alpha(cfg: Config) -> U32
+  pct = cfg.bg_opacity_pct
+  if pct < 0
+    pct = 0
+  elsif pct > 100
+    pct = 100
+  end
+  ((pct * 255 + 50) / 100).to_u32
+end
+
+def cfg_show_logo_bar(cfg: Config) -> Bool
+  cfg.os_logo_mode == os_logo_bar or cfg.os_logo_mode == os_logo_both
+end
+
+def cfg_show_logo_prompt(cfg: Config) -> Bool
+  cfg.os_logo_mode == os_logo_prompt or cfg.os_logo_mode == os_logo_both
+end
+
+def parse_widget_tokens(cfg: Config, raw: String) -> Void
+  low = str.to_lower(raw)
+  cfg.widget_cpu = false
+  cfg.widget_ram = false
+  cfg.widget_cpu_temp = false
+  cfg.widget_gpu_temp = false
+  cfg.widget_sparkline = true
+
+  start: Usize = 0
+  i: Usize = 0
+  while i <= low.len
+    at_end = (i == low.len)
+    is_sep = at_end
+    if !at_end
+      ch = low[i]
+      is_sep = (ch == 44 or ch == 32 or ch == 9 or ch == 59)
+    end
+    if is_sep
+      if i > start
+        tok = low.slice(start, i).to_string
+        if tok == "cpu"
+          cfg.widget_cpu = true
+        elsif tok == "ram" or tok == "mem"
+          cfg.widget_ram = true
+        elsif tok == "temp" or tok == "cpu_temp" or tok == "cpu-temp" or tok == "cputemp"
+          cfg.widget_cpu_temp = true
+        elsif tok == "gpu" or tok == "gpu_temp" or tok == "gpu-temp" or tok == "gputemp"
+          cfg.widget_gpu_temp = true
+        elsif tok == "nospark" or tok == "no-spark" or tok == "no_spark"
+          cfg.widget_sparkline = false
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+end
+
+def apply_config_text(cfg: Config, text: String) -> Void
+  lines = str.split(text, 10)
+  for line in lines
+    t = str.trim(line)
+    if t.len == 0 or t[0] == 35
+      next
+    end
+    eq_opt = str.index_of(t, "=")
+    if eq_opt == nil
+      next
+    end
+    eq: Usize = eq_opt
+    k = str.to_lower(str.trim(t.slice(0, eq).to_string))
+    raw_v = t.slice(eq + 1, t.len).to_string
+    v = parse_config_value(raw_v)
+
+    if k == "theme"
+      cfg.theme_name = v
+      low = str.to_lower(v)
+      if low == "auto" or low == "omarchy"
+        apply_theme_preset(cfg, "tokyo-night")
+        _ = try_load_omarchy_theme(cfg)
+      else
+        apply_theme_preset(cfg, v)
+      end
+    elsif k == "font-family"
+      cfg.font_family = v
+    elsif k == "font-size"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 8 and n_opt <= 40
+        cfg.font_size = n_opt.to_i32
+      end
+    elsif k == "window-padding-x"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 0 and n_opt <= 64
+        cfg.padding_x = n_opt.to_i32
+      end
+    elsif k == "window-padding-y"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 0 and n_opt <= 64
+        cfg.padding_y = n_opt.to_i32
+      end
+    elsif k == "scrollback-limit"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 0 and n_opt <= 200000
+        cfg.scrollback_limit = n_opt.to_i32
+      end
+    elsif k == "scroll-lines" or k == "mouse-scroll-multiplier"
+      n_opt = str.parse_i64(v)
+      if n_opt != nil and n_opt >= 1 and n_opt <= 20
+        cfg.scroll_lines = n_opt.to_i32
+      end
+    elsif k == "cursor-style"
+      low = str.to_lower(v)
+      if low == "bar"
+        cfg.cursor_style = cursor_bar
+      elsif low == "underline"
+        cfg.cursor_style = cursor_underline
+      else
+        cfg.cursor_style = cursor_block
+      end
+    elsif k == "cursor-style-blink"
+      cfg.cursor_blink = parse_bool_cfg(v)
+    elsif k == "status-bar"
+      low = str.to_lower(v)
+      if low == "top"
+        cfg.status_bar = bar_top
+      elsif low == "none" or low == "off"
+        cfg.status_bar = bar_none
+      else
+        cfg.status_bar = bar_bottom
+      end
+    elsif k == "show-os-logo" or k == "os-logo"
+      low = str.to_lower(v)
+      if low == "none" or low == "off" or low == "false" or low == "0" or low == "no"
+        cfg.os_logo_mode = os_logo_none
+      elsif low == "bar" or low == "status" or low == "bottom"
+        cfg.os_logo_mode = os_logo_bar
+      elsif low == "prompt" or low == "inline" or low == "cursor"
+        cfg.os_logo_mode = os_logo_prompt
+      elsif low == "both" or low == "all" or low == "true" or low == "1" or low == "yes" or low == "on"
+        cfg.os_logo_mode = os_logo_both
+      end
+    elsif k == "background-opacity" or k == "opacity"
+      op = parse_opacity_pct(v)
+      if op != nil
+        cfg.bg_opacity_pct = op
+      end
+    elsif k == "widget-position"
+      low = str.to_lower(v)
+      if low == "right" or low == "prompt"
+        cfg.widget_position = widget_right
+      elsif low == "bar"
+        cfg.widget_position = widget_bar
+      elsif low == "none" or low == "off"
+        cfg.widget_position = widget_none
+      else
+        cfg.widget_position = widget_inline
+      end
+    elsif k == "widgets"
+      parse_widget_tokens(cfg, v)
+    elsif k == "shell-integration"
+      cfg.shell_integration = parse_bool_cfg(v)
+    elsif k == "shell" or k == "command"
+      cfg.shell = v
+    elsif k == "background"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.bg = c
+        cfg.bar_bg = darken_rgb(cfg.bg, 78)
+        cfg.bar_pill_bg = blend_rgb_u32(cfg.bg, cfg.fg, 12)
+        cfg.border_color = blend_rgb_u32(cfg.bg, cfg.fg, 18)
+      end
+    elsif k == "foreground"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.fg = c
+        cfg.bar_pill_bg = blend_rgb_u32(cfg.bg, cfg.fg, 12)
+        cfg.border_color = blend_rgb_u32(cfg.bg, cfg.fg, 18)
+      end
+    elsif k == "accent"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.accent = c
+      end
+    elsif k == "cursor-color"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.cursor_bg = c
+      end
+    elsif k == "cursor-text"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.cursor_fg = c
+      end
+    elsif k == "selection-background"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.sel_bg = c
+      end
+    elsif k == "selection-foreground"
+      c = parse_hex_color(v)
+      if c != nil
+        cfg.sel_fg = c
+      end
+    elsif k == "palette"
+      # Ghostty syntax: palette = 4=#7aa2f7
+      eq2_opt = str.index_of(v, "=")
+      if eq2_opt != nil
+        eq2: Usize = eq2_opt
+        if eq2 > 0
+          idx_opt = str.parse_u64(str.trim(v.slice(0, eq2).to_string))
+          c_opt = parse_hex_color(v.slice(eq2 + 1, v.len).to_string)
+          if idx_opt != nil and c_opt != nil and idx_opt < 16
+            cfg.palette[idx_opt.to_usize] = c_opt
+          end
+        end
+      end
+    end
+  end
+end
+
+def load_config(override_path: String) -> Config
+  cfg = Config.new()
+  # Auto-sync Omarchy theme first if available
+  _ = try_load_omarchy_theme(cfg)
+
+  p = override_path
+  if p.len == 0
+    xdg = env.get("XDG_CONFIG_HOME") ?? ""
+    if xdg.len > 0
+      p = "#{xdg}/shade/config"
+    else
+      home = env.get("HOME") ?? ""
+      if home.len > 0
+        p = "#{home}/.config/shade/config"
+      end
+    end
+  end
+  cfg.config_path = p
+
+  if p.len > 0 and fs.exists(p)
+    txt_opt = fs.read_file(p)
+    if txt_opt != nil
+      txt: String = txt_opt
+      apply_config_text(cfg, txt)
+    end
+  end
+  cfg
+end

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Shade
+GenericName=Terminal
+Comment=Fast native terminal emulator written in H
+TryExec=shade
+Exec=shade
+Icon=shade
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=shade
+StartupNotify=true
+X-TerminalArgExec=-e
+X-TerminalArgDir=--dir=
+X-TerminalArgTitle=--title=
+X-TerminalArgAppId=--app-id=

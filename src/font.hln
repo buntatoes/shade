@@ -1,0 +1,1602 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Monospace Nerd Font rasterizer powered by dlopen("libfreetype.so.6") with
+# Regular/Bold/Italic/Fallback faces, UTF-8 glyph cache, crisp Powerline &
+# box-drawing rasterizer, and built-in fallback icons (Arch, FreeBSD, folder, git).
+
+import "std/env" as env
+import "std/str" as str
+import "sysprobe" as sp
+
+extern "C" def sf_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+extern "C" def sf_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+extern "C" def sf_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+extern "C" def sf_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def sf_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def sf_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def sf_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def sf_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+
+const sf_rtld_lazy: I32 = 1
+const sf_load_render_light: I32 = 0x10004
+
+# x86_64 FreeType2 ABI offsets verified against <freetype/freetype.h>
+const sf_off_face_glyph: Usize = 152
+const sf_off_face_size: Usize = 160
+const sf_off_slot_advance: Usize = 128
+const sf_off_slot_bitmap: Usize = 152
+const sf_off_slot_left: Usize = 192
+const sf_off_slot_top: Usize = 196
+const sf_off_size_ascender: Usize = 48
+const sf_off_bitmap_num_grays: Usize = 24
+const sf_off_bitmap_pixel_mode: Usize = 26
+
+const sf_pixel_mode_mono: U8 = 1
+const sf_pixel_mode_gray: U8 = 2
+const sf_pixel_mode_gray2: U8 = 3
+const sf_pixel_mode_gray4: U8 = 4
+const sf_pixel_mode_bgra: U8 = 7
+
+const sf_cache_cap: Usize = 2048
+const sf_pool_cap: Usize = 8388608
+
+struct GlyphEntry
+  used: Bool
+  missing: Bool
+  is_color: Bool
+  key: U64
+  width: I32
+  rows: I32
+  left: I32
+  top: I32
+  advance: I32
+  pool_off: Usize
+end
+
+struct TermFont
+  ready: Bool
+  has_ft: Bool
+  dl_handle: Ptr[U8]?
+  ft_lib: Ptr[U8]?
+  face_reg: Ptr[U8]?
+  face_bold: Ptr[U8]?
+  face_italic: Ptr[U8]?
+  face_fallback: Ptr[U8]?
+  fn_init: Ptr[U8]?
+  fn_done: Ptr[U8]?
+  fn_new_face: Ptr[U8]?
+  fn_done_face: Ptr[U8]?
+  fn_set_sizes: Ptr[U8]?
+  fn_load_char: Ptr[U8]?
+  fn_char_index: Ptr[U8]?
+  alpha_pool: Ptr[U8]?
+  alpha_used: Usize
+  cache: Ptr[GlyphEntry]?
+  px_size: I32
+  cell_w: I32
+  cell_h: I32
+  baseline: I32
+  label: StaticArray[U8, 64]
+  label_len: Usize
+end
+
+@[nogc]
+def sf_read_ptr(base: Ptr[U8], off: Usize) -> Ptr[U8]?
+  p = bitcast[Ptr[Ptr[U8]?]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_i32(base: Ptr[U8], off: Usize) -> I32
+  p = bitcast[Ptr[I32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_u32(base: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_u8(base: Ptr[U8], off: Usize) -> U8
+  base[off]
+end
+
+@[nogc]
+def sf_read_u16(base: Ptr[U8], off: Usize) -> U16
+  p = bitcast[Ptr[U16]](&base[off])
+  p.*
+end
+
+@[nogc]
+def sf_read_i64(base: Ptr[U8], off: Usize) -> I64
+  p = bitcast[Ptr[I64]](&base[off])
+  p.*
+end
+
+# East Asian Wide, Fullwidth, and standard Emoji blocks rendered across 2 cells.
+@[nogc]
+def sf_is_wide_cp(cp: U32) -> Bool
+  if cp < 0x1100
+    return false
+  end
+  if (cp >= 0x1100 and cp <= 0x115F) or cp == 0x2329 or cp == 0x232A
+    return true
+  end
+  if (cp >= 0x2E80 and cp <= 0x303E) or (cp >= 0x3041 and cp <= 0x33FF)
+    return true
+  end
+  if (cp >= 0x3400 and cp <= 0x4DBF) or (cp >= 0x4E00 and cp <= 0xA4CF)
+    return true
+  end
+  if (cp >= 0xA960 and cp <= 0xA97C) or (cp >= 0xAC00 and cp <= 0xD7A3)
+    return true
+  end
+  if (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE19)
+    return true
+  end
+  if (cp >= 0xFE30 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60)
+    return true
+  end
+  if (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF)
+    return true
+  end
+  cp >= 0x20000 and cp <= 0x3FFFD
+end
+
+@[nogc]
+def sf_copy_label(fe: Ptr[TermFont], s: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 63 and s[i] != 0
+    fe.label[i] = s[i]
+    i += 1
+  end
+  fe.label[i] = 0
+  fe.label_len = i
+end
+
+@[nogc]
+def sf_try_face(fe: Ptr[TermFont], path: Ptr[U8], out_face: Ptr[Ptr[U8]?]) -> Bool
+  if sf_access(path, 4) != 0
+    return false
+  end
+  lib_opt = fe.ft_lib
+  fn_opt = fe.fn_new_face
+  if lib_opt == nil or fn_opt == nil
+    return false
+  end
+  lib_p: Ptr[U8] = lib_opt
+  cb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I64, Ptr[Ptr[U8]?]) -> I32](fn_opt)
+  rc = cb(lib_p, path, 0, out_face)
+  rc == 0 and out_face.* != nil
+end
+
+def sf_open_candidate_list(fe: Ptr[TermFont], paths: Array[String], out_face: Ptr[Ptr[U8]?]) -> Bool
+  i: Usize = 0
+  while i < paths.len
+    if sf_try_face(fe, paths[i].cstr, out_face)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
+  p = px
+  if p < 8
+    p = 8
+  elsif p > 144
+    p = 144
+  end
+  fe.px_size = p
+  fe.alpha_used = 0
+  c_opt = fe.cache
+  if c_opt != nil
+    cp: Ptr[GlyphEntry] = c_opt
+    _ = sf_memset(bitcast[Ptr[U8]](cp), 0, sf_cache_cap * sizeof[GlyphEntry]())
+  end
+
+  extra = (p + 4) / 8
+  if extra < 2
+    extra = 2
+  end
+
+  sz_fn_opt = fe.fn_set_sizes
+  if !fe.has_ft or sz_fn_opt == nil
+    fe.cell_w = (p * 6 + 5) / 10
+    if fe.cell_w < 5
+      fe.cell_w = 5
+    end
+    fe.cell_h = (p * 128) / 100 + extra
+    if fe.cell_h < p + extra * 2
+      fe.cell_h = p + extra * 2
+    end
+    fe.baseline = p
+    return
+  end
+
+  set_sz = bitcast[@[nogc] Fn(Ptr[U8], U32, U32) -> I32](sz_fn_opt)
+  fr_opt = fe.face_reg
+  if fr_opt != nil
+    fp: Ptr[U8] = fr_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  fb_opt = fe.face_bold
+  if fb_opt != nil
+    fp: Ptr[U8] = fb_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  fi_opt = fe.face_italic
+  if fi_opt != nil
+    fp: Ptr[U8] = fi_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+  ff_opt = fe.face_fallback
+  if ff_opt != nil
+    fp: Ptr[U8] = ff_opt
+    _ = set_sz(fp, 0, p.to_u32)
+  end
+
+  # Measure 'M' advance and ascender for exact monospace grid metrics at physical DPI
+  adv: I32 = (p * 6 + 5) / 10
+  asc: I32 = (p * 82) / 100
+  lc_opt = fe.fn_load_char
+  if fr_opt != nil and lc_opt != nil
+    fp: Ptr[U8] = fr_opt
+    load_cb = bitcast[@[nogc] Fn(Ptr[U8], U64, I32) -> I32](lc_opt)
+    if load_cb(fp, 77, sf_load_render_light) == 0
+      slot_opt = sf_read_ptr(fp, sf_off_face_glyph)
+      if slot_opt != nil
+        slot: Ptr[U8] = slot_opt
+        a64 = sf_read_i64(slot, sf_off_slot_advance)
+        a_px = ((a64 + 32) >> 6).to_i32
+        if a_px >= 4 and a_px <= 160
+          adv = a_px
+        end
+      end
+    end
+    sz_opt = sf_read_ptr(fp, sf_off_face_size)
+    if sz_opt != nil
+      szp: Ptr[U8] = sz_opt
+      a2 = ((sf_read_i64(szp, sf_off_size_ascender) + 32) >> 6).to_i32
+      if a2 > 4 and a2 <= p + p / 4 + 8
+        asc = a2
+      end
+    end
+  end
+  fe.cell_w = adv
+  fe.cell_h = (p * 128) / 100 + extra
+  if fe.cell_h < p + extra * 2
+    fe.cell_h = p + extra * 2
+  end
+  bl = asc + extra
+  if bl > fe.cell_h - extra
+    bl = fe.cell_h - extra
+  end
+  if bl < 4
+    bl = 4
+  end
+  fe.baseline = bl
+end
+
+def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) -> Bool
+  fe.* = TermFont.zero()
+  sf_copy_label(fe, "Bitmap 8x16")
+  fe.ready = true
+
+  dl_opt = sf_dlopen("libfreetype.so.6", sf_rtld_lazy)
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/usr/local/lib/libfreetype.so.6", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    hb_prefix = env.get_or("HOMEBREW_PREFIX", "")
+    if hb_prefix.len > 0
+      hb_lib = "#{hb_prefix}/lib/libfreetype.so.6"
+      dl_opt = sf_dlopen(hb_lib.cstr, sf_rtld_lazy)
+    end
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/opt/homebrew/lib/libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = sf_dlopen("/usr/local/lib/libfreetype.6.dylib", sf_rtld_lazy)
+  end
+  if dl_opt == nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  fe.dl_handle = dl
+
+  f_init = sf_dlsym(dl, "FT_Init_FreeType")
+  f_done = sf_dlsym(dl, "FT_Done_FreeType")
+  f_new = sf_dlsym(dl, "FT_New_Face")
+  f_done_face = sf_dlsym(dl, "FT_Done_Face")
+  f_sizes = sf_dlsym(dl, "FT_Set_Pixel_Sizes")
+  f_load = sf_dlsym(dl, "FT_Load_Char")
+  f_cidx = sf_dlsym(dl, "FT_Get_Char_Index")
+  if f_init == nil or f_done == nil or f_new == nil or f_done_face == nil or f_sizes == nil or f_load == nil
+    _ = sf_dlclose(dl)
+    fe.dl_handle = nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.fn_init = f_init
+  fe.fn_done = f_done
+  fe.fn_new_face = f_new
+  fe.fn_done_face = f_done_face
+  fe.fn_set_sizes = f_sizes
+  fe.fn_load_char = f_load
+  fe.fn_char_index = f_cidx
+
+  init_cb = bitcast[@[nogc] Fn(Ptr[Ptr[U8]?]) -> I32](f_init)
+  lib_p: Ptr[U8]? = nil
+  if init_cb(&lib_p) != 0 or lib_p == nil
+    _ = sf_dlclose(dl)
+    fe.dl_handle = nil
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.ft_lib = lib_p
+
+  home = env.get("HOME") ?? ""
+  pref = str.to_lower(preferred_family)
+  reg: Ptr[U8]? = nil
+  bold: Ptr[U8]? = nil
+  ital: Ptr[U8]? = nil
+
+  # Prefer user-selected font family if requested
+  if str.contains(pref, "maple")
+    _ = sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/MapleMono-NF-CN-Regular.ttf",
+      "/usr/local/share/fonts/MapleMono-NF-CN-Regular.ttf",
+      "#{home}/.local/share/fonts/MapleMono-NF-CN-Regular.ttf"
+    ], &reg)
+    if reg != nil
+      sf_copy_label(fe, "Maple Mono NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/MapleMono-NF-CN-Bold.ttf",
+        "/usr/local/share/fonts/MapleMono-NF-CN-Bold.ttf",
+        "#{home}/.local/share/fonts/MapleMono-NF-CN-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/MapleMono-NF-CN-Italic.ttf",
+        "/usr/local/share/fonts/MapleMono-NF-CN-Italic.ttf",
+        "#{home}/.local/share/fonts/MapleMono-NF-CN-Italic.ttf"
+      ], &ital)
+    end
+  elsif str.contains(pref, "fira")
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Regular.ttf",
+      "#{home}/.local/share/fonts/FiraCodeNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "FiraCode NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/FiraCodeNerdFont-Bold.ttf",
+        "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Bold.ttf",
+        "#{home}/.local/share/fonts/FiraCodeNerdFont-Bold.ttf"
+      ], &bold)
+    end
+  elsif str.contains(pref, "hack")
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/HackNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/HackNerdFontMono-Regular.ttf",
+      "#{home}/.local/share/fonts/HackNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Hack NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/HackNerdFont-Bold.ttf",
+        "#{home}/.local/share/fonts/HackNerdFont-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/HackNerdFont-Italic.ttf",
+        "#{home}/.local/share/fonts/HackNerdFont-Italic.ttf"
+      ], &ital)
+    end
+  elsif str.contains(pref, "iosevka")
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/IosevkaNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf",
+      "#{home}/.local/share/fonts/IosevkaNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Iosevka NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/IosevkaNerdFont-Bold.ttf",
+        "#{home}/.local/share/fonts/IosevkaNerdFont-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/IosevkaNerdFont-Italic.ttf",
+        "#{home}/.local/share/fonts/IosevkaNerdFont-Italic.ttf"
+      ], &ital)
+    end
+  elsif str.contains(pref, "caskaydia") or str.contains(pref, "cascadia")
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf",
+      "#{home}/.local/share/fonts/CaskaydiaCoveNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "CaskaydiaCove NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Bold.ttf",
+        "#{home}/.local/share/fonts/CaskaydiaCoveNerdFont-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Italic.ttf",
+        "#{home}/.local/share/fonts/CaskaydiaCoveNerdFont-Italic.ttf"
+      ], &ital)
+    end
+  elsif str.contains(pref, "dejavu")
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+      "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+    ], &reg)
+      sf_copy_label(fe, "DejaVu Sans Mono")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/local/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"
+      ], &bold)
+    end
+  end
+
+  if reg == nil
+    if sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
+      "/usr/local/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Regular.ttf",
+      "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "JetBrainsMono NF")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf",
+        "/usr/local/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Bold.ttf",
+        "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Bold.ttf"
+      ], &bold)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Italic.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Italic.ttf",
+        "/usr/local/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Italic.ttf",
+        "#{home}/.local/share/fonts/JetBrainsMonoNerdFont-Italic.ttf"
+      ], &ital)
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/MapleMono-NF-CN-Regular.ttf",
+      "#{home}/.local/share/fonts/MapleMono-NF-CN-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Maple Mono NF")
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Bold.ttf"], &bold)
+      _ = sf_open_candidate_list(fe, ["/usr/share/fonts/TTF/MapleMono-NF-CN-Italic.ttf"], &ital)
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/HackNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/IosevkaNerdFont-Regular.ttf",
+      "/usr/share/fonts/TTF/MesloLGSNerdFont-Regular.ttf"
+    ], &reg)
+      sf_copy_label(fe, "Nerd Font")
+    elsif sf_open_candidate_list(fe, [
+      "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+      "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+      "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+      "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+      "/usr/local/share/fonts/Liberation/LiberationMono-Regular.ttf",
+      "/System/Library/Fonts/SFNSMono.ttf",
+      "/System/Library/Fonts/Supplemental/Courier New.ttf"
+    ], &reg)
+      sf_copy_label(fe, "System Mono")
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/local/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"
+      ], &bold)
+    end
+  end
+
+  if reg == nil
+    term_font_close(fe)
+    fe.ready = true
+    sf_copy_label(fe, "Bitmap 8x16")
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.face_reg = reg
+  fe.face_bold = bold
+  fe.face_italic = ital
+
+  # Symbol / broad Unicode fallback face
+  fb: Ptr[U8]? = nil
+  _ = sf_open_candidate_list(fe, [
+    "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
+  ], &fb)
+  fe.face_fallback = fb
+
+  pool_opt = sf_calloc(sf_pool_cap, 1)
+  cache_opt = sf_calloc(sf_cache_cap, sizeof[GlyphEntry]())
+  if pool_opt == nil or cache_opt == nil
+    if pool_opt != nil
+      sf_free(pool_opt)
+    end
+    if cache_opt != nil
+      sf_free(cache_opt)
+    end
+    term_font_close(fe)
+    fe.ready = true
+    sf_copy_label(fe, "Bitmap 8x16")
+    sf_apply_pixel_size(fe, px_size)
+    return false
+  end
+  fe.alpha_pool = pool_opt
+  fe.cache = bitcast[Ptr[GlyphEntry]](cache_opt)
+  fe.has_ft = true
+  sf_apply_pixel_size(fe, px_size)
+  true
+end
+
+@[nogc]
+def term_font_close(fe: Ptr[TermFont]) -> Void
+  df_opt = fe.fn_done_face
+  if df_opt != nil
+    df = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](df_opt)
+    fr_opt = fe.face_reg
+    if fr_opt != nil
+      p: Ptr[U8] = fr_opt
+      _ = df(p)
+      fe.face_reg = nil
+    end
+    fb_opt = fe.face_bold
+    if fb_opt != nil
+      p: Ptr[U8] = fb_opt
+      _ = df(p)
+      fe.face_bold = nil
+    end
+    fi_opt = fe.face_italic
+    if fi_opt != nil
+      p: Ptr[U8] = fi_opt
+      _ = df(p)
+      fe.face_italic = nil
+    end
+    ff_opt = fe.face_fallback
+    if ff_opt != nil
+      p: Ptr[U8] = ff_opt
+      _ = df(p)
+      fe.face_fallback = nil
+    end
+  end
+  lp_opt = fe.ft_lib
+  dn_opt = fe.fn_done
+  if lp_opt != nil and dn_opt != nil
+    dl = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](dn_opt)
+    lp: Ptr[U8] = lp_opt
+    _ = dl(lp)
+    fe.ft_lib = nil
+  end
+  if fe.alpha_pool != nil
+    sf_free(fe.alpha_pool)
+    fe.alpha_pool = nil
+  end
+  if fe.cache != nil
+    sf_free(bitcast[Ptr[U8]](fe.cache))
+    fe.cache = nil
+  end
+  dh_opt = fe.dl_handle
+  if dh_opt != nil
+    dh: Ptr[U8] = dh_opt
+    _ = sf_dlclose(dh)
+    fe.dl_handle = nil
+  end
+  fe.has_ft = false
+end
+
+@[nogc]
+def sf_has_glyph(fe: Ptr[TermFont], face: Ptr[U8], cp: U32) -> Bool
+  ci_opt = fe.fn_char_index
+  if ci_opt == nil
+    return true
+  end
+  cb = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U32](ci_opt)
+  cb(face, cp.to_u64) != 0
+end
+
+# Unpack a FreeType bitmap (GRAY, MONO, GRAY2, GRAY4, or premultiplied BGRA)
+# into top-down row order in dst, handling negative pitch (bottom-up bitmaps)
+# and rejecting malformed or oversized dimensions.
+@[nogc]
+def sf_unpack_ft_bitmap(
+  src_buf: Ptr[U8],
+  bm_rows: I32,
+  bm_width: I32,
+  bm_pitch: I32,
+  pixel_mode: U8,
+  num_grays: U16,
+  dst: Ptr[U8],
+  dst_cap: Usize,
+  out_bytes: Ptr[Usize],
+  out_is_color: Ptr[Bool]
+) -> Bool
+  out_bytes.* = 0
+  out_is_color.* = false
+  if bm_rows <= 0 or bm_width <= 0
+    return true
+  end
+  if bm_rows > 2048 or bm_width > 2048
+    return false
+  end
+  abs_pitch = bm_pitch
+  if abs_pitch < 0
+    abs_pitch = -abs_pitch
+  end
+  if abs_pitch <= 0
+    return false
+  end
+
+  if pixel_mode == sf_pixel_mode_bgra
+    if abs_pitch < bm_width * 4
+      return false
+    end
+    need64 = bm_rows.to_u64 * bm_width.to_u64 * 4
+    if need64 > dst_cap.to_u64
+      return false
+    end
+    row_bytes = (bm_width * 4).to_usize
+    ry: I32 = 0
+    while ry < bm_rows
+      src_ry = ry
+      if bm_pitch < 0
+        src_ry = bm_rows - 1 - ry
+      end
+      row_src = &src_buf[(src_ry.to_usize * abs_pitch.to_usize)]
+      row_dst = &dst[(ry.to_usize * row_bytes)]
+      _ = sf_memcpy(row_dst, row_src, row_bytes)
+      ry += 1
+    end
+    out_bytes.* = need64.to_usize
+    out_is_color.* = true
+    return true
+  end
+
+  need64 = bm_rows.to_u64 * bm_width.to_u64
+  if need64 > dst_cap.to_u64
+    return false
+  end
+
+  if pixel_mode == sf_pixel_mode_gray
+    if abs_pitch < bm_width
+      return false
+    end
+    ry: I32 = 0
+    while ry < bm_rows
+      src_ry = ry
+      if bm_pitch < 0
+        src_ry = bm_rows - 1 - ry
+      end
+      row_src = &src_buf[(src_ry.to_usize * abs_pitch.to_usize)]
+      row_dst = &dst[(ry.to_usize * bm_width.to_usize)]
+      if num_grays == 256 or num_grays <= 1
+        _ = sf_memcpy(row_dst, row_src, bm_width.to_usize)
+      else
+        denom = (num_grays - 1).to_u32
+        rx: I32 = 0
+        while rx < bm_width
+          v = (row_src[rx.to_usize].to_u32 * 255 + denom / 2) / denom
+          if v > 255
+            v = 255
+          end
+          row_dst[rx.to_usize] = v.to_u8
+          rx += 1
+        end
+      end
+      ry += 1
+    end
+    out_bytes.* = need64.to_usize
+    return true
+  elsif pixel_mode == sf_pixel_mode_mono
+    min_pitch = (bm_width + 7) / 8
+    if abs_pitch < min_pitch
+      return false
+    end
+    ry: I32 = 0
+    while ry < bm_rows
+      src_ry = ry
+      if bm_pitch < 0
+        src_ry = bm_rows - 1 - ry
+      end
+      row_src = &src_buf[(src_ry.to_usize * abs_pitch.to_usize)]
+      row_dst = &dst[(ry.to_usize * bm_width.to_usize)]
+      rx: I32 = 0
+      while rx < bm_width
+        b = row_src[(rx >> 3).to_usize]
+        sh = (7 - (rx & 7)).to_u8
+        if ((b >> sh) & 1) != 0
+          row_dst[rx.to_usize] = 255
+        else
+          row_dst[rx.to_usize] = 0
+        end
+        rx += 1
+      end
+      ry += 1
+    end
+    out_bytes.* = need64.to_usize
+    return true
+  elsif pixel_mode == sf_pixel_mode_gray2
+    min_pitch = (bm_width + 3) / 4
+    if abs_pitch < min_pitch
+      return false
+    end
+    ry: I32 = 0
+    while ry < bm_rows
+      src_ry = ry
+      if bm_pitch < 0
+        src_ry = bm_rows - 1 - ry
+      end
+      row_src = &src_buf[(src_ry.to_usize * abs_pitch.to_usize)]
+      row_dst = &dst[(ry.to_usize * bm_width.to_usize)]
+      rx: I32 = 0
+      while rx < bm_width
+        b = row_src[(rx >> 2).to_usize]
+        sh = (6 - (rx & 3) * 2).to_u8
+        v = ((b >> sh) & 3).to_u32 * 85
+        row_dst[rx.to_usize] = v.to_u8
+        rx += 1
+      end
+      ry += 1
+    end
+    out_bytes.* = need64.to_usize
+    return true
+  elsif pixel_mode == sf_pixel_mode_gray4
+    min_pitch = (bm_width + 1) / 2
+    if abs_pitch < min_pitch
+      return false
+    end
+    ry: I32 = 0
+    while ry < bm_rows
+      src_ry = ry
+      if bm_pitch < 0
+        src_ry = bm_rows - 1 - ry
+      end
+      row_src = &src_buf[(src_ry.to_usize * abs_pitch.to_usize)]
+      row_dst = &dst[(ry.to_usize * bm_width.to_usize)]
+      rx: I32 = 0
+      while rx < bm_width
+        b = row_src[(rx >> 1).to_usize]
+        v: U32 = 0
+        if (rx & 1) == 0
+          v = ((b >> 4) & 0x0F).to_u32 * 17
+        else
+          v = (b & 0x0F).to_u32 * 17
+        end
+        row_dst[rx.to_usize] = v.to_u8
+        rx += 1
+      end
+      ry += 1
+    end
+    out_bytes.* = need64.to_usize
+    return true
+  end
+
+  false
+end
+
+@[nogc]
+def sf_cache_slot(key: U64) -> U64
+  ((key * 2654435761) >> 12) & (sf_cache_cap - 1).to_u64
+end
+
+@[nogc]
+def sf_cache_reset(fe: Ptr[TermFont]) -> Void
+  fe.alpha_used = 0
+  c_opt = fe.cache
+  if c_opt != nil
+    cp: Ptr[GlyphEntry] = c_opt
+    _ = sf_memset(bitcast[Ptr[U8]](cp), 0, sf_cache_cap * sizeof[GlyphEntry]())
+  end
+end
+
+@[nogc]
+def sf_get_glyph(fe: Ptr[TermFont], cp: U32, style: U8) -> Ptr[GlyphEntry]?
+  c_opt = fe.cache
+  ap_opt = fe.alpha_pool
+  lc_opt = fe.fn_load_char
+  if !fe.has_ft or c_opt == nil or ap_opt == nil or lc_opt == nil
+    return nil
+  end
+  cache: Ptr[GlyphEntry] = c_opt
+  dst_pool: Ptr[U8] = ap_opt
+  load_cb = bitcast[@[nogc] Fn(Ptr[U8], U64, I32) -> I32](lc_opt)
+  key = (cp.to_u64 << 4) | (style & 3).to_u64
+  slot = sf_cache_slot(key)
+  insert_idx: Usize = 0
+  found_empty = false
+  probe: Usize = 0
+  while probe < 32
+    idx = ((slot + probe.to_u64) & (sf_cache_cap - 1).to_u64).to_usize
+    if !cache[idx].used
+      insert_idx = idx
+      found_empty = true
+      break
+    elsif cache[idx].key == key
+      if cache[idx].missing
+        return nil
+      end
+      return &cache[idx]
+    end
+    probe += 1
+  end
+
+  # Evict full probe cluster cleanly so glyphs never disappear under saturation.
+  if !found_empty
+    sf_cache_reset(fe)
+    insert_idx = slot.to_usize
+  end
+
+  # Select styled face, falling back through regular face and fallback face.
+  face_opt = fe.face_reg
+  if (style & 1) != 0 and fe.face_bold != nil
+    face_opt = fe.face_bold
+  elsif (style & 2) != 0 and fe.face_italic != nil
+    face_opt = fe.face_italic
+  end
+  if face_opt == nil
+    return nil
+  end
+  fp: Ptr[U8] = face_opt
+  if !sf_has_glyph(fe, fp, cp)
+    found_face = false
+    reg_opt = fe.face_reg
+    if reg_opt != nil
+      rp: Ptr[U8] = reg_opt
+      if rp != fp and sf_has_glyph(fe, rp, cp)
+        fp = rp
+        found_face = true
+      end
+    end
+    if !found_face
+      fb_opt = fe.face_fallback
+      if fb_opt != nil
+        fbp: Ptr[U8] = fb_opt
+        if sf_has_glyph(fe, fbp, cp)
+          fp = fbp
+          found_face = true
+        end
+      end
+    end
+    if !found_face
+      cache[insert_idx].used = true
+      cache[insert_idx].missing = true
+      cache[insert_idx].is_color = false
+      cache[insert_idx].key = key
+      cache[insert_idx].width = 0
+      cache[insert_idx].rows = 0
+      cache[insert_idx].advance = 0
+      return nil
+    end
+  end
+
+  if load_cb(fp, cp.to_u64, sf_load_render_light) != 0
+    return nil
+  end
+  gslot_opt = sf_read_ptr(fp, sf_off_face_glyph)
+  if gslot_opt == nil
+    return nil
+  end
+  gslot: Ptr[U8] = gslot_opt
+  bm_rows = sf_read_u32(gslot, sf_off_slot_bitmap).to_i32
+  bm_width = sf_read_u32(gslot, sf_off_slot_bitmap + 4).to_i32
+  bm_pitch = sf_read_i32(gslot, sf_off_slot_bitmap + 8)
+  bm_buf_opt = sf_read_ptr(gslot, sf_off_slot_bitmap + 16)
+  bm_num_grays = sf_read_u16(gslot, sf_off_slot_bitmap + sf_off_bitmap_num_grays)
+  bm_pixel_mode = sf_read_u8(gslot, sf_off_slot_bitmap + sf_off_bitmap_pixel_mode)
+  left = sf_read_i32(gslot, sf_off_slot_left)
+  top = sf_read_i32(gslot, sf_off_slot_top)
+  adv = ((sf_read_i64(gslot, sf_off_slot_advance) + 32) >> 6).to_i32
+
+  if bm_rows < 0 or bm_width < 0 or bm_rows > 2048 or bm_width > 2048
+    return nil
+  end
+  bpp: U64 = 1
+  if bm_pixel_mode == sf_pixel_mode_bgra
+    bpp = 4
+  end
+  need64: U64 = 0
+  if bm_rows > 0 and bm_width > 0
+    need64 = bm_rows.to_u64 * bm_width.to_u64 * bpp
+  end
+  if need64 > sf_pool_cap.to_u64
+    return nil
+  end
+  need = need64.to_usize
+  if fe.alpha_used + need > sf_pool_cap
+    sf_cache_reset(fe)
+    insert_idx = slot.to_usize
+  end
+
+  pool_off = fe.alpha_used
+  written: Usize = 0
+  is_col = false
+  if need > 0
+    if bm_buf_opt == nil
+      return nil
+    end
+    src_buf: Ptr[U8] = bm_buf_opt
+    if !sf_unpack_ft_bitmap(src_buf, bm_rows, bm_width, bm_pitch, bm_pixel_mode, bm_num_grays, &dst_pool[pool_off], sf_pool_cap - pool_off, &written, &is_col)
+      return nil
+    end
+    fe.alpha_used += written
+  end
+
+  cache[insert_idx].used = true
+  cache[insert_idx].missing = false
+  cache[insert_idx].is_color = is_col
+  cache[insert_idx].key = key
+  cache[insert_idx].width = bm_width
+  cache[insert_idx].rows = bm_rows
+  cache[insert_idx].left = left
+  cache[insert_idx].top = top
+  cache[insert_idx].advance = adv
+  cache[insert_idx].pool_off = pool_off
+  &cache[insert_idx]
+end
+
+@[nogc]
+def pack_premul_argb(rgb: U32, alpha: U32) -> U32
+  if alpha >= 255
+    return 0xFF000000 | (rgb & 0x00FFFFFF)
+  end
+  if alpha == 0
+    return 0
+  end
+  r = (((rgb >> 16) & 0xFF) * alpha + 127) / 255
+  g = (((rgb >> 8) & 0xFF) * alpha + 127) / 255
+  b = ((rgb & 0xFF) * alpha + 127) / 255
+  (alpha << 24) | (r << 16) | (g << 8) | b
+end
+
+# Premultiplied Porter-Duff SRC_OVER blend for crisp anti-aliased glyphs over
+# both opaque and translucent ARGB8888 surfaces without dark halos.
+@[nogc]
+def blend_pixel(dst: Ptr[U32], idx: Usize, fg_rgb: U32, alpha: U32) -> Void
+  if alpha == 0
+    return
+  end
+  if alpha >= 255
+    dst[idx] = 0xFF000000 | (fg_rgb & 0x00FFFFFF)
+    return
+  end
+  bg = dst[idx]
+  da = (bg >> 24) & 0xFF
+  inv = 255 - alpha
+  out_a = alpha + (da * inv + 127) / 255
+  if out_a > 255
+    out_a = 255
+  end
+  fr = (fg_rgb >> 16) & 0xFF
+  fg = (fg_rgb >> 8) & 0xFF
+  fb = fg_rgb & 0xFF
+  br = (bg >> 16) & 0xFF
+  bg_c = (bg >> 8) & 0xFF
+  bb = bg & 0xFF
+  r = (fr * alpha + br * inv + 127) / 255
+  g = (fg * alpha + bg_c * inv + 127) / 255
+  b = (fb * alpha + bb * inv + 127) / 255
+  if r > out_a
+    r = out_a
+  end
+  if g > out_a
+    g = out_a
+  end
+  if b > out_a
+    b = out_a
+  end
+  dst[idx] = (out_a << 24) | (r << 16) | (g << 8) | b
+end
+
+# Premultiplied Porter-Duff SRC_OVER blend for FreeType FT_PIXEL_MODE_BGRA
+# color bitmaps (source channels are already premultiplied by alpha).
+@[nogc]
+def blend_premul_bgra(dst: Ptr[U32], idx: Usize, sb_in: U32, sg_in: U32, sr_in: U32, sa_in: U32) -> Void
+  sa = sa_in
+  if sa == 0
+    return
+  end
+  if sa > 255
+    sa = 255
+  end
+  sr = sr_in
+  sg = sg_in
+  sb = sb_in
+  if sr > sa
+    sr = sa
+  end
+  if sg > sa
+    sg = sa
+  end
+  if sb > sa
+    sb = sa
+  end
+  if sa >= 255
+    dst[idx] = 0xFF000000 | (sr << 16) | (sg << 8) | sb
+    return
+  end
+  bg = dst[idx]
+  da = (bg >> 24) & 0xFF
+  inv = 255 - sa
+  out_a = sa + (da * inv + 127) / 255
+  if out_a > 255
+    out_a = 255
+  end
+  br = (bg >> 16) & 0xFF
+  bg_c = (bg >> 8) & 0xFF
+  bb = bg & 0xFF
+  r = sr + (br * inv + 127) / 255
+  g = sg + (bg_c * inv + 127) / 255
+  b = sb + (bb * inv + 127) / 255
+  if r > out_a
+    r = out_a
+  end
+  if g > out_a
+    g = out_a
+  end
+  if b > out_a
+    b = out_a
+  end
+  dst[idx] = (out_a << 24) | (r << 16) | (g << 8) | b
+end
+
+@[nogc]
+def fill_rect_alpha_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x0: I32,
+  y0: I32,
+  w: I32,
+  h: I32,
+  rgb: U32,
+  alpha: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  if w <= 0 or h <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  cx0 = clip_x0
+  cy0 = clip_y0
+  cx1 = clip_x1
+  cy1 = clip_y1
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+  if cx1 > buf_w
+    cx1 = buf_w
+  end
+  if cy1 > buf_h
+    cy1 = buf_h
+  end
+  if cx0 >= cx1 or cy0 >= cy1
+    return
+  end
+  sx = x0
+  sy = y0
+  ex = x0 + w
+  ey = y0 + h
+  if sx < cx0
+    sx = cx0
+  end
+  if sy < cy0
+    sy = cy0
+  end
+  if ex > cx1
+    ex = cx1
+  end
+  if ey > cy1
+    ey = cy1
+  end
+  if sx >= ex or sy >= ey
+    return
+  end
+  col = pack_premul_argb(rgb, alpha)
+  y = sy
+  while y < ey
+    row_base = (y * buf_w).to_usize
+    x = sx
+    while x < ex
+      pixels[row_base + x.to_usize] = col
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def fill_rect_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x0: I32,
+  y0: I32,
+  w: I32,
+  h: I32,
+  rgb: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  fill_rect_alpha_clipped(pixels, buf_w, buf_h, x0, y0, w, h, rgb, 255, clip_x0, clip_y0, clip_x1, clip_y1)
+end
+
+@[nogc]
+def fill_rect_alpha(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32, alpha: U32) -> Void
+  fill_rect_alpha_clipped(pixels, buf_w, buf_h, x0, y0, w, h, rgb, alpha, 0, 0, buf_w, buf_h)
+end
+
+@[nogc]
+def fill_rect(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, w: I32, h: I32, rgb: U32) -> Void
+  fill_rect_alpha_clipped(pixels, buf_w, buf_h, x0, y0, w, h, rgb, 255, 0, 0, buf_w, buf_h)
+end
+
+# Crisp pixel-perfect Powerline triangles (U+E0B0 right, U+E0B2 left)
+@[nogc]
+def draw_powerline_tri_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  w: I32,
+  h: I32,
+  fg_rgb: U32,
+  right_dir: Bool,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  mid = h / 2
+  if mid < 1
+    mid = 1
+  end
+  ry: I32 = 0
+  while ry < h
+    dist = ry - mid
+    if dist < 0
+      dist = -dist
+    end
+    span = ((mid - dist) * w + mid / 2) / mid
+    if span < 0
+      span = 0
+    elsif span > w
+      span = w
+    end
+    if right_dir
+      fill_rect_clipped(pixels, buf_w, buf_h, x, y + ry, span, 1, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    else
+      fill_rect_clipped(pixels, buf_w, buf_h, x + w - span, y + ry, span, 1, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    end
+    ry += 1
+  end
+end
+
+@[nogc]
+def draw_powerline_tri(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, w: I32, h: I32, fg_rgb: U32, right_dir: Bool) -> Void
+  draw_powerline_tri_clipped(pixels, buf_w, buf_h, x, y, w, h, fg_rgb, right_dir, 0, 0, buf_w, buf_h)
+end
+
+# Built-in fallback icon drawer (Arch 'A' wedge, folder, git branch) if font lacks PUA glyph
+@[nogc]
+def draw_fallback_icon_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  cw: I32,
+  ch: I32,
+  cp: U32,
+  fg_rgb: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Bool
+  if cp == sp.icon_pl_right
+    draw_powerline_tri_clipped(pixels, buf_w, buf_h, x, y, cw, ch, fg_rgb, true, clip_x0, clip_y0, clip_x1, clip_y1)
+    return true
+  elsif cp == sp.icon_pl_left
+    draw_powerline_tri_clipped(pixels, buf_w, buf_h, x, y, cw, ch, fg_rgb, false, clip_x0, clip_y0, clip_x1, clip_y1)
+    return true
+  elsif cp == sp.icon_arch
+    cx = x + cw / 2
+    m = ch / 7
+    if m < 2
+      m = 2
+    end
+    top = y + m
+    bot = y + ch - m
+    h = bot - top
+    if h < 4
+      return true
+    end
+    ry: I32 = 0
+    while ry < h
+      hw = (ry * (cw / 2)) / h
+      fill_rect_clipped(pixels, buf_w, buf_h, cx - hw, top + ry, hw * 2 + 1, 1, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+      ry += 1
+    end
+    return true
+  elsif cp == sp.icon_folder
+    t = ch / 10
+    if t < 1
+      t = 1
+    end
+    fill_rect_clipped(pixels, buf_w, buf_h, x + t, y + t * 2, cw / 2, t, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    fill_rect_clipped(pixels, buf_w, buf_h, x + t, y + t * 3, cw - t * 2, ch - t * 5, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return true
+  elsif cp == sp.icon_git
+    t = cw / 5
+    if t < 2
+      t = 2
+    end
+    m = ch / 7
+    if m < 2
+      m = 2
+    end
+    fill_rect_clipped(pixels, buf_w, buf_h, x + t, y + m, t, ch - m * 2, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    fill_rect_clipped(pixels, buf_w, buf_h, x + t * 2, y + ch / 2, cw - t * 3, t, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    fill_rect_clipped(pixels, buf_w, buf_h, x + cw - t * 2, y + m, t, ch / 2 - m, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def draw_fallback_icon(pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, cw: I32, ch: I32, cp: U32, fg_rgb: U32) -> Bool
+  draw_fallback_icon_clipped(pixels, buf_w, buf_h, x, y, cw, ch, cp, fg_rgb, 0, 0, buf_w, buf_h)
+end
+
+# Blit a cached glyph entry into pixels clipped strictly to [clip_x0..clip_x1, clip_y0..clip_y1).
+# Oversized color/bitmap strikes are aspect-fitted into (span_w, cell_h).
+@[nogc]
+def draw_cached_glyph_clipped(
+  fe: Ptr[TermFont],
+  g: Ptr[GlyphEntry],
+  pool: Ptr[U8],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  span_w: I32,
+  fg_rgb: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  if g.width <= 0 or g.rows <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  cx0 = clip_x0
+  cy0 = clip_y0
+  cx1 = clip_x1
+  cy1 = clip_y1
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+  if cx1 > buf_w
+    cx1 = buf_w
+  end
+  if cy1 > buf_h
+    cy1 = buf_h
+  end
+  if cx0 >= cx1 or cy0 >= cy1
+    return
+  end
+
+  box_w = span_w
+  if box_w < 1
+    box_w = fe.cell_w
+  end
+  box_h = fe.cell_h
+  if box_h < 1
+    box_h = 16
+  end
+
+  # Scale fixed-strike oversized bitmaps (e.g. 128x128 color emojis) to fit cell box.
+  need_scale = (g.is_color and (g.width > box_w or g.rows > box_h)) or (g.width > box_w * 2) or (g.rows > box_h * 2)
+  if need_scale
+    dw = box_w
+    dh = (g.rows.to_i64 * box_w.to_i64 / g.width.to_i64).to_i32
+    if dh > box_h
+      dh = box_h
+      dw = (g.width.to_i64 * box_h.to_i64 / g.rows.to_i64).to_i32
+    end
+    if dw < 1
+      dw = 1
+    end
+    if dh < 1
+      dh = 1
+    end
+    dx0 = x + (box_w - dw) / 2
+    dy0 = y + (box_h - dh) / 2
+    dy: I32 = 0
+    while dy < dh
+      py = dy0 + dy
+      if py >= cy0 and py < cy1
+        sy = ((dy.to_i64 * g.rows.to_i64) / dh.to_i64).to_i32
+        if sy >= g.rows
+          sy = g.rows - 1
+        end
+        dst_row = (py * buf_w).to_usize
+        dx: I32 = 0
+        while dx < dw
+          px = dx0 + dx
+          if px >= cx0 and px < cx1
+            sx = ((dx.to_i64 * g.width.to_i64) / dw.to_i64).to_i32
+            if sx >= g.width
+              sx = g.width - 1
+            end
+            if g.is_color
+              so = g.pool_off + ((sy * g.width + sx) * 4).to_usize
+              sb = pool[so].to_u32
+              sg = pool[so + 1].to_u32
+              sr = pool[so + 2].to_u32
+              sa = pool[so + 3].to_u32
+              if sa > 0
+                blend_premul_bgra(pixels, dst_row + px.to_usize, sb, sg, sr, sa)
+              end
+            else
+              so = g.pool_off + (sy * g.width + sx).to_usize
+              a = pool[so].to_u32
+              if a > 0
+                blend_pixel(pixels, dst_row + px.to_usize, fg_rgb, a)
+              end
+            end
+          end
+          dx += 1
+        end
+      end
+      dy += 1
+    end
+    return
+  end
+
+  gx0 = x + g.left
+  gy0 = y + fe.baseline - g.top
+  ry: I32 = 0
+  while ry < g.rows
+    py = gy0 + ry
+    if py >= cy0 and py < cy1
+      dst_row = (py * buf_w).to_usize
+      if g.is_color
+        row_off = g.pool_off + (ry * g.width * 4).to_usize
+        rx: I32 = 0
+        while rx < g.width
+          px = gx0 + rx
+          if px >= cx0 and px < cx1
+            so = row_off + (rx * 4).to_usize
+            sb = pool[so].to_u32
+            sg = pool[so + 1].to_u32
+            sr = pool[so + 2].to_u32
+            sa = pool[so + 3].to_u32
+            if sa > 0
+              blend_premul_bgra(pixels, dst_row + px.to_usize, sb, sg, sr, sa)
+            end
+          end
+          rx += 1
+        end
+      else
+        row_off = g.pool_off + (ry * g.width).to_usize
+        rx: I32 = 0
+        while rx < g.width
+          px = gx0 + rx
+          if px >= cx0 and px < cx1
+            a = pool[row_off + rx.to_usize].to_u32
+            if a > 0
+              blend_pixel(pixels, dst_row + px.to_usize, fg_rgb, a)
+            end
+          end
+          rx += 1
+        end
+      end
+    end
+    ry += 1
+  end
+end
+
+# Draw a single Unicode codepoint clipped to [clip_x0..clip_x1, clip_y0..clip_y1).
+@[nogc]
+def draw_glyph_cell_clipped(
+  fe: Ptr[TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  cell_span_w: I32,
+  cp: U32,
+  fg_rgb: U32,
+  style: U8,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  if cp <= 32
+    return
+  end
+  span_w = cell_span_w
+  if span_w <= 0
+    span_w = fe.cell_w
+  end
+  if cp == sp.icon_pl_right
+    draw_powerline_tri_clipped(pixels, buf_w, buf_h, x, y, span_w, fe.cell_h, fg_rgb, true, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  elsif cp == sp.icon_pl_left
+    draw_powerline_tri_clipped(pixels, buf_w, buf_h, x, y, span_w, fe.cell_h, fg_rgb, false, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  end
+  if cp >= 0x2581 and cp <= 0x2588
+    lvl = (cp - 0x2580).to_i32
+    bh = (fe.cell_h * lvl) / 8
+    if bh < 2
+      bh = 2
+    end
+    bw = span_w - 1
+    if bw < 2 or cp == 0x2588
+      bw = span_w
+    end
+    fill_rect_clipped(pixels, buf_w, buf_h, x, y + fe.cell_h - bh, bw, bh, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  elsif cp == 0x2580
+    fill_rect_clipped(pixels, buf_w, buf_h, x, y, span_w, fe.cell_h / 2, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  end
+
+  g_opt = sf_get_glyph(fe, cp, style)
+  if g_opt == nil
+    _ = draw_fallback_icon_clipped(pixels, buf_w, buf_h, x, y, span_w, fe.cell_h, cp, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  end
+  g: Ptr[GlyphEntry] = g_opt
+  ap_opt = fe.alpha_pool
+  if g.width <= 0 or g.rows <= 0 or ap_opt == nil
+    return
+  end
+  pool: Ptr[U8] = ap_opt
+  draw_cached_glyph_clipped(fe, g, pool, pixels, buf_w, buf_h, x, y, span_w, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+end
+
+# Draw a single Unicode codepoint into the pixel buffer at cell origin (x, y).
+@[nogc]
+def draw_glyph_cell(fe: Ptr[TermFont], pixels: Ptr[U32], buf_w: I32, buf_h: I32, x: I32, y: I32, cp: U32, fg_rgb: U32, style: U8) -> Void
+  draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, x, y, fe.cell_w, cp, fg_rgb, style, 0, 0, buf_w, buf_h)
+end
+
+# Decode one UTF-8 codepoint starting at text[idx]; returns bytes consumed (>= 1).
+@[nogc]
+def sf_decode_utf8_step(text: Ptr[U8], len: Usize, idx: Usize, out_cp: Ptr[U32]) -> Usize
+  b0 = text[idx]
+  if b0 < 0x80
+    out_cp.* = b0.to_u32
+    return 1
+  elsif (b0 & 0xE0) == 0xC0 and idx + 1 < len and (text[idx + 1] & 0xC0) == 0x80
+    out_cp.* = ((b0 & 0x1F).to_u32 << 6) | (text[idx + 1] & 0x3F).to_u32
+    return 2
+  elsif (b0 & 0xF0) == 0xE0 and idx + 2 < len and (text[idx + 1] & 0xC0) == 0x80 and (text[idx + 2] & 0xC0) == 0x80
+    out_cp.* = ((b0 & 0x0F).to_u32 << 12) | ((text[idx + 1] & 0x3F).to_u32 << 6) | (text[idx + 2] & 0x3F).to_u32
+    return 3
+  elsif (b0 & 0xF8) == 0xF0 and idx + 3 < len and (text[idx + 1] & 0xC0) == 0x80 and (text[idx + 2] & 0xC0) == 0x80 and (text[idx + 3] & 0xC0) == 0x80
+    out_cp.* = ((b0 & 0x07).to_u32 << 18) | ((text[idx + 1] & 0x3F).to_u32 << 12) | ((text[idx + 2] & 0x3F).to_u32 << 6) | (text[idx + 3] & 0x3F).to_u32
+    return 4
+  end
+  out_cp.* = 32
+  1
+end
+
+def utf8_display_cols(s: String) -> I32
+  cols: I32 = 0
+  i: Usize = 0
+  p = s.cstr
+  n = s.len
+  while i < n
+    cp: U32 = 32
+    step = sf_decode_utf8_step(p, n, i, &cp)
+    if sf_is_wide_cp(cp)
+      cols += 2
+    else
+      cols += 1
+    end
+    i += step
+  end
+  cols
+end
+
+def utf8_truncate_cols(s: String, max_cols: I32) -> String
+  if max_cols <= 0 or s.len == 0
+    return ""
+  end
+  cols: I32 = 0
+  i: Usize = 0
+  p = s.cstr
+  n = s.len
+  while i < n
+    cp: U32 = 32
+    step = sf_decode_utf8_step(p, n, i, &cp)
+    cw: I32 = 1
+    if sf_is_wide_cp(cp)
+      cw = 2
+    end
+    if cols + cw > max_cols
+      return s.slice(0, i).to_string
+    end
+    cols += cw
+    i += step
+  end
+  s
+end
+
+@[nogc]
+def draw_utf8_text_clipped(
+  fe: Ptr[TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x0: I32,
+  y0: I32,
+  text: Ptr[U8],
+  len: Usize,
+  fg_rgb: U32,
+  style: U8,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> I32
+  cx = x0
+  i: Usize = 0
+  while i < len
+    cp: U32 = 32
+    step = sf_decode_utf8_step(text, len, i, &cp)
+    i += step
+    span_w = fe.cell_w
+    if sf_is_wide_cp(cp)
+      span_w = fe.cell_w * 2
+    end
+    if cx < clip_x1 and cx + span_w > clip_x0
+      draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, y0, span_w, cp, fg_rgb, style, clip_x0, clip_y0, clip_x1, clip_y1)
+    end
+    cx += span_w
+  end
+  cx
+end
+
+@[nogc]
+def draw_utf8_text(fe: Ptr[TermFont], pixels: Ptr[U32], buf_w: I32, buf_h: I32, x0: I32, y0: I32, text: Ptr[U8], len: Usize, fg_rgb: U32, style: U8) -> I32
+  draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, x0, y0, text, len, fg_rgb, style, 0, 0, buf_w, buf_h)
+end

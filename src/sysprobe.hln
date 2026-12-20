@@ -1,0 +1,681 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Live OS/distro icon detection, process CWD/name probing, pure-filesystem git
+# branch detection, and project toolchain badges for the shade status bar.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+
+extern "C" def sp_readlink(p: Ptr[U8], buf: Ptr[U8], sz: Usize) -> Isize = "readlink"
+
+# Well-known Nerd Font v3 codepoints (with clean fallback rendering in font.hln)
+const icon_alpine: U32 = 0xF300     # nf-linux-alpine
+const icon_arch: U32 = 0xF303       # nf-linux-archlinux
+const icon_centos: U32 = 0xF304     # nf-linux-centos
+const icon_debian: U32 = 0xF306     # nf-linux-debian
+const icon_devuan: U32 = 0xF307     # nf-linux-devuan
+const icon_elementary: U32 = 0xF309 # nf-linux-elementary
+const icon_fedora: U32 = 0xF30A     # nf-linux-fedora
+const icon_freebsd: U32 = 0xF30C    # nf-linux-freebsd
+const icon_gentoo: U32 = 0xF30D     # nf-linux-gentoo
+const icon_mint: U32 = 0xF30E       # nf-linux-linuxmint
+const icon_mageia: U32 = 0xF310     # nf-linux-mageia
+const icon_manjaro: U32 = 0xF312    # nf-linux-manjaro
+const icon_nixos: U32 = 0xF313      # nf-linux-nixos
+const icon_opensuse: U32 = 0xF314   # nf-linux-opensuse
+const icon_raspbian: U32 = 0xF315   # nf-linux-raspberry_pi
+const icon_redhat: U32 = 0xF316     # nf-linux-redhat
+const icon_slackware: U32 = 0xF318  # nf-linux-slackware
+const icon_linux: U32 = 0xF31A      # nf-linux-tux
+const icon_ubuntu: U32 = 0xF31B     # nf-linux-ubuntu
+const icon_alma: U32 = 0xF31D       # nf-linux-almalinux
+const icon_artix: U32 = 0xF31F      # nf-linux-artix
+const icon_endeavour: U32 = 0xF322  # nf-linux-endeavour
+const icon_kali: U32 = 0xF327       # nf-linux-kali_linux
+const icon_openbsd: U32 = 0xF328    # nf-linux-openbsd
+const icon_parrot: U32 = 0xF329     # nf-linux-parrot
+const icon_popos: U32 = 0xF32A      # nf-linux-pop_os
+const icon_rocky: U32 = 0xF32B      # nf-linux-rocky_linux
+const icon_solus: U32 = 0xF32D      # nf-linux-solus
+const icon_void: U32 = 0xF32E       # nf-linux-void
+const icon_zorin: U32 = 0xF32F      # nf-linux-zorin
+const icon_garuda: U32 = 0xF337     # nf-linux-garuda
+const icon_apple: U32 = 0xF179      # nf-fa-apple
+const icon_windows: U32 = 0xF17A    # nf-fa-windows
+const icon_folder: U32 = 0xF07C     # nf-fa-folder_open
+const icon_home: U32 = 0xF015       # nf-fa-home
+const icon_git: U32 = 0xE0A0        # nf-pl-branch (also U+E725)
+const icon_term: U32 = 0xF120       # nf-fa-terminal
+const icon_code: U32 = 0xF121       # nf-fa-code
+const icon_split: U32 = 0xF0DB      # nf-fa-columns
+const icon_pl_right: U32 = 0xE0B0   # Powerline solid right triangle
+const icon_pl_left: U32 = 0xE0B2    # Powerline solid left triangle
+
+class OsIdentity
+  distro_id: String
+  label: String
+  icon_cp: U32
+  accent_rgb: U32
+
+  def initialize()
+    @distro_id = "linux"
+    @label = "linux"
+    @icon_cp = icon_linux
+    @accent_rgb = 0x7AA2F7
+  end
+end
+
+class PaneProbe
+  cwd_full: String
+  cwd_short: String
+  git_branch: String
+  git_dirty: Bool
+  proc_name: String
+  project_badge: String
+
+  def initialize()
+    @cwd_full = ""
+    @cwd_short = "~"
+    @git_branch = ""
+    @git_dirty = false
+    @proc_name = "sh"
+    @project_badge = ""
+  end
+end
+
+def strip_quotes(s: String) -> String
+  t = str.trim(s)
+  if t.len >= 2
+    first = t[0]
+    last = t[t.len - 1]
+    if (first == 34 and last == 34) or (first == 39 and last == 39)
+      return t.slice(1, t.len - 1).to_string
+    end
+  end
+  t
+end
+
+def parse_os_release_identity(os_name: String, raw: String) -> OsIdentity
+  id = OsIdentity.new()
+  os_n = str.to_lower(os_name)
+  if os_n == "freebsd"
+    id.distro_id = "freebsd"
+    id.label = "freebsd"
+    id.icon_cp = icon_freebsd
+    id.accent_rgb = 0xAB2B28
+    return id
+  elsif os_n == "openbsd"
+    id.distro_id = "openbsd"
+    id.label = "openbsd"
+    id.icon_cp = icon_openbsd
+    id.accent_rgb = 0xF2CA30
+    return id
+  elsif os_n == "netbsd"
+    id.distro_id = "netbsd"
+    id.label = "netbsd"
+    id.icon_cp = icon_linux
+    id.accent_rgb = 0xFF6600
+    return id
+  elsif os_n == "macos" or os_n == "darwin"
+    id.distro_id = "macos"
+    id.label = "macos"
+    id.icon_cp = icon_apple
+    id.accent_rgb = 0xA9B1D6
+    return id
+  elsif os_n == "windows"
+    id.distro_id = "windows"
+    id.label = "windows"
+    id.icon_cp = icon_windows
+    id.accent_rgb = 0x00A4EF
+    return id
+  end
+
+  if raw.len == 0
+    return id
+  end
+
+  parsed_id = ""
+  parsed_like = ""
+  lines = str.split(raw, 10)
+  for line in lines
+    t = str.trim(line)
+    if str.starts_with(t, "ID=")
+      parsed_id = str.to_lower(strip_quotes(t.slice(3, t.len).to_string))
+    elsif str.starts_with(t, "ID_LIKE=")
+      parsed_like = str.to_lower(strip_quotes(t.slice(8, t.len).to_string))
+    end
+  end
+
+  # Exact distro matches first so derivatives do not get shadowed by ID_LIKE
+  if parsed_id == "solus"
+    id.distro_id = "solus"
+    id.label = "solus"
+    id.icon_cp = icon_solus
+    id.accent_rgb = 0x5294E2
+  elsif str.starts_with(parsed_id, "opensuse") or parsed_id == "sles" or parsed_id == "sled" or parsed_id == "suse"
+    id.distro_id = "opensuse"
+    id.label = "opensuse"
+    if str.contains(parsed_id, "tumbleweed")
+      id.label = "tumbleweed"
+    elsif str.contains(parsed_id, "leap")
+      id.label = "leap"
+    elsif str.contains(parsed_id, "microos") or str.contains(parsed_id, "aeon") or str.contains(parsed_id, "kalpa")
+      id.label = "microos"
+    end
+    id.icon_cp = icon_opensuse
+    id.accent_rgb = 0x73BA25
+  elsif parsed_id == "void"
+    id.distro_id = "void"
+    id.label = "void"
+    id.icon_cp = icon_void
+    id.accent_rgb = 0x478061
+  elsif parsed_id == "manjaro" or parsed_id == "manjaro-arm"
+    id.distro_id = "manjaro"
+    id.label = "manjaro"
+    id.icon_cp = icon_manjaro
+    id.accent_rgb = 0x35BF5C
+  elsif parsed_id == "endeavouros"
+    id.distro_id = "endeavouros"
+    id.label = "endeavour"
+    id.icon_cp = icon_endeavour
+    id.accent_rgb = 0x7F7FFF
+  elsif parsed_id == "garuda"
+    id.distro_id = "garuda"
+    id.label = "garuda"
+    id.icon_cp = icon_garuda
+    id.accent_rgb = 0xE83E8C
+  elsif parsed_id == "artix"
+    id.distro_id = "artix"
+    id.label = "artix"
+    id.icon_cp = icon_artix
+    id.accent_rgb = 0x10A0CC
+  elsif parsed_id == "cachyos"
+    id.distro_id = "cachyos"
+    id.label = "cachyos"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x00CC99
+  elsif parsed_id == "omarchy"
+    id.distro_id = "omarchy"
+    id.label = "omarchy"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x1793D1
+  elsif parsed_id == "arch" or parsed_id == "archarm" or parsed_id == "archcraft"
+    id.distro_id = "arch"
+    id.label = "arch"
+    id.icon_cp = icon_arch
+    id.accent_rgb = 0x1793D1
+  elsif parsed_id == "fedora" or parsed_id == "nobara" or parsed_id == "bazzite" or parsed_id == "ultramarine"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_fedora
+    id.accent_rgb = 0x3C6EB4
+  elsif parsed_id == "pop"
+    id.distro_id = "pop"
+    id.label = "pop"
+    id.icon_cp = icon_popos
+    id.accent_rgb = 0x48B9C7
+  elsif parsed_id == "linuxmint" or parsed_id == "mint"
+    id.distro_id = "linuxmint"
+    id.label = "mint"
+    id.icon_cp = icon_mint
+    id.accent_rgb = 0x87CF3E
+  elsif parsed_id == "elementary"
+    id.distro_id = "elementary"
+    id.label = "elementary"
+    id.icon_cp = icon_elementary
+    id.accent_rgb = 0x64BAFF
+  elsif parsed_id == "zorin"
+    id.distro_id = "zorin"
+    id.label = "zorin"
+    id.icon_cp = icon_zorin
+    id.accent_rgb = 0x15A6F0
+  elsif parsed_id == "ubuntu" or parsed_id == "kubuntu" or parsed_id == "xubuntu" or parsed_id == "lubuntu" or parsed_id == "neon"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_ubuntu
+    id.accent_rgb = 0xE95420
+  elsif parsed_id == "kali"
+    id.distro_id = "kali"
+    id.label = "kali"
+    id.icon_cp = icon_kali
+    id.accent_rgb = 0x268BEE
+  elsif parsed_id == "parrot"
+    id.distro_id = "parrot"
+    id.label = "parrot"
+    id.icon_cp = icon_parrot
+    id.accent_rgb = 0x55DDFF
+  elsif parsed_id == "devuan"
+    id.distro_id = "devuan"
+    id.label = "devuan"
+    id.icon_cp = icon_devuan
+    id.accent_rgb = 0x6B7280
+  elsif parsed_id == "raspbian"
+    id.distro_id = "raspbian"
+    id.label = "raspbian"
+    id.icon_cp = icon_raspbian
+    id.accent_rgb = 0xC51A4A
+  elsif parsed_id == "debian" or parsed_id == "mx" or parsed_id == "antix"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_debian
+    id.accent_rgb = 0xD70A53
+  elsif parsed_id == "nixos"
+    id.distro_id = "nixos"
+    id.label = "nixos"
+    id.icon_cp = icon_nixos
+    id.accent_rgb = 0x5277C3
+  elsif parsed_id == "gentoo" or parsed_id == "funtoo"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_gentoo
+    id.accent_rgb = 0x54487A
+  elsif parsed_id == "alpine" or parsed_id == "postmarketos"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_alpine
+    id.accent_rgb = 0x0D597F
+  elsif parsed_id == "rocky"
+    id.distro_id = "rocky"
+    id.label = "rocky"
+    id.icon_cp = icon_rocky
+    id.accent_rgb = 0x10B981
+  elsif parsed_id == "almalinux"
+    id.distro_id = "almalinux"
+    id.label = "alma"
+    id.icon_cp = icon_alma
+    id.accent_rgb = 0x0069DA
+  elsif parsed_id == "centos"
+    id.distro_id = "centos"
+    id.label = "centos"
+    id.icon_cp = icon_centos
+    id.accent_rgb = 0x932279
+  elsif parsed_id == "rhel" or parsed_id == "redhat" or parsed_id == "ol"
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    id.icon_cp = icon_redhat
+    id.accent_rgb = 0xEE0000
+  elsif parsed_id == "slackware"
+    id.distro_id = "slackware"
+    id.label = "slackware"
+    id.icon_cp = icon_slackware
+    id.accent_rgb = 0x4B6B9B
+  elsif parsed_id == "mageia"
+    id.distro_id = "mageia"
+    id.label = "mageia"
+    id.icon_cp = icon_mageia
+    id.accent_rgb = 0x269BD5
+  elsif parsed_id == "freebsd"
+    id.distro_id = "freebsd"
+    id.label = "freebsd"
+    id.icon_cp = icon_freebsd
+    id.accent_rgb = 0xAB2B28
+  elsif parsed_id.len > 0
+    # Family fallback via ID_LIKE while preserving the user's actual distro label
+    id.distro_id = parsed_id
+    id.label = parsed_id
+    if str.contains(parsed_like, "suse")
+      id.icon_cp = icon_opensuse
+      id.accent_rgb = 0x73BA25
+    elsif str.contains(parsed_like, "arch")
+      id.icon_cp = icon_arch
+      id.accent_rgb = 0x1793D1
+    elsif str.contains(parsed_like, "fedora")
+      id.icon_cp = icon_fedora
+      id.accent_rgb = 0x3C6EB4
+    elsif str.contains(parsed_like, "ubuntu")
+      id.icon_cp = icon_ubuntu
+      id.accent_rgb = 0xE95420
+    elsif str.contains(parsed_like, "debian")
+      id.icon_cp = icon_debian
+      id.accent_rgb = 0xD70A53
+    elsif str.contains(parsed_like, "rhel") or str.contains(parsed_like, "centos")
+      id.icon_cp = icon_redhat
+      id.accent_rgb = 0xEE0000
+    elsif str.contains(parsed_like, "alpine")
+      id.icon_cp = icon_alpine
+      id.accent_rgb = 0x0D597F
+    elsif str.contains(parsed_like, "gentoo")
+      id.icon_cp = icon_gentoo
+      id.accent_rgb = 0x54487A
+    elsif str.contains(parsed_like, "solus")
+      id.icon_cp = icon_solus
+      id.accent_rgb = 0x5294E2
+    elsif str.contains(parsed_like, "void")
+      id.icon_cp = icon_void
+      id.accent_rgb = 0x478061
+    elsif str.contains(parsed_like, "slackware")
+      id.icon_cp = icon_slackware
+      id.accent_rgb = 0x4B6B9B
+    end
+  end
+  id
+end
+
+def detect_os_identity() -> OsIdentity
+  os_n = env.os_name()
+  raw = ""
+  raw_opt = fs.read_file("/etc/os-release")
+  if raw_opt == nil
+    raw_opt = fs.read_file("/usr/lib/os-release")
+  end
+  if raw_opt != nil
+    raw = raw_opt
+  end
+  parse_os_release_identity(os_n, raw)
+end
+
+def strip_trailing_slashes(p: String) -> String
+  end_i = p.len
+  while end_i > 1 and p[end_i - 1] == 47
+    end_i -= 1
+  end
+  if end_i == p.len
+    return p
+  end
+  p.slice(0, end_i).to_string
+end
+
+def shorten_path(full_path: String, home_dir: String) -> String
+  if full_path.len == 0
+    return "~"
+  end
+  p = strip_trailing_slashes(full_path)
+  h = ""
+  if home_dir.len > 0
+    h = strip_trailing_slashes(home_dir)
+  end
+  if h.len > 0 and p == h
+    return "~"
+  end
+  if h.len > 0
+    if h == "/" and p.len > 1 and p[0] == 47
+      p = "~" + p
+    elsif str.starts_with(p, h) and p.len > h.len and p[h.len] == 47
+      p = "~" + p.slice(h.len, p.len).to_string
+    end
+  end
+  if p.len <= 34
+    return p
+  end
+  parts = str.split(p, 47)
+  if parts.len <= 3
+    return p
+  end
+  # Keep prefix (~ or /) + .../parent/leaf
+  head = parts[0]
+  if head.len == 0
+    head = ""
+  end
+  p1 = parts[parts.len - 2]
+  p2 = parts[parts.len - 1]
+  if head == "~"
+    return "~/.../#{p1}/#{p2}"
+  end
+  "/.../#{p1}/#{p2}"
+end
+
+def normalize_proc_cwd(raw: String) -> String
+  if raw.len == 0
+    return ""
+  end
+  if str.ends_with(raw, " (deleted)") and !fs.exists(raw)
+    if raw.len <= 10
+      return ""
+    end
+    return raw.slice(0, raw.len - 10).to_string
+  end
+  raw
+end
+
+def probe_pid_cwd(pid: I32) -> String
+  if pid <= 0
+    return ""
+  end
+  link_path = "/proc/#{pid}/cwd"
+  buf = StaticArray[U8, 4096].zero()
+  n = sp_readlink(link_path.cstr, &buf[0], 4095)
+  if n <= 0
+    return ""
+  end
+  buf[n.to_usize] = 0
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < n.to_usize
+    out.push(buf[i])
+    i += 1
+  end
+  normalize_proc_cwd(out.as_slice.to_string)
+end
+
+def probe_pid_comm(pid: I32) -> String
+  if pid <= 0
+    return ""
+  end
+  txt_opt = fs.read_file("/proc/#{pid}/comm")
+  if txt_opt == nil
+    return ""
+  end
+  txt: String = txt_opt
+  str.trim(txt)
+end
+
+def parse_git_head_text(txt: String) -> String
+  line = txt
+  nl_opt = str.index_of(txt, "\n")
+  if nl_opt != nil
+    nl: Usize = nl_opt
+    line = txt.slice(0, nl).to_string
+  end
+  t = str.trim(line)
+  if str.starts_with(t, "ref: refs/heads/")
+    return t.slice(16, t.len).to_string
+  elsif str.starts_with(t, "ref: ")
+    return t.slice(5, t.len).to_string
+  elsif t.len >= 7
+    return t.slice(0, 7).to_string
+  end
+  ""
+end
+
+def resolve_git_dir(dir: String) -> String
+  dot_git = "#{dir}/.git"
+  if dir == "/"
+    dot_git = "/.git"
+  end
+  if fs.is_dir(dot_git)
+    return dot_git
+  end
+  if fs.is_file(dot_git)
+    raw_opt = fs.read_file(dot_git)
+    if raw_opt != nil
+      raw: String = raw_opt
+      line = raw
+      nl_opt = str.index_of(raw, "\n")
+      if nl_opt != nil
+        nl: Usize = nl_opt
+        line = raw.slice(0, nl).to_string
+      end
+      t = str.trim(line)
+      if str.starts_with(t, "gitdir:")
+        gd = str.trim(t.slice(7, t.len).to_string)
+        if gd.len > 0
+          gd = strip_trailing_slashes(gd)
+          if gd[0] == 47
+            return gd
+          end
+          if dir == "/"
+            return "/#{gd}"
+          end
+          return "#{dir}/#{gd}"
+        end
+      end
+    end
+  end
+  ""
+end
+
+def probe_git_branch(cwd: String) -> String
+  if cwd.len == 0
+    return ""
+  end
+  cur = strip_trailing_slashes(cwd)
+  depth: I32 = 0
+  while depth < 64 and cur.len > 0
+    gd = resolve_git_dir(cur)
+    if gd.len > 0
+      head_path = "#{gd}/HEAD"
+      if fs.exists(head_path)
+        txt_opt = fs.read_file(head_path)
+        if txt_opt == nil
+          return ""
+        end
+        return parse_git_head_text(txt_opt)
+      end
+      return ""
+    end
+    parent = path.dirname(cur)
+    if parent == cur or parent.len == 0
+      break
+    end
+    cur = parent
+    depth += 1
+  end
+  ""
+end
+
+def probe_project_badge(cwd: String) -> String
+  if cwd.len == 0
+    return ""
+  end
+  if fs.exists("#{cwd}/h.toml")
+    return "H"
+  elsif fs.exists("#{cwd}/Cargo.toml")
+    return "rs"
+  elsif fs.exists("#{cwd}/go.mod")
+    return "go"
+  elsif fs.exists("#{cwd}/package.json")
+    return "js"
+  elsif fs.exists("#{cwd}/CMakeLists.txt")
+    return "cmake"
+  elsif fs.exists("#{cwd}/Makefile")
+    return "make"
+  end
+  ""
+end
+
+def parse_osc7_path(uri: String) -> String
+  # file://hostname/path/to/dir -> /path/to/dir (case-insensitive scheme, %xx decoding, reject NUL)
+  if uri.len < 7
+    return ""
+  end
+  if str.to_lower(uri.slice(0, 7).to_string) != "file://"
+    return ""
+  end
+  rest = uri.slice(7, uri.len).to_string
+  slash: Isize = -1
+  i: Usize = 0
+  while i < rest.len
+    if rest[i] == 0
+      return ""
+    end
+    if rest[i] == 47
+      slash = i.to_isize
+      break
+    end
+    i += 1
+  end
+  if slash < 0
+    return ""
+  end
+  raw = rest.slice(slash.to_usize, rest.len).to_string
+  out = Array[U8].new()
+  j: Usize = 0
+  while j < raw.len
+    if raw[j] == 0
+      return ""
+    end
+    if raw[j] == 37 and j + 2 < raw.len
+      hi = hex_val(raw[j + 1])
+      lo = hex_val(raw[j + 2])
+      if hi >= 0 and lo >= 0
+        b = ((hi << 4) | lo).to_u8
+        if b == 0
+          return ""
+        end
+        out.push(b)
+        j += 3
+        next
+      end
+    end
+    out.push(raw[j])
+    j += 1
+  end
+  out.as_slice.to_string
+end
+
+def hex_val(ch: U8) -> I32
+  if ch >= 48 and ch <= 57
+    return (ch - 48).to_i32
+  elsif ch >= 65 and ch <= 70
+    return (ch - 55).to_i32
+  elsif ch >= 97 and ch <= 102
+    return (ch - 87).to_i32
+  end
+  -1
+end
+
+def refresh_pane_probe(probe: PaneProbe, osc7_cwd: String, fg_pid: I32, shell_pid: I32, home_dir: String) -> Void
+  cwd = ""
+  if fg_pid > 0 and shell_pid > 0 and fg_pid != shell_pid
+    fg_cwd = probe_pid_cwd(fg_pid)
+    sh_cwd = probe_pid_cwd(shell_pid)
+    if fg_cwd.len > 0 and fg_cwd != sh_cwd
+      cwd = fg_cwd
+    elsif osc7_cwd.len > 0
+      cwd = osc7_cwd
+    elsif fg_cwd.len > 0
+      cwd = fg_cwd
+    else
+      cwd = sh_cwd
+    end
+  else
+    cwd = osc7_cwd
+    if cwd.len > 0 and !fs.exists(cwd)
+      live = probe_pid_cwd(fg_pid)
+      if live.len == 0 and shell_pid != fg_pid
+        live = probe_pid_cwd(shell_pid)
+      end
+      if live.len > 0
+        cwd = live
+      end
+    end
+    if cwd.len == 0
+      cwd = probe_pid_cwd(fg_pid)
+    end
+    if cwd.len == 0 and shell_pid != fg_pid
+      cwd = probe_pid_cwd(shell_pid)
+    end
+  end
+
+  if cwd.len > 0 and cwd != probe.cwd_full
+    probe.cwd_full = cwd
+    probe.cwd_short = shorten_path(cwd, home_dir)
+    probe.git_branch = probe_git_branch(cwd)
+    probe.project_badge = probe_project_badge(cwd)
+  elsif cwd.len > 0
+    # Re-check git branch and project badge in case state changed in same directory
+    probe.git_branch = probe_git_branch(cwd)
+    probe.project_badge = probe_project_badge(cwd)
+  end
+
+  comm = probe_pid_comm(fg_pid)
+  if comm.len == 0 and shell_pid != fg_pid
+    comm = probe_pid_comm(shell_pid)
+  end
+  if comm.len > 0
+    probe.proc_name = comm
+  end
+end

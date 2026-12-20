@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Native POSIX PTY spawn, non-blocking I/O, resize (TIOCSWINSZ), and lifecycle
+# management for Linux and FreeBSD.
+
+import "std/env" as env
+import "std/time" as time
+import "config" as cfgmod
+import "shell_prompt" as shp
+import "sysprobe" as sp
+
+@[repr(C)]
+struct Winsize
+  ws_row: U16
+  ws_col: U16
+  ws_xpixel: U16
+  ws_ypixel: U16
+end
+
+@[repr(C)]
+struct PollFd
+  fd: I32
+  events: I16
+  revents: I16
+end
+
+extern "C" def c_posix_openpt(flags: I32) -> I32 = "posix_openpt"
+extern "C" def c_grantpt(fd: I32) -> I32 = "grantpt"
+extern "C" def c_unlockpt(fd: I32) -> I32 = "unlockpt"
+extern "C" def c_ptsname(fd: I32) -> Ptr[U8]? = "ptsname"
+extern "C" def c_open(path: Ptr[U8], flags: I32) -> I32 = "open"
+extern "C" def c_close(fd: I32) -> I32 = "close"
+extern "C" def c_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def c_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+extern "C" def c_poll(fds: Ptr[PollFd], nfds: U64, timeout: I32) -> I32 = "poll"
+extern "C" def c_tcgetattr(fd: I32, termios_p: Ptr[U8]) -> I32 = "tcgetattr"
+extern "C" def c_tcsetattr(fd: I32, actions: I32, termios_p: Ptr[U8]) -> I32 = "tcsetattr"
+extern "C" def c_fork() -> I32 = "fork"
+extern "C" def c_setsid() -> I32 = "setsid"
+extern "C" def c_dup2(oldfd: I32, newfd: I32) -> I32 = "dup2"
+extern "C" def c_chdir(path: Ptr[U8]) -> I32 = "chdir"
+extern "C" def c_setenv(name: Ptr[U8], val: Ptr[U8], overwrite: I32) -> I32 = "setenv"
+extern "C" def c_unsetenv(name: Ptr[U8]) -> I32 = "unsetenv"
+extern "C" def c_execvp(file: Ptr[U8], argv: Ptr[Ptr[U8]?]) -> I32 = "execvp"
+extern "C" def c__exit(code: I32) -> Void = "_exit"
+extern "C" def c_kill(pid: I32, sig: I32) -> I32 = "kill"
+extern "C" def c_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 = "waitpid"
+extern "C" def c_tcgetpgrp(fd: I32) -> I32 = "tcgetpgrp"
+extern "C" def c_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+extern "C" def c_ioctl_win(fd: I32, req: U64, ws: Ptr[Winsize]) -> I32 = "ioctl"
+extern "C" def c_ioctl_int(fd: I32, req: U64, arg: I32) -> I32 = "ioctl"
+
+const o_rdwr: I32 = 2
+const f_setfd: I32 = 2
+const f_getfl: I32 = 3
+const f_setfl: I32 = 4
+const fd_cloexec: I32 = 1
+const wnohang: I32 = 1
+const sighup: I32 = 1
+const sigterm: I32 = 15
+const tcsanow: I32 = 0
+const linux_iutf8: U32 = 0x4000
+const poll_in: I16 = 1
+const poll_out: I16 = 4
+const poll_err: I16 = 8
+const poll_hup: I16 = 16
+const poll_nval: I16 = 32
+
+def pty_is_freebsd() -> Bool
+  env.os_name() == "freebsd"
+end
+
+def pty_o_noctty() -> I32
+  if pty_is_freebsd()
+    return 0x8000
+  end
+  0x100
+end
+
+def pty_o_nonblock() -> I32
+  if pty_is_freebsd()
+    return 4
+  end
+  0x800
+end
+
+def pty_tiocsctty() -> U64
+  if pty_is_freebsd()
+    return 0x20007461
+  end
+  0x540E
+end
+
+def pty_tiocswinsz() -> U64
+  if pty_is_freebsd()
+    return 0x80087467
+  end
+  0x5414
+end
+
+class Pty
+  master_fd: I32
+  child_pid: I32
+  alive: Bool
+  exit_code: I32
+
+  def initialize()
+    @master_fd = -1
+    @child_pid = -1
+    @alive = false
+    @exit_code = 0
+  end
+end
+
+def pty_clamp_u16(v: I32, lo: I32) -> U16
+  x = v
+  if x < lo
+    x = lo
+  elsif x > 65535
+    x = 65535
+  end
+  x.to_u16
+end
+
+def pty_enable_iutf8(fd: I32) -> Void
+  if fd < 0 or pty_is_freebsd()
+    return
+  end
+  # struct termios begins with 32-bit c_iflag at offset 0 on Linux
+  tbuf = StaticArray[U8, 128].zero()
+  if c_tcgetattr(fd, &tbuf[0]) == 0
+    iflag_ptr = bitcast[Ptr[U32]](&tbuf[0])
+    iflag_ptr.* = iflag_ptr.* | linux_iutf8
+    _ = c_tcsetattr(fd, tcsanow, &tbuf[0])
+  end
+end
+
+def pty_decode_wait_status(st: I32) -> I32
+  sig = st & 0x7F
+  if sig == 0
+    return (st >> 8) & 0xFF
+  end
+  128 + sig
+end
+
+def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config) -> Pty
+  p = Pty.new()
+  mfd = c_posix_openpt(o_rdwr | pty_o_noctty())
+  if mfd < 0
+    return p
+  end
+  # Mark master FD close-on-exec before fork so concurrent/sibling spawns never inherit it
+  _ = c_fcntl(mfd, f_setfd, fd_cloexec)
+  if c_grantpt(mfd) != 0 or c_unlockpt(mfd) != 0
+    _ = c_close(mfd)
+    return p
+  end
+  sname_opt = c_ptsname(mfd)
+  if sname_opt == nil
+    _ = c_close(mfd)
+    return p
+  end
+  sname: Ptr[U8] = sname_opt
+
+  # Copy slave path before fork so ptsname static buffer is preserved
+  sbuf = StaticArray[U8, 128].zero()
+  si: Usize = 0
+  while si < 127 and sname[si] != 0
+    sbuf[si] = sname[si]
+    si += 1
+  end
+  sbuf[si] = 0
+
+  ws = Winsize.new(pty_clamp_u16(rows, 1), pty_clamp_u16(cols, 2), pty_clamp_u16(px_w, 0), pty_clamp_u16(px_h, 0))
+  _ = c_ioctl_win(mfd, pty_tiocswinsz(), &ws)
+
+  sh = shell_path
+  if sh.len == 0
+    sh = env.get("SHELL") ?? "/bin/sh"
+    if sh.len == 0
+      sh = "/bin/sh"
+    end
+  end
+
+  # Prepare built-in Powerline prompt (Logo > Shell > Directory > Git) for interactive shells
+  bash_rc = ""
+  zsh_zdir = ""
+  orig_zdotdir = env.get("ZDOTDIR") ?? ""
+  if cmd_arg.len == 0 and cfg.shell_integration
+    sh_base = shp.shell_basename(sh)
+    if sh_base == "bash"
+      bash_rc = shp.write_bash_init(os_id, cfg)
+    elsif sh_base == "zsh"
+      zsh_zdir = shp.write_zsh_zdotdir(os_id, cfg)
+    end
+  end
+
+  pid = c_fork()
+  if pid < 0
+    _ = c_close(mfd)
+    return p
+  end
+
+  if pid == 0
+    _ = c_close(mfd)
+    _ = c_setsid()
+    sfd = c_open(&sbuf[0], o_rdwr)
+    if sfd < 0
+      c__exit(126)
+    end
+    _ = c_ioctl_int(sfd, pty_tiocsctty(), 0)
+    _ = c_ioctl_win(sfd, pty_tiocswinsz(), &ws)
+    pty_enable_iutf8(sfd)
+    _ = c_dup2(sfd, 0)
+    _ = c_dup2(sfd, 1)
+    _ = c_dup2(sfd, 2)
+    if sfd > 2
+      _ = c_close(sfd)
+    end
+    if cwd.len > 0
+      _ = c_chdir(cwd.cstr)
+    end
+    _ = c_setenv("TERM".cstr, "xterm-256color".cstr, 1)
+    _ = c_setenv("COLORTERM".cstr, "truecolor".cstr, 1)
+    _ = c_setenv("TERM_PROGRAM".cstr, "shade".cstr, 1)
+    _ = c_setenv("TERM_PROGRAM_VERSION".cstr, "0.1.2".cstr, 1)
+    if zsh_zdir.len > 0
+      if orig_zdotdir.len > 0
+        _ = c_setenv("SHADE_ORIG_ZDOTDIR".cstr, orig_zdotdir.cstr, 1)
+      else
+        _ = c_unsetenv("SHADE_ORIG_ZDOTDIR".cstr)
+      end
+      _ = c_setenv("ZDOTDIR".cstr, zsh_zdir.cstr, 1)
+    end
+
+    argv = StaticArray[Ptr[U8]?, 6].zero()
+    argv[0] = sh.cstr
+    if cmd_arg.len > 0
+      argv[1] = "-c".cstr
+      argv[2] = cmd_arg.cstr
+      argv[3] = nil
+    elsif bash_rc.len > 0
+      argv[1] = "--rcfile".cstr
+      argv[2] = bash_rc.cstr
+      argv[3] = "-i".cstr
+      argv[4] = nil
+    else
+      argv[1] = nil
+    end
+    _ = c_execvp(sh.cstr, &argv[0])
+    c__exit(127)
+  end
+
+  # Parent: ensure master FD is close-on-exec and non-blocking
+  _ = c_fcntl(mfd, f_setfd, fd_cloexec)
+  fl = c_fcntl(mfd, f_getfl, 0)
+  if fl >= 0
+    _ = c_fcntl(mfd, f_setfl, fl | pty_o_nonblock())
+  end
+
+  p.master_fd = mfd
+  p.child_pid = pid
+  p.alive = true
+  p
+end
+
+def pty_resize(p: Pty, cols: I32, rows: I32, px_w: I32, px_h: I32) -> Void
+  if p.master_fd < 0
+    return
+  end
+  ws = Winsize.new(pty_clamp_u16(rows, 1), pty_clamp_u16(cols, 2), pty_clamp_u16(px_w, 0), pty_clamp_u16(px_h, 0))
+  _ = c_ioctl_win(p.master_fd, pty_tiocswinsz(), &ws)
+end
+
+def pty_write_nonblock(p: Pty, data: Ptr[U8], len: Usize) -> Isize
+  if p.master_fd < 0 or !p.alive or len == 0
+    return 0
+  end
+  n = c_write(p.master_fd, data, len)
+  if n >= 0
+    return n
+  end
+  # Distinguish EAGAIN (not yet writable -> 0), EINTR (writable now -> retry once), and HUP/ERR (-1)
+  pfd = PollFd.new(p.master_fd, poll_out, 0)
+  pr = c_poll(&pfd, 1, 0)
+  if (pfd.revents & (poll_err | poll_hup | poll_nval)) != 0
+    return -1
+  end
+  if pr > 0 and (pfd.revents & poll_out) != 0
+    n2 = c_write(p.master_fd, data, len)
+    if n2 >= 0
+      return n2
+    end
+    pfd2 = PollFd.new(p.master_fd, poll_out, 0)
+    _ = c_poll(&pfd2, 1, 0)
+    if (pfd2.revents & (poll_err | poll_hup | poll_nval)) != 0
+      return -1
+    end
+  end
+  0
+end
+
+def pty_write_bytes(p: Pty, data: Ptr[U8], len: Usize) -> Isize
+  if p.master_fd < 0 or !p.alive or len == 0
+    return 0
+  end
+  written: Usize = 0
+  retries: I32 = 0
+  while written < len
+    n = c_write(p.master_fd, &data[written], len - written)
+    if n > 0
+      written += n.to_usize
+      retries = 0
+    elsif n == 0
+      break
+    else
+      # Handle EINTR and EAGAIN on non-blocking PTY master using bounded poll()
+      pfd = PollFd.new(p.master_fd, poll_out, 0)
+      pr = c_poll(&pfd, 1, 5)
+      if (pfd.revents & (poll_err | poll_hup | poll_nval)) != 0
+        break
+      end
+      retries += 1
+      if retries >= 50
+        break
+      end
+      if pr < 0
+        # poll interrupted by signal; retry within bounded budget
+        next
+      end
+    end
+  end
+  if written > 0
+    return written.to_isize
+  end
+  -1
+end
+
+def pty_write_str(p: Pty, s: String) -> Isize
+  if s.len == 0
+    return 0
+  end
+  pty_write_bytes(p, s.cstr, s.len)
+end
+
+def pty_read_nonblock(p: Pty, buf: Ptr[U8], cap: Usize) -> Isize
+  if p.master_fd < 0 or !p.alive
+    return -1
+  end
+  if cap == 0
+    return 0
+  end
+  n = c_read(p.master_fd, buf, cap)
+  if n >= 0
+    return n
+  end
+  # If read() was interrupted by EINTR while data is ready, retry once without blocking
+  pfd = PollFd.new(p.master_fd, poll_in, 0)
+  pr = c_poll(&pfd, 1, 0)
+  if pr > 0 and (pfd.revents & poll_in) != 0 and (pfd.revents & (poll_err | poll_hup | poll_nval)) == 0
+    return c_read(p.master_fd, buf, cap)
+  end
+  -1
+end
+
+def pty_fg_pid(p: Pty) -> I32
+  if p.master_fd < 0 or !p.alive
+    return p.child_pid
+  end
+  fg = c_tcgetpgrp(p.master_fd)
+  if fg > 0
+    return fg
+  end
+  p.child_pid
+end
+
+def pty_poll_alive(p: Pty) -> Bool
+  if !p.alive
+    return false
+  end
+  if p.child_pid <= 0
+    p.alive = false
+    return false
+  end
+  st: I32 = 0
+  rc = c_waitpid(p.child_pid, &st, wnohang)
+  if rc == p.child_pid
+    p.alive = false
+    p.exit_code = pty_decode_wait_status(st)
+    p.child_pid = -1
+    return false
+  elsif rc < 0
+    if c_kill(p.child_pid, 0) != 0
+      p.alive = false
+      p.child_pid = -1
+      return false
+    end
+  end
+  true
+end
+
+def pty_close(p: Pty) -> Void
+  if p.master_fd >= 0
+    _ = c_close(p.master_fd)
+    p.master_fd = -1
+  end
+  if p.child_pid > 0 and p.alive
+    pid = p.child_pid
+    _ = c_kill(-pid, sighup)
+    _ = c_kill(pid, sighup)
+    st: I32 = 0
+    reaped = false
+    tries: I32 = 0
+    while tries < 25
+      rc = c_waitpid(pid, &st, wnohang)
+      if rc == pid
+        p.exit_code = pty_decode_wait_status(st)
+        reaped = true
+        break
+      elsif rc < 0
+        reaped = true
+        break
+      end
+      time.sleep_ms(2)
+      tries += 1
+    end
+    if !reaped
+      _ = c_kill(-pid, sigterm)
+      _ = c_kill(pid, sigterm)
+      tries2: I32 = 0
+      while tries2 < 10
+        rc = c_waitpid(pid, &st, wnohang)
+        if rc == pid
+          p.exit_code = pty_decode_wait_status(st)
+          reaped = true
+          break
+        elsif rc < 0
+          reaped = true
+          break
+        end
+        time.sleep_ms(2)
+        tries2 += 1
+      end
+    end
+    if reaped
+      p.child_pid = -1
+    end
+  end
+  p.alive = false
+end

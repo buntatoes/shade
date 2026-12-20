@@ -1,0 +1,902 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Regression tests for terminal core, PTY lifecycle, workspace layout/focus,
+# configuration parsing, shell prompt integration, sysprobe, and telemetry.
+
+import "std/fs" as fs
+import "std/process" as proc
+import "std/str" as str
+import "std/test" as test
+import "std/time" as time
+import "config" as cfgmod
+import "pty" as ptymod
+import "shell_prompt" as shp
+import "sysprobe" as sp
+import "telemetry" as telmod
+import "term" as termmod
+import "workspace" as wsmod
+
+extern "C" def t_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+extern "C" def t_getpid() -> I32 = "getpid"
+
+def feed_esc(t: termmod.Terminal, s: String) -> Void
+  b: U8 = 27
+  termmod.term_feed(t, &b, 1)
+  termmod.term_feed_str(t, s)
+end
+
+def feed_bel(t: termmod.Terminal) -> Void
+  b: U8 = 7
+  termmod.term_feed(t, &b, 1)
+end
+
+def feed_st(t: termmod.Terminal) -> Void
+  st = StaticArray[U8, 2].zero()
+  st[0] = 27
+  st[1] = 92
+  termmod.term_feed(t, &st[0], 2)
+end
+
+def feed_utf8_cp(t: termmod.Terminal, cp: U32) -> Void
+  out = Array[U8].new()
+  termmod.encode_cp_utf8(out, cp)
+  termmod.term_feed(t, out.as_slice.ptr, out.len)
+end
+
+def clear_all_dirty(t: termmod.Terminal) -> Void
+  t.full_dirty_mask = 0
+  i: Usize = 0
+  while i < t.row_dirty.len
+    t.row_dirty[i] = 0
+    i += 1
+  end
+  t.dirty = false
+end
+
+def test_term_wide_chars_zero_width_and_selection() -> Void
+  t = termmod.Terminal.new(10, 4, 50)
+
+  # Nerd Font PUA codepoints stay width 1
+  feed_utf8_cp(t, 0xF303)
+  test.assert_eq_i64(t.cur_x.to_i64, 1, "Nerd Font BMP PUA advances by 1")
+  feed_utf8_cp(t, 0xF08AE)
+  test.assert_eq_i64(t.cur_x.to_i64, 2, "Nerd Font supplementary PUA advances by 1")
+
+  # Combining marks and variation selectors do not advance cursor or overwrite base cell
+  termmod.term_feed_str(t, "e")
+  test.assert_eq_i64(t.cur_x.to_i64, 3, "base char advances to 3")
+  feed_utf8_cp(t, 0x0301) # combining acute accent
+  feed_utf8_cp(t, 0x200B) # ZWSP
+  feed_utf8_cp(t, 0xFE0F) # VS16
+  test.assert_eq_i64(t.cur_x.to_i64, 3, "zero-width marks do not advance cursor")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[2].cp.to_i64, 101, "base char preserved")
+
+  # Wide CJK chars occupy 2 cells and selection skips continuation cells (no inserted spaces)
+  feed_esc(t, "[2;1H")
+  feed_utf8_cp(t, 0x4E2D) # '中'
+  test.assert_eq_i64(t.cur_x.to_i64, 2, "wide CJK advances by 2")
+  row1 = termmod.term_visible_row(t, 1)
+  test.assert_eq_i64(row1[0].cp.to_i64, 0x4E2D, "wide lead cell")
+  test.assert((row1[1].flags & termmod.attr_wide_cont) != 0, "wide continuation flagged")
+  termmod.term_feed_str(t, "A")
+  feed_utf8_cp(t, 0x65E5) # '日'
+  test.assert_eq_i64(t.cur_x.to_i64, 5, "cursor at col 5 after wide+A+wide")
+
+  t.sel_start_x = 0
+  t.sel_start_y = 1
+  t.sel_end_x = 4
+  t.sel_end_y = 1
+  t.sel_active = true
+  expected = Array[U8].new()
+  termmod.encode_cp_utf8(expected, 0x4E2D)
+  expected.push(65)
+  termmod.encode_cp_utf8(expected, 0x65E5)
+  test.assert_eq_str(termmod.term_selected_text(t), expected.as_slice.to_string, "selection skips wide continuation cells")
+  t.sel_active = false
+
+  # Overwriting left half of wide char clears orphaned continuation cell
+  feed_esc(t, "[2;1HX")
+  row1 = termmod.term_visible_row(t, 1)
+  test.assert_eq_i64(row1[0].cp.to_i64, 88, "left half replaced by X")
+  test.assert_eq_i64(row1[1].cp.to_i64, 32, "right continuation cleared to space")
+  test.assert_eq_i64((row1[1].flags & termmod.attr_wide_cont).to_i64, 0, "continuation flag cleared")
+
+  # Overwriting right half of wide char clears orphaned lead cell
+  feed_esc(t, "[2;5HY")
+  row1 = termmod.term_visible_row(t, 1)
+  test.assert_eq_i64(row1[3].cp.to_i64, 32, "left lead cleared when right half overwritten")
+  test.assert_eq_i64(row1[4].cp.to_i64, 89, "right half replaced by Y")
+
+  # Wide char at right margin with auto_wrap ON wraps to next line
+  feed_esc(t, "[3;10H")
+  feed_utf8_cp(t, 0x4E2D)
+  test.assert_eq_i64(t.cur_y.to_i64, 3, "wrapped to row 3")
+  test.assert_eq_i64(t.cur_x.to_i64, 2, "placed at cols 0..1 on row 3")
+  test.assert_eq_i64(termmod.term_visible_row(t, 2)[9].cp.to_i64, 32, "old margin left blank")
+  test.assert_eq_i64(termmod.term_visible_row(t, 3)[0].cp.to_i64, 0x4E2D, "wide char at row 3 col 0")
+
+  # Wide char at right margin with auto_wrap OFF clamps without OOB or wrap
+  feed_esc(t, "[?7l")
+  feed_esc(t, "[4;10H")
+  feed_utf8_cp(t, 0x1F600)
+  test.assert_eq_i64(t.cur_y.to_i64, 3, "did not wrap when auto_wrap off")
+  test.assert_eq_i64(t.cur_x.to_i64, 9, "cursor stays at right margin")
+  test.assert(!t.pending_wrap, "pending_wrap remains false when auto_wrap off")
+  test.assert_eq_i64(termmod.term_visible_row(t, 3)[8].cp.to_i64, 0x1F600, "wide emoji clamped to cols-2")
+  test.assert((termmod.term_visible_row(t, 3)[9].flags & termmod.attr_wide_cont) != 0, "continuation at cols-1")
+
+  # DCH before an intact wide char preserves the shifted wide char
+  t2 = termmod.Terminal.new(6, 2, 10)
+  termmod.term_feed_str(t2, "A")
+  feed_utf8_cp(t2, 0x4E2D)
+  termmod.term_feed_str(t2, "B")
+  feed_esc(t2, "[1;1H")
+  feed_esc(t2, "[1P")
+  r0 = termmod.term_visible_row(t2, 0)
+  test.assert_eq_i64(r0[0].cp.to_i64, 0x4E2D, "DCH shifts wide lead intact")
+  test.assert((r0[1].flags & termmod.attr_wide_cont) != 0, "DCH shifts wide cont intact")
+  test.assert_eq_i64(r0[2].cp.to_i64, 66, "DCH shifts trailing B")
+
+  # Narrow resize truncating a wide char clears orphaned lead cell
+  termmod.term_resize(t2, 3, 2)
+  feed_esc(t2, "[1;2H")
+  feed_utf8_cp(t2, 0x4E2D)
+  termmod.term_resize(t2, 2, 2)
+  test.assert_eq_i64(termmod.term_visible_row(t2, 0)[1].cp.to_i64, 32, "narrow resize clears split wide lead")
+end
+
+def test_term_pending_wrap_margins_decom_and_editing() -> Void
+  t = termmod.Terminal.new(5, 6, 50)
+
+  # Pending wrap (xenl) holds cursor at cols-1 until next printable char
+  termmod.term_feed_str(t, "ABCDE")
+  test.assert_eq_i64(t.cur_y.to_i64, 0, "stays on row 0 after filling line")
+  test.assert_eq_i64(t.cur_x.to_i64, 4, "cursor at last col")
+  test.assert(t.pending_wrap, "pending_wrap set")
+  termmod.term_feed_str(t, "F")
+  test.assert_eq_i64(t.cur_y.to_i64, 1, "wrapped to row 1 on F")
+  test.assert_eq_i64(t.cur_x.to_i64, 1, "cursor at col 1 after F")
+  test.assert_eq_i64(termmod.term_visible_row(t, 1)[0].cp.to_i64, 70, "F at row 1 col 0")
+
+  # DECSTBM scroll region + CUU/CUD outside margins must not jump into margins
+  feed_esc(t, "[3;5r")
+  test.assert_eq_i64(t.scroll_top.to_i64, 2, "scroll_top row 2")
+  test.assert_eq_i64(t.scroll_bottom.to_i64, 4, "scroll_bottom row 4")
+  feed_esc(t, "[2;1H") # row 1 (above scroll_top=2)
+  feed_esc(t, "[A")    # CUU 1 -> should move to row 0, NOT jump down to row 2
+  test.assert_eq_i64(t.cur_y.to_i64, 0, "CUU above scroll_top moves up to row 0")
+  feed_esc(t, "[6;1H") # row 5 (below scroll_bottom=4)
+  feed_esc(t, "[B")    # CUD 1 -> should clamp at row 5, NOT jump up to row 4
+  test.assert_eq_i64(t.cur_y.to_i64, 5, "CUD below scroll_bottom stays at bottom")
+  feed_esc(t, "[4;1H") # row 3 (inside region 2..4)
+  feed_esc(t, "[99A")
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "CUU inside region stops at scroll_top")
+  feed_esc(t, "[99B")
+  test.assert_eq_i64(t.cur_y.to_i64, 4, "CUD inside region stops at scroll_bottom")
+
+  # DECOM origin mode (?6h) scopes CUP/VPA/DSR to scroll region
+  feed_esc(t, "[?6h")
+  test.assert(t.origin_mode, "origin mode enabled")
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "DECOM homes to scroll_top")
+  feed_esc(t, "[2;3H")
+  test.assert_eq_i64(t.cur_y.to_i64, 3, "CUP relative to scroll_top")
+  test.assert_eq_i64(t.cur_x.to_i64, 2, "CUP col 3 -> 2")
+  feed_esc(t, "[6n")
+  cpr = termmod.term_take_reply(t)
+  test.assert_eq_str(cpr.slice(1, cpr.len).to_string, "[2;3R", "CPR reports origin-relative row")
+  feed_esc(t, "[99;1H")
+  test.assert_eq_i64(t.cur_y.to_i64, 4, "DECOM CUP clamps to scroll_bottom")
+  feed_esc(t, "[?6l")
+  test.assert(!t.origin_mode, "origin mode disabled")
+  test.assert_eq_i64(t.cur_y.to_i64, 0, "DECOM reset homes to row 0")
+  feed_esc(t, "[r")
+
+  # REP (CSI b) repeats last graphic char
+  t2 = termmod.Terminal.new(10, 4, 20)
+  termmod.term_feed_str(t2, "Z")
+  feed_esc(t2, "[4b")
+  r0 = termmod.term_visible_row(t2, 0)
+  test.assert_eq_i64(r0[0].cp.to_i64, 90, "Z at 0")
+  test.assert_eq_i64(r0[4].cp.to_i64, 90, "REP repeated Z to col 4")
+  test.assert_eq_i64(t2.cur_x.to_i64, 5, "cursor after REP")
+
+  # DL does NOT push deleted lines into scrollback; CSI 3 J clears ONLY scrollback
+  t3 = termmod.Terminal.new(10, 3, 20)
+  termmod.term_feed_str(t3, "L1\r\nL2\r\nL3\r\nL4")
+  sb_before = t3.scrollback.len.to_i64
+  test.assert_eq_i64(sb_before, 1, "1 line in scrollback")
+  feed_esc(t3, "[1;1H")
+  feed_esc(t3, "[1M") # DL at row 0
+  test.assert_eq_i64(t3.scrollback.len.to_i64, sb_before, "DL does not push to scrollback")
+  feed_esc(t3, "[3J") # Clear scrollback only
+  test.assert_eq_i64(t3.scrollback.len.to_i64, 0, "ED 3 cleared scrollback")
+  test.assert_eq_i64(termmod.term_visible_row(t3, 0)[0].cp.to_i64, 76, "ED 3 preserved visible grid")
+
+  # Oversized CSI parameters saturate cleanly without integer overflow or hang
+  feed_esc(t3, "[999999999999S")
+  feed_esc(t3, "[999999999999P")
+  feed_esc(t3, "[999999999999A")
+  test.assert_eq_i64(t3.cur_y.to_i64, 0, "cursor valid after huge CSI params")
+end
+
+def test_term_decsc_alt_screen_and_dec_modes() -> Void
+  t = termmod.Terminal.new(20, 6, 30)
+  feed_esc(t, "[2;5r")
+  feed_esc(t, "[3;6H")
+  feed_esc(t, "[1;38;2;10;20;30m")
+
+  # ?1048h / ?1048l saves and restores cursor + SGR
+  feed_esc(t, "[?1048h")
+  feed_esc(t, "[1;1H")
+  feed_esc(t, "[0m")
+  feed_esc(t, "[?1048l")
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "1048l restored row")
+  test.assert_eq_i64(t.cur_x.to_i64, 5, "1048l restored col")
+  test.assert_eq_i64(t.cur_fg.to_i64, 0x0A141E, "1048l restored fg")
+  test.assert((t.cur_flags & termmod.attr_bold) != 0, "1048l restored bold")
+
+  # CSI with parameters before 's' (DECSLRM probe) must NOT overwrite saved cursor
+  feed_esc(t, "[1;1H")
+  feed_esc(t, "[1;10s")
+  feed_esc(t, "[u")
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "CSI 1;10s did not overwrite saved cursor")
+
+  # ?1049h saves scroll region and resets it in alt screen; ?1049l restores both
+  feed_esc(t, "[?1049h")
+  test.assert(t.in_alt_screen, "entered alt screen")
+  test.assert_eq_i64(t.scroll_top.to_i64, 0, "alt screen scroll_top reset")
+  test.assert_eq_i64(t.scroll_bottom.to_i64, 5, "alt screen scroll_bottom reset")
+  feed_esc(t, "[2;3r")
+  feed_esc(t, "[?1049l")
+  test.assert(!t.in_alt_screen, "exited alt screen")
+  test.assert_eq_i64(t.scroll_top.to_i64, 1, "primary scroll_top restored")
+  test.assert_eq_i64(t.scroll_bottom.to_i64, 4, "primary scroll_bottom restored")
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "primary cur_y restored")
+  test.assert_eq_i64(t.cur_x.to_i64, 5, "primary cur_x restored")
+
+  # Mouse mode mutual exclusion & ?1004 / ?2026
+  feed_esc(t, "[?1002h")
+  test.assert(t.mouse_reporting and t.mouse_motion, "1002h enables motion")
+  feed_esc(t, "[?1000l")
+  test.assert(t.mouse_reporting and t.mouse_motion, "1000l does not cancel active 1002")
+  feed_esc(t, "[?1002l")
+  test.assert(!t.mouse_reporting and !t.mouse_motion, "1002l disables mouse reporting")
+
+  feed_esc(t, "[?1004;2026h")
+  test.assert(t.focus_reporting, "1004h enables focus reporting")
+  test.assert(t.sync_output, "2026h enables synchronized output")
+  feed_esc(t, "[?1004;2026l")
+  test.assert(!t.focus_reporting and !t.sync_output, "1004l/2026l disable modes")
+end
+
+def test_term_utf8_streaming_and_validation() -> Void
+  t = termmod.Terminal.new(20, 4, 20)
+
+  # Split 4-byte emoji U+1F680 (F0 9F 9A 80) byte-by-byte across feeds
+  b0: U8 = 0xF0
+  b1: U8 = 0x9F
+  b2: U8 = 0x9A
+  b3: U8 = 0x80
+  termmod.term_feed(t, &b0, 1)
+  termmod.term_feed(t, &b1, 1)
+  termmod.term_feed(t, &b2, 1)
+  test.assert_eq_i64(t.cur_x.to_i64, 0, "incomplete 4-byte UTF-8 not emitted early")
+  termmod.term_feed(t, &b3, 1)
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 0x1F680, "split 4-byte UTF-8 decoded")
+
+  # Overlong 2-byte encoding of '/' (C0 AF) must emit U+FFFD, not '/'
+  feed_esc(t, "[2;1H")
+  ov2 = StaticArray[U8, 2].zero()
+  ov2[0] = 0xC0
+  ov2[1] = 0xAF
+  termmod.term_feed(t, &ov2[0], 2)
+  r1 = termmod.term_visible_row(t, 1)
+  test.assert_eq_i64(r1[0].cp.to_i64, 0xFFFD, "overlong lead C0 emits U+FFFD")
+  test.assert_eq_i64(r1[1].cp.to_i64, 0xFFFD, "stray AF emits U+FFFD")
+
+  # Overlong 3-byte encoding (E0 80 AF) and UTF-16 surrogate (ED A0 80) rejected
+  feed_esc(t, "[3;1H")
+  ov3 = StaticArray[U8, 3].zero()
+  ov3[0] = 0xE0
+  ov3[1] = 0x80
+  ov3[2] = 0xAF
+  termmod.term_feed(t, &ov3[0], 3)
+  test.assert_eq_i64(termmod.term_visible_row(t, 2)[0].cp.to_i64, 0xFFFD, "overlong 3-byte rejected")
+
+  feed_esc(t, "[4;1H")
+  sur = StaticArray[U8, 3].zero()
+  sur[0] = 0xED
+  sur[1] = 0xA0
+  sur[2] = 0x80
+  termmod.term_feed(t, &sur[0], 3)
+  test.assert_eq_i64(termmod.term_visible_row(t, 3)[0].cp.to_i64, 0xFFFD, "UTF-16 surrogate rejected")
+
+  # Truncated lead followed by ASCII 'A' emits U+FFFD then preserves 'A'
+  t2 = termmod.Terminal.new(10, 2, 10)
+  tr = StaticArray[U8, 2].zero()
+  tr[0] = 0xC2
+  tr[1] = 65
+  termmod.term_feed(t2, &tr[0], 2)
+  test.assert_eq_i64(termmod.term_visible_row(t2, 0)[0].cp.to_i64, 0xFFFD, "truncated lead emits U+FFFD")
+  test.assert_eq_i64(termmod.term_visible_row(t2, 0)[1].cp.to_i64, 65, "ASCII A preserved after truncated lead")
+end
+
+def test_term_escape_prefixes_sgr_osc_dcs_and_dirty_rows() -> Void
+  t = termmod.Terminal.new(30, 6, 30)
+
+  # CSI private prefixes '>' / '<' / '=' and intermediates must NOT misdispatch as plain CSI
+  feed_esc(t, "[3;5H")
+  feed_esc(t, "[>4;2m")   # xterm modifyOtherKeys must NOT apply SGR underline/dim
+  feed_esc(t, "[>1u")     # kitty keyboard push must NOT restore cursor to (0,0)
+  feed_esc(t, "[<u")      # kitty keyboard pop must NOT restore cursor
+  feed_esc(t, "[1 A")     # intermediate space + A must NOT move cursor up
+  test.assert_eq_i64(t.cur_y.to_i64, 2, "cur_y untouched by >1u / <u / 1 SP A")
+  test.assert_eq_i64(t.cur_x.to_i64, 4, "cur_x untouched")
+  test.assert_eq_i64(t.cur_flags.to_i64, 0, "SGR flags untouched by >4;2m")
+
+  # Secondary DA (CSI > 0 c) replies with Secondary DA, not Primary DA
+  feed_esc(t, "[>0c")
+  da2 = termmod.term_take_reply(t)
+  test.assert_eq_str(da2.slice(1, da2.len).to_string, "[>0;10;0c", "Secondary DA reply")
+
+  # Colon-separated SGR truecolor, 256-color, underline styles, hidden (8/28), underline color (58)
+  feed_esc(t, "[38:2::255:128:64;48:2:10:20:30;4:3;8;58:2::1:2:3mX")
+  cell = termmod.term_visible_row(t, 2)[4]
+  test.assert_eq_i64(cell.fg.to_i64, 0xFF8040, "ITU T.416 38:2::r:g:b fg")
+  test.assert_eq_i64(cell.bg.to_i64, 0x0A141E, "colon 48:2:r:g:b bg")
+  test.assert((cell.flags & termmod.attr_underline) != 0, "4:3 enables underline")
+  test.assert((cell.flags & termmod.attr_italic) == 0, "4:3 does NOT trigger italic")
+  test.assert((cell.flags & termmod.attr_hidden) != 0, "SGR 8 enables hidden")
+  test.assert((cell.flags & termmod.attr_dim) == 0, "58:2::... does NOT leak dim")
+
+  feed_esc(t, "[4:0;28;38:5:196mY")
+  cell2 = termmod.term_visible_row(t, 2)[5]
+  test.assert((cell2.flags & termmod.attr_underline) == 0, "4:0 disables underline")
+  test.assert((cell2.flags & termmod.attr_hidden) == 0, "SGR 28 disables hidden")
+  test.assert_eq_i64(cell2.bg.to_i64, 0x0A141E, "4:0 does NOT reset bg")
+  test.assert_eq_i64(cell2.fg.to_i64, 0xFF0000, "38:5:196 sets 256-color red")
+  feed_esc(t, "[0m")
+
+  # OSC 0/2/8/10/11/52 with both BEL and ST terminators
+  feed_esc(t, "]0;st-title")
+  feed_st(t)
+  test.assert_eq_str(t.title, "st-title", "OSC 0 terminated by ST")
+
+  feed_esc(t, "]8;id=1;https://example.org")
+  feed_st(t)
+  test.assert_eq_str(t.current_hyperlink, "https://example.org", "OSC 8 hyperlink set")
+  feed_esc(t, "]8;;")
+  feed_st(t)
+  test.assert_eq_str(t.current_hyperlink, "", "OSC 8 hyperlink cleared")
+
+  feed_esc(t, "]10;?")
+  feed_st(t)
+  r10 = termmod.term_take_reply(t)
+  test.assert(str.contains(r10, "]10;rgb:c0c0/caca/f5f5"), "OSC 10 query reply")
+  test.assert_eq_i64(r10[r10.len - 1].to_i64, 92, "OSC 10 reply uses ST")
+
+  feed_esc(t, "]11;?")
+  feed_bel(t)
+  r11 = termmod.term_take_reply(t)
+  test.assert(str.contains(r11, "]11;rgb:1a1a/1b1b/2626"), "OSC 11 query reply")
+  test.assert_eq_i64(r11[r11.len - 1].to_i64, 7, "OSC 11 reply uses BEL")
+
+  # OSC 52 stores clipboard without leaking to screen, and ignores '?' query
+  feed_esc(t, "[1;1H")
+  feed_esc(t, "]52;c;aGVsbG8=")
+  feed_st(t)
+  test.assert(t.osc52_pending, "OSC 52 pending set")
+  test.assert_eq_str(t.osc52_clipboard, "aGVsbG8=", "OSC 52 payload captured")
+  feed_esc(t, "]52;c;?")
+  feed_st(t)
+  test.assert_eq_str(termmod.term_take_reply(t), "", "OSC 52 query does not leak clipboard")
+
+  # DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X), and ESC % G leak zero bytes to screen
+  feed_esc(t, "P+q544e")
+  feed_st(t)
+  feed_esc(t, "_Ga=q,i=1;AAAA")
+  feed_st(t)
+  feed_esc(t, "^privacy-msg")
+  feed_st(t)
+  feed_esc(t, "Xsos-payload")
+  feed_st(t)
+  feed_esc(t, "%G")
+  test.assert_eq_i64(t.cur_x.to_i64, 0, "DCS/APC/PM/SOS/ESC%G leaked zero bytes")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 32, "row 0 col 0 stays blank")
+
+  # Dirty-row mapping while scrolled up (view_offset > 0): writing grid row 0 dirties viewport row view_offset
+  td = termmod.Terminal.new(10, 4, 20)
+  termmod.term_feed_str(td, "a\r\nb\r\nc\r\nd\r\ne\r\nf")
+  termmod.term_scroll_view(td, 2)
+  clear_all_dirty(td)
+  feed_esc(td, "[1;1HX") # mutates grid row 0 -> viewport row 2
+  test.assert_eq_i64(td.row_dirty[2].to_i64, 3, "scrolled grid row 0 dirties viewport row 2 in both buffers")
+  test.assert_eq_i64(td.row_dirty[0].to_i64, 0, "viewport row 0 stays clean")
+
+  # Selection partially scrolled off top clamps start column to 0
+  ts = termmod.Terminal.new(10, 2, 3)
+  termmod.term_feed_str(ts, "11111\r\n22222\r\n33333\r\n44444\r\n55555")
+  ts.sel_start_x = 3
+  ts.sel_start_y = -10
+  ts.sel_end_x = 4
+  ts.sel_end_y = -ts.scrollback.len.to_i32
+  ts.sel_active = true
+  sel_s = termmod.term_selected_text(ts)
+  test.assert_eq_i64(sel_s.len.to_i64, 5, "clamped top row selection starts at col 0")
+end
+
+def test_pty_spawn_iutf8_write_and_clean_reap() -> Void
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+
+  # Verify FD_CLOEXEC, TERM/COLORTERM, IUTF8 termios flag, and exit code decoding
+  p = ptymod.pty_spawn("/bin/sh", "stty -a; printf 'ENV=%s/%s/%s\\n' \"$TERM\" \"$COLORTERM\" \"$TERM_PROGRAM\"; exit 42", "", 80, 24, 640, 384, os_id, cfg)
+  test.assert(p.master_fd >= 0 and p.alive, "pty spawned")
+  fd_flags = t_fcntl(p.master_fd, 1, 0) # F_GETFD == 1
+  test.assert((fd_flags & 1) != 0, "master_fd has FD_CLOEXEC set")
+
+  out = Array[U8].new()
+  buf = StaticArray[U8, 4096].zero()
+  tries: I32 = 0
+  while tries < 100
+    n = ptymod.pty_read_nonblock(p, &buf[0], 4096)
+    if n > 0
+      i: Usize = 0
+      while i < n.to_usize
+        out.push(buf[i])
+        i += 1
+      end
+    end
+    if !ptymod.pty_poll_alive(p)
+      # Drain any remaining buffered bytes after exit
+      m = ptymod.pty_read_nonblock(p, &buf[0], 4096)
+      if m <= 0
+        break
+      end
+    end
+    time.sleep_ms(10)
+    tries += 1
+  end
+  text = out.as_slice.to_string
+  test.assert(str.contains(text, "ENV=xterm-256color/truecolor/shade"), "PTY env vars set")
+  if !ptymod.pty_is_freebsd()
+    test.assert(str.contains(text, "iutf8") and !str.contains(text, "-iutf8"), "IUTF8 enabled on slave PTY")
+  end
+  test.assert(!p.alive, "child exited")
+  test.assert_eq_i64(p.exit_code.to_i64, 42, "exit code 42 decoded")
+  ptymod.pty_close(p)
+  test.assert_eq_i64(p.master_fd.to_i64, -1, "master_fd closed")
+
+  # Large write (> 4KB PTY buffer) + clean pty_close reaping without leaving zombie
+  p2 = ptymod.pty_spawn("/bin/sh", "cat >/dev/null", "", 80, 24, 640, 384, os_id, cfg)
+  test.assert(p2.alive, "cat pty spawned")
+  big = str.repeat("0123456789ABCDEF", 640) # 10240 bytes > 4096 PTY buffer
+  written = ptymod.pty_write_str(p2, big)
+  test.assert_eq_i64(written.to_i64, big.len.to_i64, "large 10KB write delivered without truncation")
+  ptymod.pty_close(p2)
+  test.assert(!p2.alive, "p2 marked dead")
+  test.assert_eq_i64(p2.master_fd.to_i64, -1, "p2 master_fd closed")
+  test.assert_eq_i64(p2.child_pid.to_i64, -1, "p2 child reaped cleanly (no zombie)")
+end
+
+def test_workspace_splits_layout_focus_and_zoom() -> Void
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+  ws = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+
+  # Build a 3-pane tab with synthetic dead/alive Pty handles (no extra fork needed for pure layout/focus)
+  t0 = wsmod.Tab.new()
+  p0 = wsmod.Pane.new(1, 80, 24, 300, 300, 100, ptymod.Pty.new())
+  p1 = wsmod.Pane.new(2, 80, 24, 300, 300, 100, ptymod.Pty.new())
+  p2 = wsmod.Pane.new(3, 80, 24, 300, 300, 100, ptymod.Pty.new())
+  t0.panes.push(p0)
+  t0.panes.push(p1)
+  t0.panes.push(p2)
+  t0.split_mode = wsmod.split_horizontal
+  t0.active_idx = 1
+  ws.tabs.push(t0)
+
+  # Odd area width (1005) with 3 panes & 2px gap: avail = 1001 => widths 334, 334, 333 (zero gap, <=1px diff)
+  wsmod.ws_layout(ws, 9, 18, 0, 0, 1005, 600, 8, 8, 120)
+  test.assert_eq_i64(p0.rect_w.to_i64, 334, "pane 0 balanced width")
+  test.assert_eq_i64(p1.rect_w.to_i64, 334, "pane 1 balanced width")
+  test.assert_eq_i64(p2.rect_w.to_i64, 333, "pane 2 balanced width")
+  test.assert_eq_i64((p2.rect_x + p2.rect_w).to_i64, 1005, "exact right edge coverage")
+
+  # Tiny / zero / negative areas never produce zero or negative pane sizes
+  wsmod.ws_layout(ws, 9, 18, 0, 0, 2, -10, 8, 8, 120)
+  test.assert(p0.rect_w >= 1 and p1.rect_w >= 1 and p2.rect_w >= 1, "positive widths on tiny area")
+  test.assert(p0.rect_h >= 1 and p1.rect_h >= 1 and p2.rect_h >= 1, "positive heights on negative area")
+
+  # Reaping earlier pane 0 while pane 1 is active shifts active_idx from 1 -> 0 (keeps focus on p1!)
+  p0.pty.alive = false
+  p1.pty.alive = true
+  p1.pty.child_pid = t_getpid() # waitpid(self) -> -1, kill(self, 0) == 0 -> stays alive
+  p2.pty.alive = true
+  p2.pty.child_pid = t_getpid()
+  test.assert(wsmod.ws_reap_dead(ws), "reaped dead pane 0")
+  test.assert_eq_i64(t0.panes.len.to_i64, 2, "2 panes left")
+  test.assert_eq_i64(t0.active_idx.to_i64, 0, "focus stayed on pane 1 (now index 0)")
+  test.assert_eq_i64(t0.panes[t0.active_idx.to_usize].id.to_i64, 2, "active pane is still id=2")
+
+  # Reaping zoomed active pane clears zoomed flag
+  t0.zoomed = true
+  p1.pty.alive = false
+  test.assert(wsmod.ws_reap_dead(ws), "reaped zoomed active pane")
+  test.assert(!t0.zoomed, "zoomed reset when active pane dies")
+  test.assert_eq_i64(t0.panes.len.to_i64, 1, "1 pane remaining")
+
+  # Reaping dead tab 0 while tab 1 is active keeps focus on tab 1
+  t1 = wsmod.Tab.new()
+  p3 = wsmod.Pane.new(4, 80, 24, 300, 300, 100, ptymod.Pty.new())
+  p3.pty.alive = true
+  p3.pty.child_pid = t_getpid()
+  t1.panes.push(p3)
+  ws.tabs.push(t1)
+  ws.active_tab = 1
+  p2.pty.alive = false # kills tab 0
+  test.assert(wsmod.ws_reap_dead(ws), "reaped dead tab 0")
+  test.assert_eq_i64(ws.tabs.len.to_i64, 1, "1 tab remaining")
+  test.assert_eq_i64(ws.active_tab.to_i64, 0, "active_tab shifted cleanly to remaining tab")
+  test.assert_eq_i64(ws.tabs[0].panes[0].id.to_i64, 4, "remaining tab holds pane id=4")
+end
+
+def test_config_quoting_comments_colors_opacity_and_reload() -> Void
+  c = cfgmod.Config.new()
+  raw = "theme = \"dracula\" # fav theme\n"
+  raw = raw + "font-family = \"JetBrainsMono #1\" # comment after quotes\n"
+  raw = raw + "font-size = \"19\" # size comment\n"
+  raw = raw + "cursor-style = 'underline' # style\n"
+  raw = raw + "cursor-style-blink = \"false\"\n"
+  raw = raw + "background = #112233 # dark bg\n"
+  raw = raw + "foreground = #abc # 3-digit shorthand\n"
+  raw = raw + "palette = 4 = #445566 # blue override\n"
+  raw = raw + "background-opacity = 85.5% # decimal percent\n"
+  raw = raw + "widgets = gpu_temp, ram # only gpu temp and ram\n"
+  raw = raw + "shell = \"/bin/sh\"\n"
+  cfgmod.apply_config_text(c, raw)
+
+  test.assert_eq_str(c.theme_name, "dracula", "quoted theme unquoted and comment stripped")
+  test.assert_eq_str(c.font_family, "JetBrainsMono #1", "quoted font preserves inner # and strips comment")
+  test.assert_eq_i64(c.font_size.to_i64, 19, "quoted font-size parsed")
+  test.assert_eq_i64(c.cursor_style.to_i64, cfgmod.cursor_underline.to_i64, "single-quoted cursor-style")
+  test.assert(!c.cursor_blink, "quoted bool parsed")
+  test.assert_eq_i64(c.bg.to_i64, 0x112233, "hex bg with inline comment")
+  test.assert_eq_i64(c.fg.to_i64, 0xAABBCC, "3-digit hex fg expanded")
+  test.assert_eq_i64(c.palette[4].to_i64, 0x445566, "palette with spaces and inline comment")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 86, "85.5% rounded to 86%")
+  test.assert(!c.widget_cpu, "widgets=gpu_temp,ram disables cpu")
+  test.assert(c.widget_ram, "widgets enables ram")
+  test.assert(!c.widget_cpu_temp, "widgets=gpu_temp does NOT falsely enable cpu_temp")
+  test.assert(c.widget_gpu_temp, "widgets=gpu_temp enables gpu_temp")
+  test.assert_eq_str(c.shell, "/bin/sh", "quoted shell unquoted")
+
+  # Reload via load_config starts from fresh defaults without leaking removed overrides
+  tmp_cfg = "#{fs.temp_dir()}/shade_cfg_reload_test_#{t_getpid()}.conf"
+  _ = fs.write_file(tmp_cfg, "font-size = 22\nbackground = #010203\n")
+  c1 = cfgmod.load_config(tmp_cfg)
+  test.assert_eq_i64(c1.font_size.to_i64, 22, "initial load applied font-size")
+  test.assert_eq_i64(c1.bg.to_i64, 0x010203, "initial load applied bg")
+  _ = fs.write_file(tmp_cfg, "theme = nord\n")
+  c2 = cfgmod.load_config(tmp_cfg)
+  test.assert_eq_i64(c2.font_size.to_i64, 15, "reload reset font-size to default 15")
+  test.assert_eq_i64(c2.bg.to_i64, 0x2E3440, "reload applied nord bg without stale override")
+  _ = fs.remove(tmp_cfg)
+end
+
+def test_shell_prompt_safety_and_hook_preservation() -> Void
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+
+  rc_path = shp.write_bash_init(os_id, cfg)
+  zdir = shp.write_zsh_zdotdir(os_id, cfg)
+  test.assert(fs.exists(rc_path), "bash rcfile written")
+  test.assert(fs.exists("#{zdir}/.zshrc"), "zsh .zshrc written")
+  test.assert(fs.exists("#{zdir}/.zshenv"), "zsh .zshenv written")
+
+  # Verify zshrc fixes: restores ZDOTDIR, emits OSC 133;D, wraps %{...%}, no broken &&||&& precedence
+  zshrc_opt = fs.read_file("#{zdir}/.zshrc")
+  test.assert(zshrc_opt != nil, "zshrc readable")
+  zshrc: String = zshrc_opt ?? ""
+  test.assert(str.contains(zshrc, "SHADE_ORIG_ZDOTDIR"), "zshrc restores original ZDOTDIR")
+  test.assert(str.contains(zshrc, "]133;D;%d"), "zshrc emits OSC 133;D")
+  test.assert(str.contains(zshrc, "%{${__sp_e}["), "zshrc wraps escapes in %{...%}")
+  test.assert(!str.contains(zshrc, "|| (( SHADE_CPU"), "zshrc fixed &&/|| precedence bug")
+  test.assert(str.contains(zshrc, "precmd_functions+=(__shade_precmd)"), "zshrc appends precmd cleanly")
+
+  # Verify bash rcfile syntax with real `bash -n`
+  chk = proc.run_argv("bash", ["-n", rc_path])
+  match chk
+  when .ok(code)
+    test.assert_eq_i64(code.to_i64, 0, "bash -n passes on generated rcfile")
+  when .err(_)
+    test.assert(false, "failed to invoke bash -n")
+  end
+
+  # Verify command injection immunity, PROMPT_COMMAND string+array preservation,
+  # worktree git branch detection, and balanced \[...\] wrappers in real bash
+  base = "#{fs.temp_dir()}/shade_prompt_test_#{t_getpid()}"
+  _ = fs.remove_all(base)
+  marker = "#{base}/pwn_marker"
+  evil_dir = "#{base}/dir_$(touch #{marker})"
+  _ = fs.mkdir_all(evil_dir)
+  wt_meta = "#{base}/wt_meta"
+  _ = fs.mkdir_all(wt_meta)
+  _ = fs.write_file("#{wt_meta}/HEAD", "ref: refs/heads/wt-bash\n")
+  _ = fs.write_file("#{evil_dir}/.git", "gitdir: #{wt_meta}\n")
+  fake_home = "#{base}/home"
+  _ = fs.mkdir_all(fake_home)
+  _ = fs.write_file("#{fake_home}/.bashrc", "USER_HOOK_RAN=0\nPROMPT_COMMAND='USER_HOOK_RAN=$((USER_HOOK_RAN+1))'\n")
+
+  script = "HOME='#{fake_home}'; cd '#{evil_dir}'; source '#{rc_path}'; "
+  script = script + "shopt -s promptvars; __shade_prompt >/dev/null; p_on=\"${PS1@P}\"; raw_ps1=\"$PS1\"; "
+  script = script + "shopt -u promptvars; __shade_prompt >/dev/null; p_off=\"${PS1@P}\"; "
+  script = script + "o_cnt=$(printf '%s' \"$raw_ps1\" | grep -o '\\\\\\[' | wc -l); "
+  script = script + "c_cnt=$(printf '%s' \"$raw_ps1\" | grep -o '\\\\\\]' | wc -l); "
+  script = script + "bal=BAD; (( o_cnt > 0 && o_cnt == c_cnt )) && bal=OK; "
+  script = script + "printf 'HOOK=%d|BR=%s|BAL=%s|ON=%s|OFF=%s' \"$USER_HOOK_RAN\" \"$__sp_br\" \"$bal\" \"$p_on\" \"$p_off\""
+  run_res = proc.capture("bash", ["--norc", "--noprofile", "-c", script])
+  match run_res
+  when .ok(res)
+    test.assert_eq_i64(res.status.to_i64, 0, "bash prompt execution succeeded")
+    test.assert(!fs.exists(marker), "malicious $(...) dir name did NOT execute")
+    test.assert(str.contains(res.stdout, "HOOK=2|"), "user string PROMPT_COMMAND hook preserved")
+    test.assert(str.contains(res.stdout, "BR=wt-bash|"), "bash __shade_git_branch detected worktree .git file")
+    test.assert(str.contains(res.stdout, "BAL=OK|"), "bash PS1 has balanced non-zero \\[...\\] wrappers")
+  when .err(_)
+    test.assert(false, "failed to run bash prompt safety test")
+  end
+
+  # Verify Bash 5.1+ array PROMPT_COMMAND preservation
+  _ = fs.write_file("#{fake_home}/.bashrc", "ARR_A=0; ARR_B=0\nPROMPT_COMMAND=('ARR_A=$((ARR_A+1))' 'ARR_B=$((ARR_B+1))')\n")
+  arr_script = "HOME='#{fake_home}'; cd '#{fake_home}'; source '#{rc_path}'; __shade_prompt >/dev/null; printf 'A=%d|B=%d' \"$ARR_A\" \"$ARR_B\""
+  arr_res = proc.capture("bash", ["--norc", "--noprofile", "-c", arr_script])
+  match arr_res
+  when .ok(res)
+    test.assert_eq_i64(res.status.to_i64, 0, "bash array PROMPT_COMMAND run succeeded")
+    test.assert(str.contains(res.stdout, "A=1|B=1"), "user array PROMPT_COMMAND hooks preserved")
+  when .err(_)
+    test.assert(false, "failed to run bash array PROMPT_COMMAND test")
+  end
+  _ = fs.remove_all(base)
+end
+
+def test_sysprobe_deleted_cwd_deep_git_worktree_osc7_and_fg_cwd() -> Void
+  base = "#{fs.temp_dir()}/shade_sysprobe_test_#{t_getpid()}"
+  _ = fs.remove_all(base)
+  _ = fs.mkdir_all(base)
+
+  # Deleted cwd suffix stripped ONLY when literal path does not exist on disk
+  real_del_dir = "#{base}/real (deleted)"
+  _ = fs.mkdir_all(real_del_dir)
+  test.assert_eq_str(sp.normalize_proc_cwd(real_del_dir), real_del_dir, "real dir ending with (deleted) preserved")
+  fake_del_dir = "#{base}/gone (deleted)"
+  test.assert_eq_str(sp.normalize_proc_cwd(fake_del_dir), "#{base}/gone", "synthetic (deleted) suffix stripped")
+
+  # Deep monorepo (> 15 levels) git branch detection
+  repo = "#{base}/mono"
+  _ = fs.mkdir_all("#{repo}/.git")
+  _ = fs.write_file("#{repo}/.git/HEAD", "ref: refs/heads/deep-branch\n")
+  deep = "#{repo}/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16"
+  _ = fs.mkdir_all(deep)
+  test.assert_eq_str(sp.probe_git_branch(deep), "deep-branch", "deep monorepo >12 levels detects branch")
+
+  # Git worktree / submodule (.git file with absolute and relative gitdir:)
+  wt_meta = "#{base}/wt_meta"
+  _ = fs.mkdir_all(wt_meta)
+  _ = fs.write_file("#{wt_meta}/HEAD", "ref: refs/heads/worktree-feat\n")
+  wt_dir = "#{base}/wt_checkout/sub"
+  _ = fs.mkdir_all(wt_dir)
+  _ = fs.write_file("#{base}/wt_checkout/.git", "gitdir: #{wt_meta}\n")
+  test.assert_eq_str(sp.probe_git_branch(wt_dir), "worktree-feat", "absolute .git file worktree branch")
+
+  sub_dir = "#{base}/sub_checkout/nested"
+  _ = fs.mkdir_all(sub_dir)
+  _ = fs.write_file("#{base}/sub_checkout/.git", "gitdir: ../wt_meta\n")
+  test.assert_eq_str(sp.probe_git_branch(sub_dir), "worktree-feat", "relative .git file submodule branch")
+
+  # shorten_path trailing slashes in HOME and input path
+  test.assert_eq_str(sp.shorten_path("/opt/acct/", "/opt/acct/"), "~", "trailing slashes match home")
+  test.assert_eq_str(sp.shorten_path("/opt/acct/proj/", "/opt/acct/"), "~/proj", "trailing slash HOME + dir")
+  test.assert_eq_str(sp.shorten_path("/a/b/c/d/e/f/g/very_long_directory_name/", "/opt/acct"), "/.../g/very_long_directory_name", "trailing slash long path")
+
+  # parse_osc7_path case-insensitive scheme, empty host, and %00 NUL rejection
+  test.assert_eq_str(sp.parse_osc7_path("FILE://host/tmp/my%20dir"), "/tmp/my dir", "uppercase FILE:// scheme")
+  test.assert_eq_str(sp.parse_osc7_path("File://host/tmp/a%25b"), "/tmp/a%b", "mixed-case File:// and %25")
+  test.assert_eq_str(sp.parse_osc7_path("file:///tmp/empty-host"), "/tmp/empty-host", "empty hostname file:///path")
+  test.assert_eq_str(sp.parse_osc7_path("file://host/tmp/bad%00path"), "", "OSC 7 rejects %00 NUL byte")
+
+  # Live fg_pid cwd override when foreground process diverges from shell cwd
+  # Spawn a child sleeping in `wt_meta` while our process (acting as shell_pid) is elsewhere
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+  fg_pty = ptymod.pty_spawn("/bin/sh", "sleep 2", wt_meta, 40, 10, 320, 160, os_id, cfg)
+  time.sleep_ms(60)
+  probe = sp.PaneProbe.new()
+  sp.refresh_pane_probe(probe, "/tmp/stale-osc7", fg_pty.child_pid, t_getpid(), "/opt/acct")
+  test.assert_eq_str(probe.cwd_full, wt_meta, "diverged live fg_pid cwd overrides stale osc7_cwd")
+  ptymod.pty_close(fg_pty)
+
+  _ = fs.remove_all(base)
+end
+
+def count_open_fds() -> I64
+  res = fs.list_names("/proc/self/fd")
+  match res
+  when .ok(names)
+    return names.len.to_i64
+  when .err(_)
+    return -1
+  end
+  -1
+end
+
+def test_telemetry_bounds_negative_temps_first_sample_and_fd_hygiene() -> Void
+  # Negative temperatures and bogus out-of-range values return -1; 1000 millideg == 1C
+  test.assert_eq_i64(telmod.parse_millideg_c("-5000\n").to_i64, -1, "negative temp returns -1")
+  test.assert_eq_i64(telmod.parse_millideg_c("-273000\n").to_i64, -1, "disconnected sensor returns -1")
+  test.assert_eq_i64(telmod.parse_millideg_c("1000\n").to_i64, 1, "1000 millideg => 1C")
+  test.assert_eq_i64(telmod.parse_millideg_c("45600\n").to_i64, 46, "45600 millideg rounds to 46C")
+  test.assert_eq_i64(telmod.parse_millideg_c("99999999\n").to_i64, -1, "bogus high reading rejected")
+
+  # Meminfo division-by-zero guard and explicit MemAvailable: 0
+  um: U64 = 0
+  tm: U64 = 0
+  rp: I32 = 0
+  test.assert(!telmod.parse_meminfo_text("MemTotal: 0 kB\n", &um, &tm, &rp), "zero MemTotal rejected cleanly")
+  test.assert(telmod.parse_meminfo_text("MemTotal: 102400 kB\nMemFree: 51200 kB\nMemAvailable: 0 kB\n", &um, &tm, &rp), "explicit zero MemAvailable parsed")
+  test.assert_eq_i64(rp.to_i64, 100, "explicit zero MemAvailable yields 100% used")
+
+  # First telemetry_refresh has no div-by-zero and repeated refreshes leak zero FDs
+  tel = telmod.Telemetry.new()
+  telmod.telemetry_refresh(tel)
+  test.assert(tel.has_prev_cpu, "first sample initialized prev cpu")
+  fds_before = count_open_fds()
+  i: I32 = 0
+  while i < 40
+    telmod.telemetry_refresh(tel)
+    telmod.telemetry_write_env(tel)
+    i += 1
+  end
+  fds_after = count_open_fds()
+  if fds_before > 0 and fds_after > 0
+    test.assert_eq_i64(fds_after, fds_before, "repeated telemetry refreshes leak zero FDs")
+  end
+  env_p = telmod.telemetry_env_path()
+  test.assert(fs.exists(env_p), "telemetry env file exists")
+  test.assert(!fs.exists("#{env_p}.tmp"), "atomic rename left no stale .tmp file")
+end
+
+def test_pty_nonblock_osc52_theme_sync_and_selection_edges() -> Void
+  # 1. pty_write_nonblock returns immediately (0) when PTY buffer is full instead of blocking 250ms
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+  cfgmod.apply_theme_preset(cfg, "gruvbox-dark")
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  p = ptymod.pty_spawn("/bin/sh", "stty -echo; sleep 2", "", 80, 24, 640, 480, os_id, cfg)
+  test.assert(p.alive and p.master_fd >= 0, "spawned sleeper PTY")
+  time.sleep_ms(30)
+  chunk = StaticArray[U8, 4096].zero()
+  ci: Usize = 0
+  while ci < 4096
+    chunk[ci] = 65
+    ci += 1
+  end
+  hit_eagain = false
+  t0 = time.now_ms()
+  iters: I32 = 0
+  while iters < 256
+    nw = ptymod.pty_write_nonblock(p, &chunk[0], 4096)
+    if nw == 0
+      hit_eagain = true
+      break
+    elsif nw < 0
+      break
+    end
+    iters += 1
+  end
+  dt = time.now_ms() - t0
+  test.assert(hit_eagain, "pty_write_nonblock hit EAGAIN cleanly once PTY kernel buffer filled")
+  test.assert(dt < 120, "pty_write_nonblock did not stall event loop on full PTY buffer")
+  ptymod.pty_close(p)
+
+  # 2. Workspace spawns panes with theme fg/bg synced for OSC 10/11 queries & updates on reload
+  ws = wsmod.Workspace.new("/bin/sh", "sleep 2", 100, os_id, cfg)
+  wsmod.ws_new_tab(ws, "", 40, 10, 400, 200, true)
+  ap_opt = wsmod.ws_active_pane(ws)
+  test.assert(ap_opt != nil, "active pane spawned")
+  if ap_opt != nil
+    ap: wsmod.Pane = ap_opt
+    test.assert_eq_i64(ap.term.default_fg_rgb.to_i64, cfg.fg.to_i64, "spawn synced OSC 10 fg to theme")
+    test.assert_eq_i64(ap.term.default_bg_rgb.to_i64, cfg.bg.to_i64, "spawn synced OSC 11 bg to theme")
+    feed_esc(ap.term, "]11;?")
+    feed_bel(ap.term)
+    rep11 = termmod.term_take_reply(ap.term)
+    test.assert(str.contains(rep11, "rgb:2828/2828/2828"), "OSC 11 reports Gruvbox bg 0x282828")
+
+    cfgmod.apply_theme_preset(cfg, "dracula")
+    wsmod.ws_sync_term_colors(ws)
+    feed_esc(ap.term, "]11;?")
+    feed_bel(ap.term)
+    rep11_d = termmod.term_take_reply(ap.term)
+    test.assert(str.contains(rep11_d, "rgb:2828/2a2a/3636"), "ws_sync_term_colors updated OSC 11 to Dracula bg")
+  end
+  wsmod.ws_close_all(ws)
+
+  # 3. OSC 52 base64 decoding (valid UTF-8, clear, malformed rejection, pending cleared)
+  t52 = termmod.Terminal.new(20, 4, 20)
+  feed_esc(t52, "]52;c;aGVsbG8=")
+  feed_bel(t52)
+  test.assert(t52.osc52_pending, "OSC 52 pending set")
+  c1 = termmod.term_take_osc52_clipboard(t52)
+  test.assert(c1 != nil and c1 == "hello", "OSC 52 decoded 'hello'")
+  test.assert(!t52.osc52_pending, "OSC 52 pending cleared after take")
+  test.assert(termmod.term_take_osc52_clipboard(t52) == nil, "second take returns nil")
+
+  feed_esc(t52, "]52;c;5Lit") # UTF-8 '中' (E4 B8 AD -> "5Lit")
+  feed_bel(t52)
+  c_utf = termmod.term_take_osc52_clipboard(t52)
+  exp_zh = Array[U8].new()
+  termmod.encode_cp_utf8(exp_zh, 0x4E2D)
+  test.assert(c_utf != nil and c_utf == exp_zh.as_slice.to_string, "OSC 52 decoded UTF-8 CJK")
+
+  feed_esc(t52, "]52;c;") # empty payload clears clipboard
+  feed_bel(t52)
+  c_clr = termmod.term_take_osc52_clipboard(t52)
+  test.assert(c_clr != nil and c_clr == "", "OSC 52 empty payload returns empty string")
+
+  feed_esc(t52, "]52;c;not!valid!b64")
+  feed_bel(t52)
+  test.assert(termmod.term_take_osc52_clipboard(t52) == nil, "malformed OSC 52 base64 rejected")
+  test.assert(!t52.osc52_pending, "malformed OSC 52 still clears pending flag")
+
+  # 4. Wide-char atomic selection snapping (both lead-only and continuation-only selections)
+  tw = termmod.Terminal.new(10, 2, 10)
+  feed_utf8_cp(tw, 0x4E2D) # '中' at cols 0..1
+  termmod.term_feed_str(tw, "Z") # 'Z' at col 2
+  tw.sel_start_x = 0
+  tw.sel_start_y = 0
+  tw.sel_end_x = 0
+  tw.sel_end_y = 0
+  tw.sel_active = true
+  test.assert(termmod.term_is_selected(tw, 0, 0), "lead cell selected")
+  test.assert(termmod.term_is_selected(tw, 1, 0), "continuation cell snaps selected with lead")
+  test.assert(!termmod.term_is_selected(tw, 2, 0), "adjacent Z not selected")
+
+  tw.sel_start_x = 1
+  tw.sel_end_x = 2
+  test.assert(termmod.term_is_selected(tw, 0, 0), "lead cell snaps selected when selection starts on continuation")
+  exp_zh_z = Array[U8].new()
+  termmod.encode_cp_utf8(exp_zh_z, 0x4E2D)
+  exp_zh_z.push(90)
+  test.assert_eq_str(termmod.term_selected_text(tw), exp_zh_z.as_slice.to_string, "selection starting on continuation includes wide char")
+
+  # 5. CSI 3 J (ED 3) clears scrolled-up selection that pointed into deleted scrollback
+  ts = termmod.Terminal.new(10, 3, 20)
+  termmod.term_feed_str(ts, "SB1\r\nSB2\r\nLIVE0\r\nLIVE1\r\nLIVE2")
+  termmod.term_scroll_view(ts, 2)
+  test.assert_eq_i64(ts.view_offset.to_i64, 2, "scrolled up by 2")
+  # Viewport row 0 is SB1 (scrollback); viewport row 2 is LIVE0 (live grid row 0)
+  ts.sel_start_x = 0
+  ts.sel_start_y = 0
+  ts.sel_end_x = 2
+  ts.sel_end_y = 0
+  ts.sel_active = true
+  feed_esc(ts, "[3J")
+  test.assert(!ts.sel_active, "ED 3 invalidated selection that resided in erased scrollback")
+
+  # Selection on LIVE0 while scrolled up shifts cleanly to row 0 when ED 3 resets view_offset
+  termmod.term_feed_str(ts, "\r\nNEW1\r\nNEW2")
+  termmod.term_scroll_view(ts, 2)
+  ts.sel_start_x = 0
+  ts.sel_start_y = 2
+  ts.sel_end_x = 4
+  ts.sel_end_y = 2
+  ts.sel_active = true
+  feed_esc(ts, "[3J")
+  test.assert(ts.sel_active and ts.sel_start_y == 0 and ts.sel_end_y == 0, "ED 3 shifted live-grid selection by -old_view_offset")
+end

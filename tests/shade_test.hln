@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit and integration tests for shade: VT100/ANSI/truecolor/UTF-8/OSC 7/133,
+# scrollback bounds, wheel accumulation, alt-screen/mouse forwarding, HiDPI
+# physical-vs-logical scaling, Ghostty config parsing, OS/CWD/git probe, telemetry.
+
+import "std/test" as test
+import "config" as cfgmod
+import "font" as fnt
+import "pty" as ptymod
+import "render" as rnd
+import "scale" as scl
+import "sysprobe" as sp
+import "telemetry" as telmod
+import "term" as termmod
+
+def feed_esc(t: termmod.Terminal, s: String) -> Void
+  b: U8 = 27
+  termmod.term_feed(t, &b, 1)
+  termmod.term_feed_str(t, s)
+end
+
+def feed_bel(t: termmod.Terminal) -> Void
+  b: U8 = 7
+  termmod.term_feed(t, &b, 1)
+end
+
+def test_vt_sgr_truecolor_and_utf8() -> Void
+  t = termmod.Terminal.new(40, 10, 100)
+  # 24-bit truecolor + bold + Nerd Font Arch icon (U+F303 = EF 8C 83) + ASCII
+  feed_esc(t, "[1;38;2;23;147;209mHello")
+  feed_esc(t, "[0m ")
+  arch_utf8 = StaticArray[U8, 3].zero()
+  arch_utf8[0] = 0xEF
+  arch_utf8[1] = 0x8C
+  arch_utf8[2] = 0x83
+  termmod.term_feed(t, &arch_utf8[0], 3)
+  row0 = termmod.term_visible_row(t, 0)
+  test.assert_eq_i64(row0[0].cp.to_i64, 72, "char H")
+  test.assert_eq_i64(row0[0].fg.to_i64, 0x1793D1, "truecolor fg")
+  test.assert((row0[0].flags & termmod.attr_bold) != 0, "bold flag set")
+  test.assert_eq_i64(row0[5].fg.to_i64, termmod.color_default.to_i64, "reset fg")
+  test.assert_eq_i64(row0[6].cp.to_i64, 0xF303, "Nerd Font Arch glyph decoded")
+end
+
+def test_vt_osc7_title_and_alt_screen() -> Void
+  t = termmod.Terminal.new(40, 6, 50)
+  termmod.term_feed_str(t, "primary")
+  feed_esc(t, "]2;my-title")
+  feed_bel(t)
+  feed_esc(t, "]7;file://host/tmp/my%20dir")
+  feed_bel(t)
+  test.assert_eq_str(t.title, "my-title", "OSC 2 title")
+  test.assert_eq_str(t.osc7_cwd, "/tmp/my dir", "OSC 7 decoded path")
+
+  # Enter alt screen, draw, then exit and verify primary screen preserved
+  feed_esc(t, "[?1049hALT")
+  test.assert(t.in_alt_screen, "in alt screen")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 65, "alt screen A")
+  feed_esc(t, "[?1049l")
+  test.assert(!t.in_alt_screen, "left alt screen")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[0].cp.to_i64, 112, "primary preserved")
+end
+
+def test_scrollback_and_selection() -> Void
+  t = termmod.Terminal.new(20, 3, 20)
+  termmod.term_feed_str(t, "line1\r\nline2\r\nline3\r\nline4\r\nline5")
+  test.assert(t.scrollback.len >= 2, "scrollback captured")
+  termmod.term_scroll_view(t, 2)
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[4].cp.to_i64, 49, "scrolled to line1")
+  t.sel_start_x = 0
+  t.sel_start_y = 0
+  t.sel_end_x = 4
+  t.sel_end_y = 0
+  t.sel_active = true
+  test.assert_eq_str(termmod.term_selected_text(t), "line1", "selection extraction")
+end
+
+def test_scrollback_bounds_pinning_and_resize() -> Void
+  t = termmod.Terminal.new(20, 3, 50)
+  termmod.term_feed_str(t, "L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6")
+  # 3 rows visible (L4, L5, L6), 3 lines in scrollback (L1, L2, L3)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 3, "exact scrollback count")
+
+  # Cannot scroll below 0
+  termmod.term_scroll_view(t, -10)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "clamped at bottom 0")
+
+  # Cannot overscroll past scrollback length into blank lines
+  termmod.term_scroll_view(t, 999)
+  test.assert_eq_i64(t.view_offset.to_i64, 3, "clamped to scrollback.len")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[1].cp.to_i64, 49, "top row is L1")
+
+  # Pinning while scrolled up: new live output keeps viewport on L1
+  termmod.term_feed_str(t, "\r\nL7")
+  test.assert_eq_i64(t.scrollback.len.to_i64, 4, "scrollback grew to 4")
+  test.assert_eq_i64(t.view_offset.to_i64, 4, "view_offset pinned to L1")
+  test.assert_eq_i64(termmod.term_visible_row(t, 0)[1].cp.to_i64, 49, "still viewing L1")
+
+  # Selection stays anchored to same text while scrolling
+  t.sel_start_x = 0
+  t.sel_start_y = 1
+  t.sel_end_x = 1
+  t.sel_end_y = 1
+  t.sel_active = true
+  test.assert_eq_str(termmod.term_selected_text(t), "L2", "initial selection L2")
+  termmod.term_scroll_view(t, -2)
+  test.assert_eq_i64(t.view_offset.to_i64, 2, "scrolled down 2 lines")
+  test.assert_eq_str(termmod.term_selected_text(t), "L2", "selection stayed on L2 after scroll")
+
+  # Jump to top / bottom helpers
+  termmod.term_scroll_to_top(t)
+  test.assert_eq_i64(t.view_offset.to_i64, 4, "scroll to top")
+  termmod.term_scroll_to_bottom(t)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "scroll to bottom")
+
+  # Resize shrink pushes top screen line into scrollback and preserves bottom prompt L7
+  termmod.term_resize(t, 20, 2)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 5, "shrink pushed top line to scrollback")
+  test.assert_eq_i64(termmod.term_visible_row(t, 1)[1].cp.to_i64, 55, "bottom row preserved L7")
+
+  # Resize grow pulls line back from scrollback cleanly
+  termmod.term_resize(t, 20, 4)
+  test.assert_eq_i64(t.scrollback.len.to_i64, 3, "grow restored 2 lines from scrollback")
+  test.assert_eq_i64(termmod.term_visible_row(t, 3)[1].cp.to_i64, 55, "L7 shifted to row 3")
+
+  # CSI 2 J preserves visible content to scrollback; CSI 3 J clears scrollback
+  feed_esc(t, "[2J")
+  test.assert(t.scrollback.len >= 7, "CSI 2 J preserved screen lines in scrollback")
+  feed_esc(t, "[3J")
+  test.assert_eq_i64(t.scrollback.len.to_i64, 0, "CSI 3 J cleared scrollback")
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "CSI 3 J reset view_offset")
+end
+
+def test_wheel_delta_accumulation() -> Void
+  # Standard notched wheel: 120 units = 3 lines (unit = 40)
+  unit = scl.scroll_lines_unit_v120(3)
+  test.assert_eq_i64(unit.to_i64, 40, "3 lines/notch => 40 v120/line")
+  acc = scl.scroll_accum_zero()
+
+  # Wheel UP (-120) -> -3 steps -> caller applies -steps (+3 lines into scrollback)
+  s_up = scl.scroll_accum_feed(&acc, -120, unit, false)
+  test.assert_eq_i64(s_up.to_i64, -3, "standard notch up")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "no remainder after full notch")
+
+  # Wheel DOWN (+120) -> +3 steps -> caller applies -steps (-3 lines toward bottom)
+  s_dn = scl.scroll_accum_feed(&acc, 120, unit, false)
+  test.assert_eq_i64(s_dn.to_i64, 3, "standard notch down")
+
+  # High-resolution wheel: 8 micro-steps of -15 accumulate to exact -3 lines
+  tot: I32 = 0
+  i: I32 = 0
+  while i < 8
+    tot += scl.scroll_accum_feed(&acc, -15, unit, false)
+    i += 1
+  end
+  test.assert_eq_i64(tot.to_i64, -3, "8x(-15) hi-res steps = -3 lines")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "hi-res remainder 0 after 120")
+
+  # Direction reversal resets opposite-sign remainder cleanly
+  _ = scl.scroll_accum_feed(&acc, -30, unit, false)
+  test.assert_eq_i64(acc.rem.to_i64, -30, "partial negative remainder")
+  rev = scl.scroll_accum_feed(&acc, 40, unit, false)
+  test.assert_eq_i64(rev.to_i64, 1, "immediate step on direction reversal")
+  test.assert_eq_i64(acc.rem.to_i64, 0, "remainder cleared on reversal")
+
+  # axis_stop resets fractional remainder
+  _ = scl.scroll_accum_feed(&acc, -25, unit, false)
+  _ = scl.scroll_accum_feed(&acc, 0, unit, true)
+  test.assert_eq_i64(acc.rem.to_i64, 0, "axis_stop clears remainder")
+
+  # Continuous Wayland 24.8 fixed-point conversion (15.0px = 3840 fixed = 120 v120)
+  frem: I32 = 0
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -3840).to_i64, -120, "-15.0px => -120 v120")
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -16).to_i64, 0, "sub-unit fixed held in rem")
+  test.assert_eq_i64(scl.scroll_fixed_to_v120(&frem, -16).to_i64, -1, "two -16 fixed => -1 v120")
+
+  # Mouse-reporting notch unit (120): 8x(-15) yields exactly 1 notch (-1)
+  macc = scl.scroll_accum_zero()
+  mtot: I32 = 0
+  mi: I32 = 0
+  while mi < 8
+    mtot += scl.scroll_accum_feed(&macc, -15, scl.wheel_notch_v120, false)
+    mi += 1
+  end
+  test.assert_eq_i64(mtot.to_i64, -1, "8x(-15) => 1 mouse-reporting notch")
+end
+
+def test_alt_screen_and_mouse_scroll_behavior() -> Void
+  t = termmod.Terminal.new(40, 10, 50)
+  termmod.term_feed_str(t, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl")
+  test.assert(t.scrollback.len >= 2, "primary has scrollback")
+  test.assert(t.alt_scroll, "alt_scroll enabled by default")
+
+  # Enter alt screen: scrollback view_offset must stay 0
+  feed_esc(t, "[?1049h")
+  termmod.term_scroll_view(t, 5)
+  test.assert_eq_i64(t.view_offset.to_i64, 0, "alt screen blocks view_offset scrollback")
+
+  # Alt-scroll key sequences respect normal vs application cursor keys
+  up_norm = termmod.term_encode_alt_scroll(t, true)
+  dn_norm = termmod.term_encode_alt_scroll(t, false)
+  test.assert_eq_i64(up_norm.len.to_i64, 3, "CSI up length")
+  test.assert_eq_i64(up_norm[1].to_i64, 91, "CSI '['")
+  test.assert_eq_i64(up_norm[2].to_i64, 65, "CSI 'A'")
+  test.assert_eq_i64(dn_norm[2].to_i64, 66, "CSI 'B'")
+
+  feed_esc(t, "[?1h")
+  up_app = termmod.term_encode_alt_scroll(t, true)
+  test.assert_eq_i64(up_app[1].to_i64, 79, "SS3 'O' in app cursor mode")
+  test.assert_eq_i64(up_app[2].to_i64, 65, "SS3 'A'")
+
+  # DEC private mode ?1007 toggles alt_scroll
+  feed_esc(t, "[?1007l")
+  test.assert(!t.alt_scroll, "?1007l disables alt_scroll")
+  feed_esc(t, "[?1007h")
+  test.assert(t.alt_scroll, "?1007h enables alt_scroll")
+
+  # SGR mouse reporting (?1000h + ?1006h) encodes wheel up/down and release
+  feed_esc(t, "[?1000;1006h")
+  test.assert(t.mouse_reporting, "mouse reporting enabled")
+  test.assert(t.mouse_sgr, "SGR mouse enabled")
+  sgr_up = termmod.term_encode_mouse_event(t, 64, 4, 2, true, false, false, false)
+  test.assert_eq_str(sgr_up.slice(1, sgr_up.len).to_string, "[<64;5;3M", "SGR wheel up")
+  sgr_dn = termmod.term_encode_mouse_event(t, 65, 99, 99, true, false, false, false)
+  test.assert_eq_str(sgr_dn.slice(1, sgr_dn.len).to_string, "[<65;40;10M", "SGR wheel down clamped")
+  sgr_rel = termmod.term_encode_mouse_event(t, 0, 0, 0, false, false, false, false)
+  test.assert_eq_str(sgr_rel.slice(1, sgr_rel.len).to_string, "[<0;1;1m", "SGR left release")
+
+  # X10 fallback encoding when ?1006l
+  feed_esc(t, "[?1006l")
+  x10_up = termmod.term_encode_mouse_event(t, 64, 4, 2, true, false, false, false)
+  test.assert_eq_i64(x10_up.len.to_i64, 6, "X10 sequence length")
+  test.assert_eq_i64(x10_up[3].to_i64, 96, "X10 wheel up button byte")
+  test.assert_eq_i64(x10_up[4].to_i64, 37, "X10 col byte 32+5")
+  test.assert_eq_i64(x10_up[5].to_i64, 35, "X10 row byte 32+3")
+end
+
+def test_hidpi_scaling_and_grid_math() -> Void
+  # 4K 2x (scale_x120 = 240) and 1080p 1x (scale_x120 = 120) and fractional 1.5x (180) / 1.25x (150)
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1920, 240).to_i64, 3840, "4K width at 2x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1080, 240).to_i64, 2160, "4K height at 2x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1920, 120).to_i64, 1920, "1080p width at 1x")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1000, 180).to_i64, 1500, "fractional 1.5x width")
+  test.assert_eq_i64(scl.scale_logical_to_phys_dim(1000, 150).to_i64, 1250, "fractional 1.25x width")
+  test.assert_eq_i64(scl.scale_int_factor(120).to_i64, 1, "int scale 1x")
+  test.assert_eq_i64(scl.scale_int_factor(180).to_i64, 2, "int scale 1.5x -> 2")
+  test.assert_eq_i64(scl.scale_int_factor(240).to_i64, 2, "int scale 2x")
+
+  # Wayland 24.8 fixed-point surface coords -> physical pixels
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25728, 240).to_i64, 201, "100.5 logical @2x => 201px")
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25600, 180).to_i64, 150, "100.0 logical @1.5x => 150px")
+  test.assert_eq_i64(scl.scale_fixed24_8_to_phys(25600, 120).to_i64, 100, "100.0 logical @1x => 100px")
+
+  # Pixel-to-cell hit-testing handles negative margin without truncating to 0
+  test.assert_eq_i64(scl.scale_pixel_to_cell(17, 20, 18).to_i64, -1, "left padding margin => -1")
+  test.assert_eq_i64(scl.scale_pixel_to_cell(20, 20, 18).to_i64, 0, "origin => cell 0")
+  test.assert_eq_i64(scl.scale_pixel_to_cell(115, 20, 18).to_i64, 5, "offset 95 / 18 => cell 5")
+
+  # Mixed-DPI parity: tiled half-screen logical 940x1020 yields identical cols/rows on 1x and 2x
+  ay1: I32 = 0
+  ah1: I32 = 0
+  scl.scale_compute_pane_area(940, 1020, 21, 120, 1, cfgmod.bar_bottom, &ay1, &ah1)
+  c1: I32 = 0
+  r1: I32 = 0
+  scl.scale_compute_grid(940, ah1, scl.scale_px(10, 120), scl.scale_px(8, 120), 9, 21, &c1, &r1)
+
+  ay2: I32 = 0
+  ah2: I32 = 0
+  scl.scale_compute_pane_area(1880, 2040, 42, 240, 1, cfgmod.bar_bottom, &ay2, &ah2)
+  c2: I32 = 0
+  r2: I32 = 0
+  scl.scale_compute_grid(1880, ah2, scl.scale_px(10, 240), scl.scale_px(8, 240), 18, 42, &c2, &r2)
+
+  test.assert_eq_i64(c1.to_i64, c2.to_i64, "identical cols across 1x and 2x monitors")
+  test.assert_eq_i64(r1.to_i64, r2.to_i64, "identical rows across 1x and 2x monitors")
+
+  # Font physical pixel sizing scales cleanly without clamping HiDPI sizes (>36px)
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 15)
+  h15 = fe.cell_h
+  fnt.sf_apply_pixel_size(&fe, 30)
+  test.assert_eq_i64(fe.px_size.to_i64, 30, "30px physical size applied")
+  test.assert_eq_i64(fe.cell_h.to_i64, (h15 * 2).to_i64, "30px cell_h is exact 2x of 15px")
+  fnt.sf_apply_pixel_size(&fe, 48)
+  test.assert_eq_i64(fe.px_size.to_i64, 48, "48px physical size not clamped to 36")
+end
+
+def test_ghostty_config_parser() -> Void
+  c = cfgmod.Config.new()
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 100, "default opaque 100%")
+  test.assert_eq_i64(c.os_logo_mode.to_i64, cfgmod.os_logo_none.to_i64, "default os logo none")
+  test.assert(!cfgmod.cfg_show_logo_bar(c), "bar logo hidden by default")
+  test.assert(!cfgmod.cfg_show_logo_prompt(c), "prompt logo hidden by default")
+
+  cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\nscroll-lines = 5\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\nbackground-opacity = 0.85\nshow-os-logo = bar\npalette = 4=#123456\n")
+  test.assert_eq_i64(c.bg.to_i64, 0x282A36, "dracula bg")
+  test.assert_eq_i64(c.font_size.to_i64, 18, "font size")
+  test.assert_eq_i64(c.scroll_lines.to_i64, 5, "scroll lines")
+  test.assert_eq_i64(c.cursor_style.to_i64, cfgmod.cursor_bar.to_i64, "cursor bar")
+  test.assert(!c.cursor_blink, "blink disabled")
+  test.assert_eq_i64(c.status_bar.to_i64, cfgmod.bar_top.to_i64, "status bar top")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 85, "0.85 opacity => 85%")
+  test.assert_eq_i64(cfgmod.cfg_bg_alpha(c).to_i64, 217, "85% alpha => 217")
+  test.assert(cfgmod.cfg_show_logo_bar(c), "show-os-logo bar enables bar logo")
+  test.assert(!cfgmod.cfg_show_logo_prompt(c), "show-os-logo bar keeps prompt logo hidden")
+  test.assert_eq_i64(c.palette[4].to_i64, 0x123456, "palette override")
+
+  cfgmod.apply_config_text(c, "background-opacity = 70%\nshow-os-logo = prompt\n")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 70, "70% opacity parsed")
+  test.assert(!cfgmod.cfg_show_logo_bar(c), "prompt mode hides bar logo")
+  test.assert(cfgmod.cfg_show_logo_prompt(c), "prompt mode shows prompt logo")
+
+  cfgmod.apply_config_text(c, "opacity = .5\nshow-os-logo = both\n")
+  test.assert_eq_i64(c.bg_opacity_pct.to_i64, 50, ".5 opacity => 50%")
+  test.assert(cfgmod.cfg_show_logo_bar(c) and cfgmod.cfg_show_logo_prompt(c), "both mode enables bar and prompt")
+
+  cfgmod.apply_config_text(c, "show-os-logo = none\n")
+  test.assert(!cfgmod.cfg_show_logo_bar(c) and !cfgmod.cfg_show_logo_prompt(c), "none mode hides both logos")
+end
+
+def test_premul_alpha_and_dirty_row_tracking() -> Void
+  # Premultiplied ARGB8888 packing preserves valid premul invariant (R,G,B <= A)
+  p_opaque = fnt.pack_premul_argb(0x804020, 255)
+  test.assert_eq_i64(p_opaque.to_i64, 0xFF804020, "opaque premul unchanged")
+  p_clear = fnt.pack_premul_argb(0xFFFFFF, 0)
+  test.assert_eq_i64(p_clear.to_i64, 0, "zero alpha => 0")
+  p_half = fnt.pack_premul_argb(0xFF8000, 128)
+  test.assert_eq_i64(((p_half >> 24) & 0xFF).to_i64, 128, "half alpha byte")
+  test.assert_eq_i64(((p_half >> 16) & 0xFF).to_i64, 128, "half premul red")
+  test.assert_eq_i64(((p_half >> 8) & 0xFF).to_i64, 64, "half premul green")
+
+  # Premultiplied SRC_OVER glyph blending over transparent background produces zero dark halo
+  pix = StaticArray[U32, 2].zero()
+  pix[0] = fnt.pack_premul_argb(0x1A1B26, 0)
+  fnt.blend_pixel(&pix[0], 0, 0xFFFFFF, 128)
+  test.assert_eq_i64(((pix[0] >> 24) & 0xFF).to_i64, 128, "glyph over transparent alpha")
+  test.assert_eq_i64(((pix[0] >> 16) & 0xFF).to_i64, 128, "glyph over transparent red == alpha")
+
+  pix[1] = fnt.pack_premul_argb(0x1A1B26, 204)
+  fnt.blend_pixel(&pix[0], 1, 0xFFFFFF, 255)
+  test.assert_eq_i64(pix[1].to_i64, 0xFFFFFFFF, "solid glyph core stays 100% opaque")
+
+  # 2-bit double-buffered dirty row tracking
+  t = termmod.Terminal.new(20, 6, 50)
+  test.assert(termmod.term_has_dirty_for_buf(t, 0), "initial buf 0 dirty")
+  test.assert(termmod.term_has_dirty_for_buf(t, 1), "initial buf 1 dirty")
+  # Simulate full paint of both buffers
+  t.full_dirty_mask = 0
+  ri: Usize = 0
+  while ri < t.row_dirty.len
+    t.row_dirty[ri] = 0
+    ri += 1
+  end
+  test.assert(!termmod.term_has_dirty_for_buf(t, 0), "clean buf 0")
+  test.assert(!termmod.term_has_dirty_for_buf(t, 1), "clean buf 1")
+
+  # Writing to row 0 marks ONLY row 0 dirty for both buffers
+  termmod.term_feed_str(t, "hi")
+  test.assert_eq_i64(t.row_dirty[0].to_i64, 3, "row 0 dirty for both buffers")
+  test.assert_eq_i64(t.row_dirty[1].to_i64, 0, "row 1 stays clean")
+  # Clearing buf 0 leaves buf 1 dirty so double-buffer never goes stale
+  t.row_dirty[0] = t.row_dirty[0] & 2
+  test.assert(!termmod.term_has_dirty_for_buf(t, 0), "buf 0 clean after render")
+  test.assert(termmod.term_has_dirty_for_buf(t, 1), "buf 1 still dirty until rendered")
+
+  # DamageRect union and clamp
+  d = rnd.damage_empty()
+  test.assert(!d.valid, "empty damage invalid")
+  rnd.damage_union(&d, 10, 40, 200, 20)
+  rnd.damage_union(&d, 0, 80, 300, 30)
+  test.assert(d.valid, "union valid")
+  test.assert_eq_i64(d.x.to_i64, 0, "union min x")
+  test.assert_eq_i64(d.y.to_i64, 40, "union min y")
+  test.assert_eq_i64(d.w.to_i64, 300, "union width")
+  test.assert_eq_i64(d.h.to_i64, 70, "union height")
+  rnd.damage_clamp(&d, 250, 100)
+  test.assert_eq_i64(d.w.to_i64, 250, "clamped width")
+  test.assert_eq_i64(d.h.to_i64, 60, "clamped height")
+end
+
+def test_sysprobe_paths_and_os() -> Void
+  os_id = sp.detect_os_identity()
+  test.assert(os_id.label.len > 0, "os label detected")
+  test.assert(os_id.icon_cp != 0, "os icon cp set")
+
+  # Multi-distro and OS status adaptation
+  sol = sp.parse_os_release_identity("linux", "NAME=\"Solus\"\nID=solus\n")
+  test.assert_eq_str(sol.label, "solus", "Solus detected")
+  test.assert_eq_i64(sol.icon_cp.to_i64, sp.icon_solus.to_i64, "Solus icon")
+
+  tw = sp.parse_os_release_identity("linux", "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n")
+  test.assert_eq_str(tw.label, "tumbleweed", "openSUSE Tumbleweed label")
+  test.assert_eq_i64(tw.icon_cp.to_i64, sp.icon_opensuse.to_i64, "openSUSE icon")
+
+  lp = sp.parse_os_release_identity("linux", "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n")
+  test.assert_eq_str(lp.label, "leap", "openSUSE Leap label")
+  test.assert_eq_i64(lp.icon_cp.to_i64, sp.icon_opensuse.to_i64, "openSUSE Leap icon")
+
+  fbsd = sp.parse_os_release_identity("freebsd", "")
+  test.assert_eq_str(fbsd.label, "freebsd", "FreeBSD detected")
+  test.assert_eq_i64(fbsd.icon_cp.to_i64, sp.icon_freebsd.to_i64, "FreeBSD icon")
+
+  vd = sp.parse_os_release_identity("linux", "ID=\"void\"\n")
+  test.assert_eq_str(vd.label, "void", "Void Linux detected")
+  test.assert_eq_i64(vd.icon_cp.to_i64, sp.icon_void.to_i64, "Void icon")
+
+  mj = sp.parse_os_release_identity("linux", "ID=manjaro\nID_LIKE=arch\n")
+  test.assert_eq_str(mj.label, "manjaro", "Manjaro not shadowed by ID_LIKE=arch")
+  test.assert_eq_i64(mj.icon_cp.to_i64, sp.icon_manjaro.to_i64, "Manjaro icon")
+
+  mnt = sp.parse_os_release_identity("linux", "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n")
+  test.assert_eq_str(mnt.label, "mint", "Linux Mint detected")
+  test.assert_eq_i64(mnt.icon_cp.to_i64, sp.icon_mint.to_i64, "Mint icon")
+
+  rk = sp.parse_os_release_identity("linux", "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n")
+  test.assert_eq_str(rk.label, "rocky", "Rocky Linux detected")
+  test.assert_eq_i64(rk.icon_cp.to_i64, sp.icon_rocky.to_i64, "Rocky icon")
+
+  mac = sp.parse_os_release_identity("macos", "")
+  test.assert_eq_str(mac.label, "macos", "macOS detected")
+  test.assert_eq_i64(mac.icon_cp.to_i64, sp.icon_apple.to_i64, "macOS icon")
+
+  custom = sp.parse_os_release_identity("linux", "ID=chimera\n")
+  test.assert_eq_str(custom.label, "chimera", "custom Linux distro preserves ID label")
+  test.assert_eq_i64(custom.icon_cp.to_i64, sp.icon_linux.to_i64, "custom Linux fallback icon")
+
+  test.assert_eq_str(sp.shorten_path("/opt/acct", "/opt/acct"), "~", "home tilde")
+  test.assert_eq_str(sp.shorten_path("/opt/acct/proj", "/opt/acct"), "~/proj", "short home subpath")
+  test.assert_eq_str(sp.parse_osc7_path("file://box/var/log/test%20dir"), "/var/log/test dir", "osc7 uri")
+end
+
+def test_telemetry_parsers() -> Void
+  tot: U64 = 0
+  idl: U64 = 0
+  test.assert(telmod.parse_proc_stat_line("cpu  100 20 30 800 50 0 0 0", &tot, &idl), "parse proc stat")
+  test.assert_eq_i64(tot.to_i64, 1000, "cpu total ticks")
+  test.assert_eq_i64(idl.to_i64, 850, "cpu idle+iowait ticks")
+
+  um: U64 = 0
+  tm: U64 = 0
+  rp: I32 = 0
+  mi = "MemTotal:       65536000 kB\nMemFree:        10000000 kB\nMemAvailable:   49152000 kB\n"
+  test.assert(telmod.parse_meminfo_text(mi, &um, &tm, &rp), "parse meminfo")
+  test.assert_eq_i64(rp.to_i64, 25, "ram pct")
+  test.assert_eq_str(telmod.format_ram_short(1536), "1.5G", "ram short GB")
+  test.assert_eq_str(telmod.format_ram_short(512), "512M", "ram short MB")
+  test.assert_eq_i64(telmod.parse_millideg_c("45250\n").to_i64, 45, "millideg temp")
+  test.assert_eq_i64(telmod.spark_cp_for_pct(100).to_i64, 0x2588, "sparkline full bar")
+end
