@@ -2,7 +2,11 @@
 
 All notable changes to `shade` are documented in this file.
 
-## [0.1.2] - 2026-12-16
+## [0.1.2] - 2026-12-19
+
+### Changed
+- Licensed under `BSD-3-Clause` (`LICENSE` and `h.toml`).
+- Added `HOMEBREW_PREFIX` `dlopen` fallback paths in `src/display.hln` (`d_dlopen_homebrew_lib` for `libX11.so.6`) and `src/font.hln` (`libfreetype.so.6`, alongside `/opt/homebrew/lib/libfreetype.6.dylib`).
 
 ### Fixed
 - **VT Emulator, Wide Characters & Selection (`src/term.hln`, `tests/shade_core_bugs_test.hln`):**
