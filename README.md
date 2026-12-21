@@ -14,15 +14,16 @@ Runs natively on **Wayland** and **X11** on any GPU (NVIDIA, AMD, Intel, or soft
 With [Homebrew](https://brew.sh) (Linux):
 
 ```sh
+brew trust hlangdev/hlang
 brew install hlangdev/hlang/shade
-shade
 ```
 
-With `hlpkg`:
+Launch **Shade** from your Applications menu, or run `shade` in a terminal (`nohup shade >/dev/null 2>&1 &` if you plan to close that terminal).
+
+With `hlpkg` (binary + Linux desktop entry):
 
 ```sh
 hlpkg install buntatoes/shade
-shade
 ```
 
 Or build from source:
