@@ -1,9 +1,15 @@
-# shade
+<div align="center">
+<p>
+  <img src="assets/shade-logo.png" alt="Shade" width="112" />
+</p>
+<h1><strong>shade</strong></h1>
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--3--Clause-green.svg" alt="License: BSD-3-Clause" /></a>
+</p>
+<p><strong>Linux and FreeBSD only for now</strong></p>
+</div>
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-green.svg)](LICENSE)
-**Linux and FreeBSD only for now**
-
-A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), with Ghostty-style config, Nerd Font icons, and a built-in status bar for your OS logo, directory, git branch, and active command.
+A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), with Ghostty-style config, Nerd Font icons, a built-in shell prompt, and a status bar for your directory, git branch, and active command.
 
 Runs natively on **Wayland** and **X11** on any GPU (NVIDIA, AMD, Intel, or software).
 
@@ -19,45 +25,55 @@ brew trust hlangdev/hlang
 brew install hlangdev/hlang/shade
 ```
 
-Launch **Shade** from your Applications menu, or run `shade` in a terminal (`nohup shade >/dev/null 2>&1 &` if you plan to close that terminal).
-
 With `hlpkg` (binary + Linux desktop entry):
 
 ```sh
 hlpkg install buntatoes/shade
 ```
 
-Or build from source:
+Or build from source (requires [`hlc`](https://github.com/hlangdev/h-lang)):
 
 ```sh
 make build
 ./build/shade
 ```
 
+To install the binary, desktop entry, and icon to `~/.local` (override with `PREFIX=/path`):
+
+```sh
+make install
+```
+
+Launch **Shade** from your Applications menu, or run `shade` in a terminal (`nohup shade >/dev/null 2>&1 &` if you plan to close that terminal).
+
 ## Features
 
-- Native Wayland and X11 support on any GPU (`--backend=wayland` or `--backend=x11`)
-- Built-in inline Powerline prompt right at your cursor (`Logo > Directory > Git > CPU% > RAM > CPU°C > GPU°C`) for `bash` and `zsh` with zero external prompt tools required
+- Native Wayland and X11 support on any GPU (`--backend=wayland` or `--backend=x11`), with background opacity (`background-opacity`) and partial dirty-row redraws
+- Built-in minimal floating-icon shell prompt for `bash` and `zsh` (OS icon, directory, git branch, live CPU/RAM/temperature telemetry, and `❯` input line) with zero external prompt tools required
 - Optional right-aligned sparkline HUD or status-bar hardware widgets (`Ctrl+Shift+H` to cycle)
-- Built-in status bar with OS icon (Arch, Omarchy, FreeBSD, Linux, etc.), live folder path, git branch, and active process
-- Auto-detected Nerd Font rendering (`JetBrainsMono NF`, `Maple Mono NF`, etc.) with bold, italic, and symbol fallbacks
-- Ghostty-style config at `~/.config/shade/config` with live reload (`Ctrl+Shift+,`) and Omarchy theme auto-sync
-- Tabs, horizontal/vertical splits, 24-bit truecolor, scrollback, mouse selection, and clipboard
+- Built-in status bar (`bottom`, `top`, or `none`) showing the active directory, git branch, running process, and optional OS icon
+- Fontconfig and Nerd Font auto-detection (`JetBrainsMono NF`, `Maple Mono NF`, generic `monospace`, etc.) with bold, italic, symbol, and wide/combining Unicode support
+- Ghostty-style config at `~/.config/shade/config` with live reload (`Ctrl+Shift+,`), built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `dracula`, `nord`, `h-crimson`), and Omarchy theme auto-sync
+- Automatic WCAG contrast protection for highlighted text (`minimum-contrast`)
+- Tabs, horizontal/vertical splits with pane zoom, 24-bit truecolor, scrollback, mouse reporting and selection, OSC 52 clipboard, and standard terminal CLI flags (`-e`/`-x`/`--`, `--dir`, `-T`/`--title`, `--app-id`)
 
 ## Shortcuts
 
-- `Ctrl+Shift+T` / `Ctrl+Shift+W` — New tab / close pane
+- `Ctrl+Shift+T` / `Ctrl+Shift+W` — New tab / close active pane
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Alt+1`–`9` — Switch tabs
 - `Ctrl+Shift+D` / `Ctrl+Shift+E` — Split right / split down
+- `Ctrl+Shift+Arrow` — Switch focus between split panes
 - `Ctrl+Shift+Z` — Zoom active split
 - `Ctrl+Shift+C` / `Ctrl+Shift+V` — Copy / paste
-- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` — Font size zoom
-- `Ctrl+Shift+H` — Cycle extra hardware HUD (`inline` / `right` / `bar` / `none`)
-- `Ctrl+Shift+,` — Reload config
+- `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End` — Scroll history
+- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` — Font size zoom in / out / reset
+- `Ctrl+Shift+H` — Cycle hardware widgets (`inline` / `right` / `bar` / `none`)
+- `Ctrl+Shift+,` — Reload config and theme
 - `F11` — Fullscreen
 
 ## Config
 
-`~/.config/shade/config`:
+Config is loaded from `$XDG_CONFIG_HOME/shade/config` (default `~/.config/shade/config`), or a custom path via `--config=<path>`:
 
 ```ini
 theme = auto
@@ -65,6 +81,28 @@ font-family = JetBrainsMono Nerd Font
 font-size = 15
 cursor-style = block
 status-bar = bottom
+show-os-logo = prompt
+background-opacity = 1.0
+# minimum-contrast = 4.5
+```
+
+Common options:
+
+- `theme` — `auto` (Omarchy theme sync, falls back to `tokyo-night`), `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `dracula`, `nord`, or `h-crimson`
+- `font-family`, `font-size` (`8`–`40`, decimals allowed), `window-padding-x`, `window-padding-y`
+- `cursor-style` (`block`, `bar`, `underline`), `cursor-style-blink` (`true`/`false`)
+- `status-bar` (`bottom`, `top`, `none`), `show-os-logo` (`prompt`, `bar`, `both`, `none`)
+- `background-opacity` (`0.0`–`1.0` or `0%`–`100%`)
+- `minimum-contrast` (`1`–`21`; defaults to `5.0` on highlighted/colored-background cells; setting a value explicitly applies it to all text, and `1` disables contrast adjustment)
+- `widget-position` (`inline`, `right`, `bar`, `none`), `widgets` (`cpu`, `ram`, `temp`, `gpu`, `no-spark`), `shell-integration` (`true`/`false`)
+- `scrollback-limit`, `scroll-lines`, `shell`
+- Color overrides: `background`, `foreground`, `accent`, `cursor-color`, `cursor-text`, `selection-background`, `selection-foreground`, and `palette = <0-15>=#RRGGBB`
+
+## Testing
+
+```sh
+make test
+make build && ./build/shade --smoke-test
 ```
 
 ## License
