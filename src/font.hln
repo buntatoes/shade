@@ -116,34 +116,70 @@ def sf_read_i64(base: Ptr[U8], off: Usize) -> I64
   p.*
 end
 
-# East Asian Wide, Fullwidth, and standard Emoji blocks rendered across 2 cells.
+# Zero-width combining marks, format controls, and variation selectors (mirrors term_char_width == 0).
+@[nogc]
+def sf_is_zero_width_cp(cp: U32) -> Bool
+  if cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)
+    return true
+  end
+  if cp < 0x0300
+    return false
+  end
+  if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489) or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or (cp >= 0x05C1 and cp <= 0x05C2) or (cp >= 0x05C4 and cp <= 0x05C5) or cp == 0x05C7
+    return true
+  end
+  if (cp >= 0x0610 and cp <= 0x061A) or cp == 0x061C or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DD) or (cp >= 0x06DF and cp <= 0x06E4) or (cp >= 0x06E7 and cp <= 0x06E8) or (cp >= 0x06EA and cp <= 0x06ED)
+    return true
+  end
+  if cp == 0x0711 or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x07A6 and cp <= 0x07B0) or (cp >= 0x07EB and cp <= 0x07F3) or cp == 0x07FD or (cp >= 0x0901 and cp <= 0x0902) or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D or (cp >= 0x0951 and cp <= 0x0957)
+    return true
+  end
+  if cp == 0x0E31 or (cp >= 0x0E34 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E) or (cp >= 0x1160 and cp <= 0x11FF) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+    return true
+  end
+  if (cp >= 0x200B and cp <= 0x200F) or (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2060 and cp <= 0x206F) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0x302A and cp <= 0x302D) or (cp >= 0x3099 and cp <= 0x309A)
+    return true
+  end
+  (cp >= 0xD7B0 and cp <= 0xD7FF) or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F) or cp == 0xFEFF or (cp >= 0xFFF9 and cp <= 0xFFFB) or (cp >= 0xE0100 and cp <= 0xE01EF)
+end
+
+# East Asian Wide, Fullwidth, and standard Emoji blocks rendered across 2 cells (mirrors term_char_width == 2).
 @[nogc]
 def sf_is_wide_cp(cp: U32) -> Bool
-  if cp < 0x1100
+  if cp < 0x1100 or sf_is_zero_width_cp(cp)
+    return false
+  end
+  if (cp >= 0xE000 and cp <= 0xF8FF) or (cp >= 0xF0000 and cp <= 0x10FFFF)
     return false
   end
   if (cp >= 0x1100 and cp <= 0x115F) or cp == 0x2329 or cp == 0x232A
     return true
   end
-  if (cp >= 0x2E80 and cp <= 0x303E) or (cp >= 0x3041 and cp <= 0x33FF)
+  if (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23EC) or cp == 0x23F0 or cp == 0x23F3 or (cp >= 0x25FD and cp <= 0x25FE) or (cp >= 0x2614 and cp <= 0x2615) or (cp >= 0x2648 and cp <= 0x2653) or cp == 0x267F or cp == 0x2693 or cp == 0x26A1 or (cp >= 0x26AA and cp <= 0x26AB) or (cp >= 0x26BD and cp <= 0x26BE) or (cp >= 0x26C4 and cp <= 0x26C5) or cp == 0x26CE or cp == 0x26D4 or cp == 0x26EA or (cp >= 0x26F2 and cp <= 0x26F3) or cp == 0x26F5 or cp == 0x26FA or cp == 0x26FD or cp == 0x2705 or (cp >= 0x270A and cp <= 0x270B) or cp == 0x2728 or cp == 0x274C or cp == 0x274E or (cp >= 0x2753 and cp <= 0x2755) or cp == 0x2757 or (cp >= 0x2795 and cp <= 0x2797) or cp == 0x27B0 or cp == 0x27BF or (cp >= 0x2B1B and cp <= 0x2B1C) or cp == 0x2B50 or cp == 0x2B55
     return true
   end
-  if (cp >= 0x3400 and cp <= 0x4DBF) or (cp >= 0x4E00 and cp <= 0xA4CF)
+  if (cp >= 0x2E80 and cp <= 0xA4CF and cp != 0x303F) or (cp >= 0xA960 and cp <= 0xA97F) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE19) or (cp >= 0xFE30 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6)
     return true
   end
-  if (cp >= 0xA960 and cp <= 0xA97C) or (cp >= 0xAC00 and cp <= 0xD7A3)
+  if (cp >= 0x16FE0 and cp <= 0x16FE4) or (cp >= 0x16FF0 and cp <= 0x16FF1) or (cp >= 0x17000 and cp <= 0x187F7) or (cp >= 0x18800 and cp <= 0x18CD5) or (cp >= 0x18D00 and cp <= 0x18D08) or (cp >= 0x1AFF0 and cp <= 0x1B2FF)
     return true
   end
-  if (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE19)
+  if cp == 0x1F004 or cp == 0x1F0CF or cp == 0x1F18E or (cp >= 0x1F191 and cp <= 0x1F19A) or (cp >= 0x1F1E6 and cp <= 0x1F1FF) or (cp >= 0x1F200 and cp <= 0x1F2FF) or (cp >= 0x1F300 and cp <= 0x1F64F) or (cp >= 0x1F680 and cp <= 0x1F6FF) or (cp >= 0x1F900 and cp <= 0x1F9FF) or (cp >= 0x1FA70 and cp <= 0x1FAFF)
     return true
   end
-  if (cp >= 0xFE30 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60)
+  (cp >= 0x20000 and cp <= 0x2FFFD) or (cp >= 0x30000 and cp <= 0x3FFFD)
+end
+
+# Nerd Font Private Use Area icon ranges (excluding Powerline separators U+E0B0..U+E0D7).
+@[nogc]
+def sf_is_nerd_icon_cp(cp: U32) -> Bool
+  if cp >= 0xE000 and cp <= 0xE0AF
     return true
   end
-  if (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF)
+  if cp >= 0xE0D8 and cp <= 0xF8FF
     return true
   end
-  cp >= 0x20000 and cp <= 0x3FFFD
+  cp >= 0xF0000 and cp <= 0x10FFFF
 end
 
 @[nogc]
@@ -459,10 +495,15 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
   # Prefer user-selected font family if requested (Fontconfig first, then direct paths)
   if str.trim(preferred_family).len > 0
     trimmed_pref = str.trim(preferred_family)
-    if sf_open_fontconfig(fe, trimmed_pref, "Regular", trimmed_pref, &reg)
+    low_pref = str.to_lower(trimmed_pref)
+    req_sub = trimmed_pref
+    if low_pref == "monospace" or low_pref == "sans-serif" or low_pref == "serif" or low_pref == "system-ui"
+      req_sub = ""
+    end
+    if sf_open_fontconfig(fe, trimmed_pref, "Regular", req_sub, &reg)
       sf_copy_label(fe, trimmed_pref.cstr)
-      _ = sf_open_fontconfig(fe, trimmed_pref, "Bold", trimmed_pref, &bold)
-      _ = sf_open_fontconfig(fe, trimmed_pref, "Italic", trimmed_pref, &ital)
+      _ = sf_open_fontconfig(fe, trimmed_pref, "Bold", req_sub, &bold)
+      _ = sf_open_fontconfig(fe, trimmed_pref, "Italic", req_sub, &ital)
     end
   end
 
@@ -643,15 +684,19 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
   fb: Ptr[U8]? = nil
   if !sf_open_fontconfig(fe, "Symbols Nerd Font Mono", "Regular", "symbols", &fb)
     if !sf_open_fontconfig(fe, "Symbols Nerd Font", "Regular", "symbols", &fb)
-      _ = sf_open_candidate_list(fe, [
-        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
-      ], &fb)
+      if !sf_open_fontconfig(fe, "JetBrainsMono Nerd Font Mono", "Regular", "jetbrains", &fb)
+        if !sf_open_fontconfig(fe, "JetBrainsMono Nerd Font", "Regular", "jetbrains", &fb)
+          _ = sf_open_candidate_list(fe, [
+            "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
+          ], &fb)
+        end
+      end
     end
   end
   fe.face_fallback = fb
@@ -1377,6 +1422,83 @@ def draw_fallback_icon_clipped(
       ry += 1
     end
     return true
+  elsif cp == sp.icon_home or cp == 0xF02DC
+    # Crisp pitched-roof house fallback with doorway cutout when font lacks Nerd Font home glyph
+    m = ch / 6
+    if m < 2
+      m = 2
+    end
+    icon_h = ch - m * 2
+    if icon_h < 6
+      icon_h = ch
+      m = 0
+    end
+    icon_w = cw - 2
+    if icon_w < 6
+      icon_w = cw
+    end
+    if icon_w > icon_h + 2
+      icon_w = icon_h + 2
+    end
+    ix0 = x + (cw - icon_w) / 2
+    iy0 = y + (ch - icon_h) / 2
+    roof_h = (icon_h + 1) / 2
+    if roof_h < 3
+      roof_h = 3
+    end
+    body_h = icon_h - roof_h
+    if body_h < 3
+      body_h = 3
+      roof_h = icon_h - body_h
+      if roof_h < 2
+        roof_h = 2
+      end
+    end
+    cx = ix0 + icon_w / 2
+    ry: I32 = 0
+    while ry < roof_h
+      hw = ((ry + 1) * (icon_w / 2)) / roof_h
+      rw = hw * 2 + 1
+      rx = cx - hw
+      if rx < ix0
+        rx = ix0
+      end
+      if rx + rw > ix0 + icon_w
+        rw = ix0 + icon_w - rx
+      end
+      fill_rect_clipped(pixels, buf_w, buf_h, rx, iy0 + ry, rw, 1, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+      ry += 1
+    end
+    inset = icon_w / 7
+    if inset < 1 and icon_w >= 8
+      inset = 1
+    end
+    bx = ix0 + inset
+    bw = icon_w - inset * 2
+    if bw < 4
+      bx = ix0
+      bw = icon_w
+    end
+    by = iy0 + roof_h
+    door_w = bw / 3
+    if door_w < 2
+      door_w = 2
+    end
+    if door_w >= bw - 1
+      fill_rect_clipped(pixels, buf_w, buf_h, bx, by, bw, body_h, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    else
+      side_w = (bw - door_w) / 2
+      right_x = bx + side_w + door_w
+      right_w = (bx + bw) - right_x
+      lintel_h = body_h / 3
+      if lintel_h < 1
+        lintel_h = 1
+      end
+      fill_rect_clipped(pixels, buf_w, buf_h, bx, by, bw, lintel_h, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+      fill_rect_clipped(pixels, buf_w, buf_h, bx, by + lintel_h, side_w, body_h - lintel_h, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+      fill_rect_clipped(pixels, buf_w, buf_h, right_x, by + lintel_h, right_w, body_h - lintel_h, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    end
+    return true
   elsif cp == sp.icon_folder
     t = ch / 10
     if t < 1
@@ -1560,6 +1682,218 @@ def draw_cached_glyph_clipped(
   end
 end
 
+# Blit a Nerd Font PUA icon cleanly inside (x, y, span_w, cell_h) without
+# chopping off negative left bearings or wider 1.5-2 cell glyphs.
+@[nogc]
+def draw_nerd_icon_glyph_clipped(
+  fe: Ptr[TermFont],
+  g: Ptr[GlyphEntry],
+  pool: Ptr[U8],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  span_w: I32,
+  fg_rgb: U32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  if g.width <= 0 or g.rows <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  cx0 = clip_x0
+  cy0 = clip_y0
+  cx1 = clip_x1
+  cy1 = clip_y1
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+  if cx1 > buf_w
+    cx1 = buf_w
+  end
+  if cy1 > buf_h
+    cy1 = buf_h
+  end
+  if cx0 >= cx1 or cy0 >= cy1
+    return
+  end
+
+  box_w = span_w
+  if box_w < 1
+    box_w = fe.cell_w
+  end
+  if box_w < 1
+    box_w = 8
+  end
+  box_h = fe.cell_h
+  if box_h < 1
+    box_h = 16
+  end
+
+  # Reserve 1px right breathing room when a wide icon occupies a 2-cell span so it does not collide with the next letter.
+  fit_w = box_w
+  if box_w > fe.cell_w + 2 and g.width >= box_w
+    fit_w = box_w - 1
+  end
+
+  if g.width <= fit_w and g.rows <= box_h
+    gx0 = x + g.left
+    if box_w < fe.cell_w * 2
+      # Center icons inside 1-cell spans and pill/widget boxes for clean visual balance.
+      gx0 = x + (fit_w - g.width) / 2
+    else
+      if gx0 < x
+        gx0 = x
+      end
+      if gx0 + g.width > x + fit_w
+        gx0 = x + fit_w - g.width
+      end
+    end
+    # Vertically center Nerd Font icons within the cell so tall glyphs (e.g. home, CPU, git)
+    # neither clip at the top/bottom nor collide with underline cursors.
+    gy0 = y + (box_h - g.rows) / 2
+    if gy0 < y
+      gy0 = y
+    end
+    if gy0 + g.rows > y + box_h
+      gy0 = y + box_h - g.rows
+    end
+    ry: I32 = 0
+    while ry < g.rows
+      py = gy0 + ry
+      if py >= cy0 and py < cy1
+        dst_row = (py * buf_w).to_usize
+        if g.is_color
+          row_off = g.pool_off + (ry * g.width * 4).to_usize
+          rx: I32 = 0
+          while rx < g.width
+            px = gx0 + rx
+            if px >= cx0 and px < cx1
+              so = row_off + (rx * 4).to_usize
+              sb = pool[so].to_u32
+              sg = pool[so + 1].to_u32
+              sr = pool[so + 2].to_u32
+              sa = pool[so + 3].to_u32
+              if sa > 0
+                blend_premul_bgra(pixels, dst_row + px.to_usize, sb, sg, sr, sa)
+              end
+            end
+            rx += 1
+          end
+        else
+          row_off = g.pool_off + (ry * g.width).to_usize
+          rx: I32 = 0
+          while rx < g.width
+            px = gx0 + rx
+            if px >= cx0 and px < cx1
+              a = pool[row_off + rx.to_usize].to_u32
+              if a > 0
+                blend_pixel(pixels, dst_row + px.to_usize, fg_rgb, a)
+              end
+            end
+            rx += 1
+          end
+        end
+      end
+      ry += 1
+    end
+    return
+  end
+
+  # Aspect-preserving bilinear downscale into (fit_w, box_h) so no icon is ever sliced off.
+  dw = fit_w
+  dh = (g.rows.to_i64 * fit_w.to_i64 / g.width.to_i64).to_i32
+  if dh > box_h
+    dh = box_h
+    dw = (g.width.to_i64 * box_h.to_i64 / g.rows.to_i64).to_i32
+  end
+  if dw < 1
+    dw = 1
+  end
+  if dh < 1
+    dh = 1
+  end
+  dx0 = x + (fit_w - dw) / 2
+  dy0 = y + (box_h - dh) / 2
+  sw = g.width
+  sh = g.rows
+  dy: I32 = 0
+  while dy < dh
+    py = dy0 + dy
+    if py >= cy0 and py < cy1
+      sy_fp = (((dy * 2 + 1).to_i64 * sh.to_i64 * 128) / dh.to_i64) - 128
+      if sy_fp < 0
+        sy_fp = 0
+      end
+      sy0 = (sy_fp >> 8).to_i32
+      fy = (sy_fp & 255).to_i32
+      if sy0 >= sh - 1
+        sy0 = sh - 1
+        fy = 0
+      end
+      sy1 = sy0 + 1
+      if sy1 >= sh
+        sy1 = sh - 1
+      end
+      dst_row = (py * buf_w).to_usize
+      dx: I32 = 0
+      while dx < dw
+        px = dx0 + dx
+        if px >= cx0 and px < cx1
+          sx_fp = (((dx * 2 + 1).to_i64 * sw.to_i64 * 128) / dw.to_i64) - 128
+          if sx_fp < 0
+            sx_fp = 0
+          end
+          sx0 = (sx_fp >> 8).to_i32
+          fx = (sx_fp & 255).to_i32
+          if sx0 >= sw - 1
+            sx0 = sw - 1
+            fx = 0
+          end
+          sx1 = sx0 + 1
+          if sx1 >= sw
+            sx1 = sw - 1
+          end
+          if g.is_color
+            so = g.pool_off + ((sy0 * sw + sx0) * 4).to_usize
+            sb = pool[so].to_u32
+            sg = pool[so + 1].to_u32
+            sr = pool[so + 2].to_u32
+            sa = pool[so + 3].to_u32
+            if sa > 0
+              blend_premul_bgra(pixels, dst_row + px.to_usize, sb, sg, sr, sa)
+            end
+          else
+            a00 = pool[g.pool_off + (sy0 * sw + sx0).to_usize].to_i32
+            a10 = pool[g.pool_off + (sy0 * sw + sx1).to_usize].to_i32
+            a01 = pool[g.pool_off + (sy1 * sw + sx0).to_usize].to_i32
+            a11 = pool[g.pool_off + (sy1 * sw + sx1).to_usize].to_i32
+            ifx = 256 - fx
+            ify = 256 - fy
+            top_a = a00 * ifx + a10 * fx
+            bot_a = a01 * ifx + a11 * fx
+            a = ((top_a * ify + bot_a * fy + 32768) >> 16).to_u32
+            if a > 255
+              a = 255
+            end
+            if a > 0
+              blend_pixel(pixels, dst_row + px.to_usize, fg_rgb, a)
+            end
+          end
+        end
+        dx += 1
+      end
+    end
+    dy += 1
+  end
+end
+
 # Draw a single Unicode codepoint clipped to [clip_x0..clip_x1, clip_y0..clip_y1).
 @[nogc]
 def draw_glyph_cell_clipped(
@@ -1620,6 +1954,20 @@ def draw_glyph_cell_clipped(
     return
   end
   pool: Ptr[U8] = ap_opt
+  if sf_is_nerd_icon_cp(cp)
+    draw_nerd_icon_glyph_clipped(fe, g, pool, pixels, buf_w, buf_h, x, y, span_w, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+    return
+  end
+  # Clamp Powerline separator glyphs (U+E0B1, U+E0B3..U+E0D7) vertically inside the cell height
+  # so rounded caps/separators never lose top or bottom pixels to baseline offset.
+  if cp >= 0xE0B0 and cp <= 0xE0D7 and g.rows <= fe.cell_h
+    gy_raw = fe.baseline - g.top
+    if gy_raw < 0 or gy_raw + g.rows > fe.cell_h
+      adj_y = y + (fe.cell_h - g.rows) / 2 - gy_raw
+      draw_cached_glyph_clipped(fe, g, pool, pixels, buf_w, buf_h, x, adj_y, span_w, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
+      return
+    end
+  end
   draw_cached_glyph_clipped(fe, g, pool, pixels, buf_w, buf_h, x, y, span_w, fg_rgb, clip_x0, clip_y0, clip_x1, clip_y1)
 end
 
@@ -1658,10 +2006,12 @@ def utf8_display_cols(s: String) -> I32
   while i < n
     cp: U32 = 32
     step = sf_decode_utf8_step(p, n, i, &cp)
-    if sf_is_wide_cp(cp)
-      cols += 2
-    else
-      cols += 1
+    if !sf_is_zero_width_cp(cp)
+      if sf_is_wide_cp(cp)
+        cols += 2
+      else
+        cols += 1
+      end
     end
     i += step
   end
@@ -1680,7 +2030,9 @@ def utf8_truncate_cols(s: String, max_cols: I32) -> String
     cp: U32 = 32
     step = sf_decode_utf8_step(p, n, i, &cp)
     cw: I32 = 1
-    if sf_is_wide_cp(cp)
+    if sf_is_zero_width_cp(cp)
+      cw = 0
+    elsif sf_is_wide_cp(cp)
       cw = 2
     end
     if cols + cw > max_cols
@@ -1715,6 +2067,9 @@ def draw_utf8_text_clipped(
     cp: U32 = 32
     step = sf_decode_utf8_step(text, len, i, &cp)
     i += step
+    if sf_is_zero_width_cp(cp)
+      next
+    end
     span_w = fe.cell_w
     if sf_is_wide_cp(cp)
       span_w = fe.cell_w * 2

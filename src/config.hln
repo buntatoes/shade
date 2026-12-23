@@ -453,6 +453,50 @@ def parse_bool_cfg(v: String) -> Bool
   low == "true" or low == "1" or low == "yes" or low == "on"
 end
 
+def parse_font_size_px(raw: String) -> I32?
+  s = str.trim(parse_config_value(raw))
+  if s.len == 0
+    return nil
+  end
+  whole: I32 = 0
+  frac: I32 = 0
+  frac_scale: I32 = 1000
+  seen_dot = false
+  has_digit = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch >= 48 and ch <= 57
+      has_digit = true
+      d = (ch - 48).to_i32
+      if !seen_dot
+        if whole < 10000
+          whole = whole * 10 + d
+        end
+      elsif frac_scale > 1
+        frac_scale = frac_scale / 10
+        frac = frac + d * frac_scale
+      end
+    elsif ch == 46 and !seen_dot
+      seen_dot = true
+    else
+      return nil
+    end
+    i += 1
+  end
+  if !has_digit
+    return nil
+  end
+  px = whole
+  if frac >= 500
+    px += 1
+  end
+  if px < 8 or px > 40
+    return nil
+  end
+  px
+end
+
 def parse_opacity_pct(raw: String) -> I32?
   s = str.trim(parse_config_value(raw))
   if s.len == 0
@@ -600,9 +644,9 @@ def apply_config_text(cfg: Config, text: String) -> Void
     elsif k == "font-family"
       cfg.font_family = v
     elsif k == "font-size"
-      n_opt = str.parse_i64(v)
-      if n_opt != nil and n_opt >= 8 and n_opt <= 40
-        cfg.font_size = n_opt.to_i32
+      n_opt = parse_font_size_px(v)
+      if n_opt != nil
+        cfg.font_size = n_opt
       end
     elsif k == "window-padding-x"
       n_opt = str.parse_i64(v)

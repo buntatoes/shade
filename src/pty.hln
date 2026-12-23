@@ -45,6 +45,7 @@ extern "C" def c_unsetenv(name: Ptr[U8]) -> I32 = "unsetenv"
 extern "C" def c_execvp(file: Ptr[U8], argv: Ptr[Ptr[U8]?]) -> I32 = "execvp"
 extern "C" def c__exit(code: I32) -> Void = "_exit"
 extern "C" def c_kill(pid: I32, sig: I32) -> I32 = "kill"
+extern "C" def c_signal(sig: I32, handler: Usize) -> Usize = "signal"
 extern "C" def c_waitpid(pid: I32, status: Ptr[I32], options: I32) -> I32 = "waitpid"
 extern "C" def c_tcgetpgrp(fd: I32) -> I32 = "tcgetpgrp"
 extern "C" def c_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
@@ -58,7 +59,12 @@ const f_setfl: I32 = 4
 const fd_cloexec: I32 = 1
 const wnohang: I32 = 1
 const sighup: I32 = 1
+const sigint: I32 = 2
+const sigquit: I32 = 3
+const sigpipe: I32 = 13
 const sigterm: I32 = 15
+const sigchld_linux: I32 = 17
+const sigchld_freebsd: I32 = 20
 const tcsanow: I32 = 0
 const linux_iutf8: U32 = 0x4000
 const poll_in: I16 = 1
@@ -203,6 +209,17 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
   end
 
   if pid == 0
+    # Restore default signal dispositions (especially SIGPIPE ignored by display layer)
+    _ = c_signal(sighup, 0)
+    _ = c_signal(sigint, 0)
+    _ = c_signal(sigquit, 0)
+    _ = c_signal(sigpipe, 0)
+    _ = c_signal(sigterm, 0)
+    if pty_is_freebsd()
+      _ = c_signal(sigchld_freebsd, 0)
+    else
+      _ = c_signal(sigchld_linux, 0)
+    end
     _ = c_close(mfd)
     _ = c_setsid()
     sfd = c_open(&sbuf[0], o_rdwr)

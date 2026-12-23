@@ -11,6 +11,12 @@ All notable changes to `shade` are documented in this file.
 
 ### Fixed
 - Set X11 `WM_CLASS` (`<app_id>\0Shade\0`) in `src/display.hln` so desktop environments, compositors, and window managers match `shade` windows consistently.
+- Restored default signal dispositions (including `SIGPIPE`) in PTY child processes (`src/pty.hln`) so pipelines inside `shade` do not inherit `SIG_IGN` from the display layer.
+- Fixed CLI `--title` / `-T` being overwritten on startup by `Terminal`'s default `"shade"` title (`src/term.hln`, `src/main.hln`), and stopped oversized (> 16 KiB) OSC sequences from dispatching truncated payloads.
+- Fixed DECSET 2026 (`?2026h`) synchronized output busy-spinning at 100% CPU after the 200 ms timeout elapsed, added `?1003h` buttonless hover motion reporting (button code 35), and restricted `Ctrl+Shift` window shortcuts to `!alt_down` in `src/main.hln`.
+- Fixed Wayland fullscreen toggle saving/restoring pre-fullscreen logical dimensions (`disp_set_fullscreen` / `xdg_toplevel.configure`), updated frozen `buf_logical_w/h` and `buf_int_scale` when `shm_dirty` clears with unchanged physical dimensions, clamped `xkb_*_get_utf8` lengths against stack overread, stopped `KEY_RIGHTALT` (AltGr) from clobbering `alt_down` under XKB, and enabled X11 fractional scales below `1.0` in `src/display.hln`.
+- Aligned Unicode wide/zero-width classification in `src/font.hln` with `src/term.hln`, allowed generic Fontconfig aliases (`monospace`, `sans-serif`, `serif`, `system-ui`), vertically centered Nerd Font icons and clamped Powerline separator glyphs inside `cell_h`, added a geometric home icon fallback (`U+F015`/`U+F02DC`), widened status-bar `draw_pill` icon boxes for 1:1 native Nerd icon sharpness, kept underline and hollow unfocused cursors single-cell wide on Nerd Font icons, honored `cfg.widget_*` toggles in `widget-position = bar`, and showed the active split pane's CWD in the tab bar (`src/render.hln`).
+- Added Ghostty decimal `font-size` parsing (e.g. `14.5`) in `src/config.hln` and PID-scoped atomic temp files with `0600` fallback permissions in `src/telemetry.hln` and `src/shell_prompt.hln`.
 
 ## [0.1.2] - 2026-12-19
 

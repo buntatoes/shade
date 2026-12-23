@@ -19,6 +19,7 @@ import "workspace" as wsmod
 
 extern "C" def t_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
 extern "C" def t_getpid() -> I32 = "getpid"
+extern "C" def t_signal(sig: I32, handler: Usize) -> Usize = "signal"
 
 def feed_esc(t: termmod.Terminal, s: String) -> Void
   b: U8 = 27
@@ -899,4 +900,78 @@ def test_pty_nonblock_osc52_theme_sync_and_selection_edges() -> Void
   ts.sel_active = true
   feed_esc(ts, "[3J")
   test.assert(ts.sel_active and ts.sel_start_y == 0 and ts.sel_end_y == 0, "ED 3 shifted live-grid selection by -old_view_offset")
+end
+
+def test_pty_sigpipe_restore_osc_overflow_title_and_decimal_font_size() -> Void
+  # 1. PTY child resets SIGPIPE back to SIG_DFL even when parent ignored SIGPIPE (as display.hln does)
+  prev_sigpipe = t_signal(13, 1) # SIG_IGN
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+  p = ptymod.pty_spawn("/bin/sh", "yes | head -n 1 >/dev/null; printf 'SIGPIPE_OK\\n'; exit 0", "", 80, 24, 640, 384, os_id, cfg)
+  _ = t_signal(13, prev_sigpipe)
+  test.assert(p.alive and p.master_fd >= 0, "spawned pipeline PTY with parent SIGPIPE ignored")
+  out = Array[U8].new()
+  buf = StaticArray[U8, 4096].zero()
+  tries: I32 = 0
+  while tries < 100
+    n = ptymod.pty_read_nonblock(p, &buf[0], 4096)
+    if n > 0
+      i: Usize = 0
+      while i < n.to_usize
+        out.push(buf[i])
+        i += 1
+      end
+    end
+    if !ptymod.pty_poll_alive(p)
+      m = ptymod.pty_read_nonblock(p, &buf[0], 4096)
+      if m <= 0
+        break
+      end
+    end
+    time.sleep_ms(10)
+    tries += 1
+  end
+  test.assert(!p.alive and p.exit_code == 0, "yes | head pipeline exited 0 without hanging on ignored SIGPIPE")
+  test.assert(str.contains(out.as_slice.to_string, "SIGPIPE_OK"), "pipeline produced expected output")
+  ptymod.pty_close(p)
+
+  # 2. Terminal title_set stays false until OSC 0/1/2 sets it, and oversized OSC (>16KB) is dropped cleanly
+  t = termmod.Terminal.new(20, 4, 20)
+  test.assert(!t.title_set, "new terminal has title_set=false so CLI --title is preserved")
+  feed_esc(t, "]2;custom-osc-title")
+  feed_bel(t)
+  test.assert(t.title_set and t.title == "custom-osc-title", "OSC 2 sets title_set=true and title")
+
+  # Feed an oversized (>16384B) OSC 52 sequence; must NOT dispatch truncated base64
+  feed_esc(t, "]52;c;")
+  big_b64 = str.repeat("AAAA", 4200) # 16800 bytes > 16384 cap
+  termmod.term_feed_str(t, big_b64)
+  feed_bel(t)
+  test.assert(!t.osc52_pending, "oversized OSC 52 rejected instead of dispatching truncated clipboard")
+  test.assert(!t.osc_overflowed, "osc_overflowed cleared after terminator")
+
+  # Subsequent normal OSC still works after an overflowed OSC
+  feed_esc(t, "]2;recovered-title")
+  feed_bel(t)
+  test.assert_eq_str(t.title, "recovered-title", "normal OSC works after oversized OSC")
+  termmod.term_reset(t)
+  test.assert(!t.title_set, "term_reset clears title_set")
+
+  # 3. Ghostty decimal font-size parsing
+  c = cfgmod.Config.new()
+  cfgmod.apply_config_text(c, "font-size = 14.5\n")
+  test.assert_eq_i64(c.font_size.to_i64, 15, "14.5 rounds to 15px")
+  cfgmod.apply_config_text(c, "font-size = 14.4\n")
+  test.assert_eq_i64(c.font_size.to_i64, 14, "14.4 rounds to 14px")
+  cfgmod.apply_config_text(c, "font-size = 18.0\n")
+  test.assert_eq_i64(c.font_size.to_i64, 18, "18.0 parses to 18px")
+  cfgmod.apply_config_text(c, "font-size = 50.5\n")
+  test.assert_eq_i64(c.font_size.to_i64, 18, "out-of-range 50.5 rejected")
+
+  # 4. Mouse ?1003h hover motion encoding uses button code 35 (32|3)
+  feed_esc(t, "[?1003;1006h")
+  test.assert(t.mouse_reporting and t.mouse_motion and t.mouse_mode == 1003, "?1003h enables any-event motion")
+  hov = termmod.term_encode_mouse_event(t, 35, 3, 1, true, false, false, false)
+  test.assert_eq_str(hov.slice(1, hov.len).to_string, "[<35;4;2M", "SGR ?1003h hover motion encodes button 35")
 end

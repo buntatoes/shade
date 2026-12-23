@@ -12,6 +12,7 @@ import "sysprobe" as sp
 import "telemetry" as telmod
 
 extern "C" def sp_getuid() -> U32 = "getuid"
+extern "C" def sp_getpid() -> I32 = "getpid"
 
 def rgb_str(c: U32) -> String
   r = (c >> 16) & 0xFF
@@ -78,7 +79,8 @@ def shell_sq_escape(s: String) -> String
 end
 
 def write_file_atomic_private(dst: String, content: String) -> Void
-  tmp = "#{dst}.tmp"
+  pid = sp_getpid()
+  tmp = "#{dst}.#{pid}.tmp"
   if fs.write_file(tmp, content)
     _ = fs.chmod(tmp, 384) # 0600 owner-only
     if !fs.rename(tmp, dst)

@@ -9,6 +9,7 @@ import "std/fs" as fs
 import "std/str" as str
 
 extern "C" def tel_getuid() -> U32 = "getuid"
+extern "C" def tel_getpid() -> I32 = "getpid"
 
 const icon_cpu: U32 = 0xF4BC     # nf-oct-cpu (verified in JetBrainsMono NF)
 const icon_ram: U32 = 0xEFC5     # nf-fa-memory / nf-md-memory (verified)
@@ -383,14 +384,17 @@ def telemetry_write_env(tel: Telemetry) -> Void
   ram_s = format_ram_short(tel.ram_used_mb)
   body = "SHADE_CPU=#{tel.cpu_pct}\nSHADE_RAM='#{ram_s}'\nSHADE_RAMP=#{tel.ram_pct}\nSHADE_CT=#{tel.cpu_temp_c}\nSHADE_GT=#{tel.gpu_temp_c}\n"
   dst = telemetry_env_path()
-  tmp = "#{dst}.tmp"
+  pid = tel_getpid()
+  tmp = "#{dst}.#{pid}.tmp"
   if fs.write_file(tmp, body)
     _ = fs.chmod(tmp, 384) # 0600 owner-only
     if !fs.rename(tmp, dst)
       _ = fs.write_file(dst, body)
+      _ = fs.chmod(dst, 384)
       _ = fs.remove(tmp)
     end
   else
     _ = fs.write_file(dst, body)
+    _ = fs.chmod(dst, 384)
   end
 end

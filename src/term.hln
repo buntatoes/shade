@@ -261,6 +261,7 @@ class Terminal
   csi_invalid: Bool
   csi_buf: Array[U8]
   osc_buf: Array[U8]
+  osc_overflowed: Bool
   utf8_cp: U32
   utf8_rem: I32
   utf8_min_cp: U32
@@ -269,6 +270,7 @@ class Terminal
 
   # Metadata updated via OSC sequences
   title: String
+  title_set: Bool
   osc7_cwd: String
   current_hyperlink: String
   default_fg_rgb: U32
@@ -365,6 +367,7 @@ class Terminal
     @csi_invalid = false
     @csi_buf = Array[U8].new()
     @osc_buf = Array[U8].new()
+    @osc_overflowed = false
     @utf8_cp = 0
     @utf8_rem = 0
     @utf8_min_cp = 0
@@ -372,6 +375,7 @@ class Terminal
     @last_graphic_cp = 0
 
     @title = "shade"
+    @title_set = false
     @osc7_cwd = ""
     @current_hyperlink = ""
     @default_fg_rgb = 0xC0CAF5
@@ -995,11 +999,14 @@ def term_reset(t: Terminal) -> Void
   t.csi_invalid = false
   t.csi_buf = Array[U8].new()
   t.osc_buf = Array[U8].new()
+  t.osc_overflowed = false
   t.utf8_cp = 0
   t.utf8_rem = 0
   t.utf8_min_cp = 0
   t.utf8_len = 0
   t.last_graphic_cp = 0
+  t.title = "shade"
+  t.title_set = false
   t.current_hyperlink = ""
   t.osc52_clipboard = ""
   t.osc52_pending = false
@@ -2021,6 +2028,7 @@ def term_dispatch_osc_ex(t: Terminal, use_st: Bool) -> Void
   if code_s == "0" or code_s == "1" or code_s == "2"
     if payload.len > 0
       t.title = payload
+      t.title_set = true
     end
   elsif code_s == "7"
     p = sp.parse_osc7_path(payload)
@@ -2110,6 +2118,7 @@ def term_handle_esc_byte(t: Terminal, b: U8) -> Void
     t.pstate = parse_csi
   elsif b == 93 # ']' OSC
     t.osc_buf = Array[U8].new()
+    t.osc_overflowed = false
     t.pstate = parse_osc
   elsif b == 80 or b == 88 or b == 94 or b == 95 # 'P' DCS, 'X' SOS, '^' PM, '_' APC
     t.pstate = parse_dcs
@@ -2144,27 +2153,39 @@ end
 def term_feed_byte(t: Terminal, b: U8) -> Void
   if t.pstate == parse_osc
     if b == 7 # BEL terminates OSC
-      term_dispatch_osc_ex(t, false)
+      if !t.osc_overflowed
+        term_dispatch_osc_ex(t, false)
+      end
       t.osc_buf = Array[U8].new()
+      t.osc_overflowed = false
       t.pstate = parse_ground
     elsif b == 27
       t.pstate = parse_osc_esc
     elsif b == 24 or b == 26 # CAN / SUB aborts OSC
       t.osc_buf = Array[U8].new()
+      t.osc_overflowed = false
       t.pstate = parse_ground
-    elsif t.osc_buf.len < 16384
-      t.osc_buf.push(b)
+    elsif !t.osc_overflowed
+      if t.osc_buf.len < 16384
+        t.osc_buf.push(b)
+      else
+        t.osc_overflowed = true
+      end
     end
     return
   elsif t.pstate == parse_osc_esc
     if b == 92 # '\' ST terminates OSC
-      term_dispatch_osc_ex(t, true)
+      if !t.osc_overflowed
+        term_dispatch_osc_ex(t, true)
+      end
       t.osc_buf = Array[U8].new()
+      t.osc_overflowed = false
       t.pstate = parse_ground
     elsif b == 27
       # Stay in parse_osc_esc so ESC ESC \ still terminates cleanly
     else
       t.osc_buf = Array[U8].new()
+      t.osc_overflowed = false
       t.pstate = parse_esc
       term_handle_esc_byte(t, b)
     end

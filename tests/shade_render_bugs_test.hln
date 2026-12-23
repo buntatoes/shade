@@ -5,6 +5,7 @@
 # double-buffered dirty-row redraws, alpha compositing, clipboard, and input encoding.
 
 import "std/test" as test
+import "hlwin/events" as hlev
 import "config" as cfgmod
 import "display" as disp
 import "font" as fnt
@@ -15,6 +16,9 @@ import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
 import "workspace" as wsmod
+
+extern "C" def rt_setenv(name: Ptr[U8], val: Ptr[U8], overwrite: I32) -> I32 = "setenv"
+extern "C" def rt_unsetenv(name: Ptr[U8]) -> I32 = "unsetenv"
 
 def make_dummy_pane(cols: I32, rows: I32, rx: I32, ry: I32, rw: I32, rh: I32) -> wsmod.Pane
   p = wsmod.Pane.new(1, cols, rows, rw, rh, 100, ptymod.Pty.new())
@@ -914,4 +918,393 @@ def test_render_reverse_video_wide_selection_and_focus_edges() -> Void
   test.assert(!w.input.focus_in and !w.input.focus_out, "clear_edges clears focus_in")
   disp.wl_disp_handle_event(&w, 77, 2, &ent_pl[0], 8)
   test.assert(!w.input.focus_in and w.input.focus_out, "wl_keyboard.leave sets focus_out")
+end
+
+def test_nerd_icon_fitting_and_two_cell_span() -> Void
+  # Classifier matches Nerd Font PUA icon ranges and excludes Powerline separators and ASCII
+  test.assert(fnt.sf_is_nerd_icon_cp(0xF306), "Debian logo is Nerd icon")
+  test.assert(fnt.sf_is_nerd_icon_cp(0xF02DC), "Material home is Nerd icon")
+  test.assert(fnt.sf_is_nerd_icon_cp(0xF121), "FA code is Nerd icon")
+  test.assert(fnt.sf_is_nerd_icon_cp(0xF418), "Octicon git branch is Nerd icon")
+  test.assert(!fnt.sf_is_nerd_icon_cp(0xE0B0), "Powerline right arrow excluded")
+  test.assert(!fnt.sf_is_nerd_icon_cp(0xE0B2), "Powerline left arrow excluded")
+  test.assert(!fnt.sf_is_nerd_icon_cp(65), "ASCII excluded")
+
+  fe = fnt.TermFont.zero()
+  fe.cell_w = 8
+  fe.cell_h = 20
+  fe.baseline = 14
+
+  # Wide 15x14 icon with negative left bearing (-1) inside a 2-cell (16px) span:
+  # must clamp left bearing so all 15 columns render unclipped within [10..26).
+  g = fnt.GlyphEntry.zero()
+  g.used = true
+  g.width = 15
+  g.rows = 14
+  g.left = -1
+  g.top = 12
+  g.pool_off = 0
+  pool = StaticArray[U8, 512].zero()
+  i: Usize = 0
+  while i < 210
+    pool[i] = 255
+    i += 1
+  end
+  buf = StaticArray[U32, 1600].zero() # 40x40
+  fnt.draw_nerd_icon_glyph_clipped(&fe, &g, &pool[0], &buf[0], 40, 40, 10, 10, 16, 0x00FF00, 10, 10, 26, 30)
+  lit_cols: I32 = 0
+  x: I32 = 10
+  while x < 26
+    if buf[(15 * 40 + x).to_usize] != 0
+      lit_cols += 1
+    end
+    x += 1
+  end
+  test.assert_eq_i64(lit_cols.to_i64, 15, "all 15 columns of wide Nerd icon rendered unclipped in 2-cell span")
+  test.assert_eq_i64(buf[(15 * 40 + 9).to_usize].to_i64, 0, "no bleed left of cell")
+  test.assert_eq_i64(buf[(15 * 40 + 26).to_usize].to_i64, 0, "no bleed right of 2-cell span")
+
+  # Same 15x14 icon forced into a 1-cell (8px) span: must downscale proportionally inside [10..18).
+  buf2 = StaticArray[U32, 1600].zero()
+  fnt.draw_nerd_icon_glyph_clipped(&fe, &g, &pool[0], &buf2[0], 40, 40, 10, 10, 8, 0x00FF00, 10, 10, 18, 30)
+  lit_1c: I32 = 0
+  x2: I32 = 10
+  while x2 < 18
+    if buf2[(20 * 40 + x2).to_usize] != 0
+      lit_1c += 1
+    end
+    x2 += 1
+  end
+  test.assert_eq_i64(lit_1c.to_i64, 8, "downscaled Nerd icon fills 1-cell width cleanly")
+  test.assert_eq_i64(buf2[(20 * 40 + 18).to_usize].to_i64, 0, "downscaled Nerd icon never bleeds past 1 cell")
+
+  # Live render_pane: Nerd icon + matching-bg space expands into cell 2, while icon before different-bg stays in cell 1.
+  fe_live = fnt.TermFont.zero()
+  if fnt.term_font_init(&fe_live, "JetBrainsMono Nerd Font", 14) and fe_live.has_ft
+    cw = fe_live.cell_w
+    ch = fe_live.cell_h
+    bw = cw * 10
+    bh = ch * 2
+    px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+    test.assert(px_opt != nil, "alloc live icon fb")
+    if px_opt != nil
+      pixels = bitcast[Ptr[U32]](px_opt)
+      cfg = cfgmod.Config.new()
+      cfg.padding_x = 0
+      cfg.padding_y = 0
+      cfg.bg = 0x12080D
+      cfg.fg = 0xFFFFFF
+      cfg.status_bar = cfgmod.bar_none
+      p = make_dummy_pane(10, 2, 0, 0, bw, bh)
+      p.term.cursor_visible = false
+      # Row 0: col 0 = Code icon (U+F121), col 1 = space (same bg) -> spans into col 1
+      p.term.grid[0][0] = termmod.Cell.new(0xF121, 0xFFFFFF, 0x2B1520, 0)
+      p.term.grid[0][1] = termmod.Cell.new(32, 0xFFFFFF, 0x2B1520, 0)
+      # Row 1: col 0 = Code icon (U+F121), col 1 = space with DIFFERENT bg -> stays strictly inside col 0
+      p.term.grid[1][0] = termmod.Cell.new(0xF121, 0xFFFFFF, 0x2B1520, 0)
+      p.term.grid[1][1] = termmod.Cell.new(32, 0xFFFFFF, 0x004400, 0)
+      dmg = rnd.damage_empty()
+      _ = rnd.render_pane(&fe_live, pixels, bw, bh, p, cfg, 255, scl.scale_base, true, false, false, 0, true, &dmg)
+
+      bg_same = 0xFF000000 | 0x2B1520
+      bg_diff = 0xFF000000 | 0x004400
+      row0_col1_lit = false
+      row1_col1_leaked = false
+      ry: I32 = 0
+      while ry < ch
+        rx: I32 = cw
+        while rx < cw * 2
+          if pixels[(ry * bw + rx).to_usize] != bg_same
+            row0_col1_lit = true
+          end
+          if pixels[((ch + ry) * bw + rx).to_usize] != bg_diff
+            row1_col1_leaked = true
+          end
+          rx += 1
+        end
+        ry += 1
+      end
+      test.assert(row0_col1_lit, "wide Nerd icon + same-bg space expands cleanly into trailing space cell")
+      test.assert(!row1_col1_leaked, "Nerd icon never bleeds across background color boundary")
+      fnt.sf_free(px_opt)
+    end
+    fnt.term_font_close(&fe_live)
+  end
+end
+
+def test_wayland_fullscreen_shm_metadata_altgr_and_x11_scale() -> Void
+  # 1. Wayland fullscreen toggle preserves pre-fullscreen logical size and restores on un-fullscreen
+  dw = disp.disp_empty()
+  dw.backend = hlev.DisplayBackend.wayland
+  dw.wl.connected = false # avoid socket writes in unit test
+  dw.wl.logical_w = 1400
+  dw.wl.logical_h = 900
+  dw.wl.saved_logical_w = 1180
+  dw.wl.saved_logical_h = 740
+  dw.wl.xdg_toplevel_id = 42
+
+  disp.disp_set_fullscreen(&dw, true)
+  test.assert(disp.disp_is_fullscreen(&dw), "disp_is_fullscreen tracks requested fullscreen")
+  test.assert(!dw.wl.fullscreen, "wl.fullscreen waits for compositor configure ack")
+  test.assert_eq_i64(dw.wl.saved_logical_w.to_i64, 1400, "saved pre-fullscreen width 1400")
+  test.assert_eq_i64(dw.wl.saved_logical_h.to_i64, 900, "saved pre-fullscreen height 900")
+
+  # Compositor acknowledges fullscreen (1920x1080, state=[2])
+  fs_cfg = StaticArray[U8, 16].zero()
+  disp.d_put_u32(&fs_cfg[0], 0, 1920)
+  disp.d_put_u32(&fs_cfg[0], 4, 1080)
+  disp.d_put_u32(&fs_cfg[0], 8, 4)
+  disp.d_put_u32(&fs_cfg[0], 12, 2)
+  disp.wl_disp_handle_event(&dw.wl, 42, 0, &fs_cfg[0], 16)
+  test.assert(dw.wl.fullscreen, "configure ack sets wl.fullscreen=true")
+  test.assert_eq_i64(dw.wl.pending_logical_w.to_i64, 1920, "fullscreen pending width")
+  dw.wl.logical_w = 1920
+  dw.wl.logical_h = 1080
+
+  # Request un-fullscreen; compositor sends (0, 0, []) -> must restore 1400x900
+  disp.disp_set_fullscreen(&dw, false)
+  test.assert(!disp.disp_is_fullscreen(&dw), "disp_is_fullscreen tracks requested un-fullscreen")
+  test.assert(dw.wl.fullscreen, "wl.fullscreen remains true until configure ack so was_fs detects exit")
+  unfs_cfg = StaticArray[U8, 12].zero()
+  disp.wl_disp_handle_event(&dw.wl, 42, 0, &unfs_cfg[0], 12)
+  test.assert(!dw.wl.fullscreen, "configure ack clears wl.fullscreen")
+  test.assert_eq_i64(dw.wl.pending_logical_w.to_i64, 1400, "un-fullscreen restored saved width 1400")
+  test.assert_eq_i64(dw.wl.pending_logical_h.to_i64, 900, "un-fullscreen restored saved height 900")
+
+  # 2. Wayland shm_dirty updates buf_logical_w/h & buf_int_scale even when physical dims stay identical
+  w = disp.wl_disp_empty()
+  w.connected = true
+  w.configured = true
+  w.viewport_id = 55
+  w.logical_w = 1200
+  w.logical_h = 800
+  w.scale_x120 = 120 # 1.0x -> phys 1200x800
+  w.phys_w = 1200
+  w.phys_h = 800
+  w.buf_logical_w = 800 # previously 800@1.5x -> phys 1200
+  w.buf_logical_h = 533
+  w.buf_int_scale = 2
+  w.shm_dirty = true
+  w.surface_invalid = false
+  dummy_shm = fnt.sf_calloc(16, 1)
+  w.shm_ptr = dummy_shm
+  _ = disp.wl_disp_pixel_buffer(&w)
+  test.assert(!w.shm_dirty, "shm_dirty cleared without realloc when phys dims unchanged")
+  test.assert_eq_i64(w.buf_logical_w.to_i64, 1200, "buf_logical_w updated to 1200")
+  test.assert_eq_i64(w.buf_logical_h.to_i64, 800, "buf_logical_h updated to 800")
+  test.assert_eq_i64(w.buf_int_scale.to_i64, 1, "buf_int_scale updated to 1")
+  test.assert(w.surface_invalid, "surface_invalid marked so viewport updates")
+  w.shm_ptr = nil
+  fnt.sf_free(dummy_shm)
+
+  # 3. Wayland AltGr (evdev 100) does not clobber alt_down when XKB tracks Mod1
+  wk = disp.wl_disp_empty()
+  wk.keyboard_id = 88
+  sentinel = StaticArray[U8, 8].zero()
+  wk.xkb_state = &sentinel[0]
+  wk.fn_xkb_st_mod_active = &sentinel[0]
+  kpl = StaticArray[U8, 16].zero()
+  disp.d_put_u32(&kpl[0], 8, 100) # KEY_RIGHTALT / AltGr
+  disp.d_put_u32(&kpl[0], 12, 1)
+  disp.wl_disp_handle_event(&wk, 88, 3, &kpl[0], 16)
+  test.assert(!wk.input.alt_down, "AltGr does not clobber alt_down when XKB is active")
+  disp.d_put_u32(&kpl[0], 8, 56) # KEY_LEFTALT
+  disp.wl_disp_handle_event(&wk, 88, 3, &kpl[0], 16)
+  test.assert(wk.input.alt_down, "Left Alt still sets alt_down")
+
+  # 4. X11 fractional scale < 1.0 (e.g. QT_SCALE_FACTOR=0.75 -> 90)
+  _ = rt_setenv("QT_SCALE_FACTOR", "0.75", 1)
+  test.assert_eq_i64(disp.x11_detect_scale_x120().to_i64, 90, "QT_SCALE_FACTOR=0.75 => 90")
+  _ = rt_unsetenv("QT_SCALE_FACTOR")
+end
+
+def test_font_width_parity_and_render_cursor_widget_tab_fixes() -> Void
+  # 1. Font Unicode width parity with term_char_width (emojis wide, combining marks zero-width)
+  test.assert(fnt.sf_is_wide_cp(0x2705), "checkmark emoji U+2705 is wide")
+  test.assert(fnt.sf_is_wide_cp(0x26A1), "lightning emoji U+26A1 is wide")
+  test.assert(fnt.sf_is_wide_cp(0x2B50), "star emoji U+2B50 is wide")
+  test.assert(fnt.sf_is_wide_cp(0x1F1FA), "regional indicator U+1F1FA is wide")
+  test.assert(fnt.sf_is_zero_width_cp(0x0301), "combining acute is zero-width")
+  test.assert(fnt.sf_is_zero_width_cp(0xFE0F), "variation selector 16 is zero-width")
+  test.assert(fnt.sf_is_zero_width_cp(0x3099) and !fnt.sf_is_wide_cp(0x3099), "CJK combining dakuten is zero-width, not wide")
+
+  # "e" + U+0301 (combining) + U+2705 (wide) = 1 + 0 + 2 = 3 display cols
+  u_arr = Array[U8].new()
+  u_arr.push(101) # 'e'
+  termmod.encode_cp_utf8(u_arr, 0x0301)
+  termmod.encode_cp_utf8(u_arr, 0x2705)
+  test.assert_eq_i64(fnt.utf8_display_cols(u_arr.as_slice.to_string).to_i64, 3, "e + combining + wide emoji = 3 cols")
+
+  # Generic Fontconfig alias "monospace" accepted when explicitly requested
+  fe_mono = fnt.TermFont.zero()
+  mono_ok = fnt.term_font_init(&fe_mono, "monospace", 14)
+  test.assert(mono_ok and fe_mono.has_ft, "font-family = monospace resolves via Fontconfig")
+  fnt.term_font_close(&fe_mono)
+
+  # 2. Underline cursor on a 1-column Nerd icon + trailing space stays 1 cell wide (not 2 cells)
+  fe = fnt.TermFont.zero()
+  fe.cell_w = 10
+  fe.cell_h = 20
+  fe.baseline = 14
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101010
+  cfg.fg = 0xFFFFFF
+  cfg.cursor_bg = 0x00FF00
+  cfg.cursor_style = cfgmod.cursor_underline
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.status_bar = cfgmod.bar_none
+  p = make_dummy_pane(6, 2, 0, 0, 60, 40)
+  p.term.cur_x = 0
+  p.term.cur_y = 0
+  p.term.grid[0][0] = termmod.Cell.new(0xF121, 0xFFFFFF, 0x101010, 0)
+  p.term.grid[0][1] = termmod.Cell.new(32, 0xFFFFFF, 0x101010, 0)
+  px_opt = fnt.sf_calloc(60 * 40, 4)
+  test.assert(px_opt != nil, "alloc cursor-width fb")
+  if px_opt != nil
+    pixels = bitcast[Ptr[U32]](px_opt)
+    dmg = rnd.damage_empty()
+    _ = rnd.render_pane(&fe, pixels, 60, 40, p, cfg, 255, scl.scale_base, true, false, true, 0, true, &dmg)
+    test.assert_eq_i64(pixels[(19 * 60 + 2).to_usize].to_i64, 0xFF00FF00, "underline cursor painted under Nerd icon col 0")
+    test.assert_eq_i64(pixels[(19 * 60 + 12).to_usize].to_i64, 0xFF101010, "underline cursor does NOT extend into trailing space col 1")
+    fnt.sf_free(px_opt)
+  end
+
+  # 3. Status bar widget_position=bar honors cfg.widget_* toggles (all disabled => no telemetry chip)
+  cfg.status_bar = cfgmod.bar_bottom
+  cfg.widget_position = cfgmod.widget_bar
+  cfg.widget_cpu = false
+  cfg.widget_ram = false
+  cfg.widget_cpu_temp = false
+  cfg.widget_gpu_temp = false
+  cfg.bar_bg = 0x111111
+  cfg.bar_pill_bg = 0x334455
+  cfg.border_color = 0x222222
+  bw: I32 = 800
+  bh: I32 = 30
+  ws = make_dummy_ws(cfg, p)
+  p.probe.cwd_short = "~"
+  p.probe.proc_name = "sh"
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+  tel.cpu_pct = 55
+  tel.ram_total_mb = 8192
+  tel.ram_used_mb = 4096
+  tel.cpu_temp_c = 50
+  tel.gpu_temp_c = 45
+  sb_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(sb_opt != nil, "alloc status bar fb")
+  if sb_opt != nil
+    sb_px = bitcast[Ptr[U32]](sb_opt)
+    rnd.render_status_bar(&fe, sb_px, bw, bh, 0, bh, ws, cfg, 255, os_id, tel, scl.scale_base, 14)
+    # Middle of bar (x=400, y=15) should stay bar_bg since telemetry widgets are all disabled
+    test.assert_eq_i64(sb_px[(15 * bw + 400).to_usize].to_i64, 0xFF111111, "disabled bar telemetry widgets draw no chip")
+
+    # Enable CPU widget -> chip appears in bar_pill_bg to the left of proc chip
+    cfg.widget_cpu = true
+    rnd.render_status_bar(&fe, sb_px, bw, bh, 0, bh, ws, cfg, 255, os_id, tel, scl.scale_base, 14)
+    saw_pill = false
+    x: I32 = 300
+    while x < 620
+      if sb_px[(5 * bw + x).to_usize] == 0xFF334455
+        saw_pill = true
+        break
+      end
+      x += 1
+    end
+    test.assert(saw_pill, "enabling widget_cpu renders telemetry chip in bar mode")
+    fnt.sf_free(sb_opt)
+  end
+end
+
+def test_home_icon_vertical_centering_fallback_and_powerline_clamp() -> Void
+  # 1. Built-in fallback renders a crisp house icon for U+F015 and U+F02DC when font lacks Nerd glyphs
+  fb_buf = StaticArray[U32, 1600].zero() # 40x40
+  ok_fb = fnt.draw_fallback_icon_clipped(&fb_buf[0], 40, 40, 10, 10, 16, 20, sp.icon_home, 0xFFFFFF, 10, 10, 26, 30)
+  test.assert(ok_fb, "fallback icon drawer handles sp.icon_home (U+F015)")
+  lit_px: I32 = 0
+  leaked_fb = false
+  y: I32 = 0
+  while y < 40
+    x: I32 = 0
+    while x < 40
+      v = fb_buf[(y * 40 + x).to_usize]
+      if x >= 10 and x < 26 and y >= 10 and y < 30
+        if v != 0
+          lit_px += 1
+        end
+      elsif v != 0
+        leaked_fb = true
+      end
+      x += 1
+    end
+    y += 1
+  end
+  test.assert(lit_px > 40, "fallback home icon draws substantial visible pixels")
+  test.assert(!leaked_fb, "fallback home icon stays strictly inside clip rect")
+
+  fb_buf2 = StaticArray[U32, 1600].zero()
+  test.assert(fnt.draw_fallback_icon_clipped(&fb_buf2[0], 40, 40, 10, 10, 16, 20, 0xF02DC, 0xFFFFFF, 10, 10, 26, 30), "fallback handles Material home U+F02DC")
+
+  # 2. Live JetBrainsMono NF home icon (U+F015) in prompt row is vertically centered (not sunken to bottom or top-clipped)
+  fe = fnt.TermFont.zero()
+  if fnt.term_font_init(&fe, "", 15) and fe.has_ft
+    cw = fe.cell_w
+    ch = fe.cell_h
+    bw = cw * 8
+    bh = ch * 2
+    px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+    test.assert(px_opt != nil, "alloc home icon centering fb")
+    if px_opt != nil
+      pixels = bitcast[Ptr[U32]](px_opt)
+      cfg = cfgmod.Config.new()
+      cfg.padding_x = 0
+      cfg.padding_y = 0
+      cfg.bg = 0x101010
+      cfg.fg = 0xFFFFFF
+      cfg.cursor_bg = 0x00FF00
+      cfg.cursor_style = cfgmod.cursor_underline
+      cfg.status_bar = cfgmod.bar_none
+      p = make_dummy_pane(8, 2, 0, 0, bw, bh)
+      p.term.cur_x = 1
+      p.term.cur_y = 0
+      # Row 0: [space][U+F015][space][~]
+      p.term.grid[0][0] = termmod.Cell.new(32, 0xFFFFFF, 0x323E5C, termmod.attr_bold)
+      p.term.grid[0][1] = termmod.Cell.new(sp.icon_home, 0xFFFFFF, 0x323E5C, termmod.attr_bold)
+      p.term.grid[0][2] = termmod.Cell.new(32, 0xFFFFFF, 0x323E5C, termmod.attr_bold)
+      p.term.grid[0][3] = termmod.Cell.new(126, 0xFFFFFF, 0x323E5C, termmod.attr_bold)
+      dmg = rnd.damage_empty()
+      _ = rnd.render_pane(&fe, pixels, bw, bh, p, cfg, 255, scl.scale_base, true, false, false, 0, true, &dmg)
+
+      bg_pill = 0xFF000000 | 0x323E5C
+      min_y: I32 = ch
+      max_y: I32 = -1
+      ry: I32 = 0
+      while ry < ch
+        rx: I32 = cw
+        while rx < cw * 3
+          if pixels[(ry * bw + rx).to_usize] != bg_pill
+            if ry < min_y
+              min_y = ry
+            end
+            if ry > max_y
+              max_y = ry
+            end
+          end
+          rx += 1
+        end
+        ry += 1
+      end
+      test.assert(min_y >= 1 and max_y < ch - 1, "home icon leaves clean top and bottom margin inside cell")
+      top_margin = min_y
+      bot_margin = (ch - 1) - max_y
+      diff = top_margin - bot_margin
+      if diff < 0
+        diff = -diff
+      end
+      test.assert(diff <= 2, "home icon vertically centered inside cell (top/bottom margin within 2px)")
+      fnt.sf_free(px_opt)
+    end
+    fnt.term_font_close(&fe)
+  end
 end

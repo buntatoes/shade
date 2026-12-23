@@ -1301,6 +1301,9 @@ def wl_disp_emit_key(w: Ptr[WlDisp], evdev_code: U32) -> Void
       cn = c_utf8(cs, &cbuf[0], 32)
       wl_disp_xkb_reset_compose(w)
       if cn > 0
+        if cn > 31
+          cn = 31
+        end
         disp_input_push_utf8(&w.input, &cbuf[0], cn.to_usize)
       end
       return
@@ -1313,6 +1316,9 @@ def wl_disp_emit_key(w: Ptr[WlDisp], evdev_code: U32) -> Void
   ubuf = StaticArray[U8, 32].zero()
   un = get_utf8(st, xkb_code, &ubuf[0], 32)
   if un > 0
+    if un > 31
+      un = 31
+    end
     disp_input_push_utf8(&w.input, &ubuf[0], un.to_usize)
   elsif ksym >= 32 and ksym <= 126
     disp_input_push_char(&w.input, ksym.to_u8)
@@ -1953,6 +1959,9 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
       end
       was_fs = w.fullscreen
       w.fullscreen = has_fs
+      if has_fs != was_fs
+        w.want_fullscreen = has_fs
+      end
       if nw > 0 and nh > 0
         w.pending_logical_w = nw
         w.pending_logical_h = nh
@@ -2302,8 +2311,13 @@ def wl_disp_handle_event(w: Ptr[WlDisp], obj_id: U32, opcode: U16, payload: Ptr[
         w.input.shift_down = (st != 0)
       elsif code == 29 or code == 97
         w.input.ctrl_down = (st != 0)
-      elsif code == 56 or code == 100
+      elsif code == 56
         w.input.alt_down = (st != 0)
+      elsif code == 100
+        # Right Alt may be AltGr (ISO_Level3_Shift); when XKB tracks Mod1, do not clobber alt_down.
+        if w.xkb_state == nil or w.fn_xkb_st_mod_active == nil
+          w.input.alt_down = (st != 0)
+        end
       elsif code == 125 or code == 126
         w.input.super_down = (st != 0)
       elsif st == 1
@@ -2495,7 +2509,19 @@ def wl_disp_pump_events(w: Ptr[WlDisp], timeout_ms: I32, now_ms: I64) -> Bool
     if tw != w.phys_w or th != w.phys_h or w.shm_ptr == nil
       _ = wl_disp_recreate_shm(w, tw, th)
     else
+      lw = w.logical_w
+      lh = w.logical_h
+      if lw < 1
+        lw = 1
+      end
+      if lh < 1
+        lh = 1
+      end
+      w.buf_logical_w = lw
+      w.buf_logical_h = lh
+      w.buf_int_scale = scl.scale_int_factor(w.scale_x120)
       w.shm_dirty = false
+      w.surface_invalid = true
     end
     w.needs_redraw = true
   end
@@ -2932,7 +2958,19 @@ def wl_disp_pixel_buffer(w: Ptr[WlDisp]) -> DispPixelBuffer
     if tw != w.phys_w or th != w.phys_h or w.shm_ptr == nil
       _ = wl_disp_recreate_shm(w, tw, th)
     else
+      lw = w.logical_w
+      lh = w.logical_h
+      if lw < 1
+        lw = 1
+      end
+      if lh < 1
+        lh = 1
+      end
+      w.buf_logical_w = lw
+      w.buf_logical_h = lh
+      w.buf_int_scale = scl.scale_int_factor(w.scale_x120)
       w.shm_dirty = false
+      w.surface_invalid = true
     end
   end
   p_opt = w.shm_ptr
@@ -3066,19 +3104,19 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
     if ly0 < 0
       ly0 = 0
     end
-    if lx1 > w.logical_w
-      lx1 = w.logical_w
+    if lx1 > dest_w
+      lx1 = dest_w
     end
-    if ly1 > w.logical_h
-      ly1 = w.logical_h
+    if ly1 > dest_h
+      ly1 = dest_h
     end
     lw = lx1 - lx0
     lh = ly1 - ly0
     if lw <= 0 or lh <= 0
       lx0 = 0
       ly0 = 0
-      lw = w.logical_w
-      lh = w.logical_h
+      lw = dest_w
+      lh = dest_h
     end
     sd = d_msg_begin(&m, w.surface_id, 2)
     d_msg_u32(&m, lx0.to_u32)
@@ -3308,7 +3346,7 @@ def x11_detect_scale_x120() -> I32
     end
     i += 1
   end
-  if !has_digit or whole <= 0
+  if !has_digit or (whole == 0 and frac == 0)
     return scl.scale_base
   end
   sc = whole * 120 + (frac * 120 + frac_div / 2) / frac_div
@@ -4504,9 +4542,12 @@ end
 @[nogc]
 def disp_set_fullscreen(w: Ptr[DispWindow], enable: Bool) -> Void
   if w.backend == hlev.DisplayBackend.wayland
+    if enable and !w.wl.fullscreen and w.wl.logical_w > 0 and w.wl.logical_h > 0
+      w.wl.saved_logical_w = w.wl.logical_w
+      w.wl.saved_logical_h = w.wl.logical_h
+    end
     w.wl.want_fullscreen = enable
     w.wl.fs_retries = 0
-    w.wl.fullscreen = enable
     wl_disp_send_fullscreen(&w.wl, enable)
     w.wl.needs_redraw = true
     w.wl.surface_invalid = true
@@ -4520,7 +4561,7 @@ end
 @[nogc]
 def disp_is_fullscreen(w: Ptr[DispWindow]) -> Bool
   if w.backend == hlev.DisplayBackend.wayland
-    return w.wl.fullscreen
+    return w.wl.want_fullscreen
   elsif w.backend == hlev.DisplayBackend.x11
     return w.x11.fullscreen
   elsif w.backend == hlev.DisplayBackend.win32

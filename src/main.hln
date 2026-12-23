@@ -400,8 +400,8 @@ def handle_input(
     return true
   end
 
-  # Ctrl+Shift shortcuts
-  if inp.ctrl_down and inp.shift_down
+  # Ctrl+Shift shortcuts (without Alt so Ctrl+Alt+Shift passes through to PTY)
+  if inp.ctrl_down and inp.shift_down and !inp.alt_down
     if inp.key_tab and ws.tabs.len > 1
       ws.active_tab = (ws.active_tab + ws.tabs.len.to_i32 - 1) % ws.tabs.len.to_i32
       full_mask.* = 3
@@ -764,18 +764,27 @@ def handle_input(
       pty_enqueue_str(wq, ap, seq)
       mouse_rep_mask.* = mouse_rep_mask.* & (255 - 4)
     end
-    if ap.term.mouse_motion and inp.mouse_moved and ((mouse_rep_mask.* & 7) != 0) and (inp.mouse_down or inp.middle_down or inp.right_down)
-      if mcx != ap.last_mouse_cell_x or mcy != ap.last_mouse_cell_y
-        mbtn: I32 = 32
-        if inp.middle_down and (mouse_rep_mask.* & 2) != 0
-          mbtn = 33
-        elsif inp.right_down and (mouse_rep_mask.* & 4) != 0
-          mbtn = 34
+    if ap.term.mouse_motion and inp.mouse_moved
+      if ((mouse_rep_mask.* & 7) != 0) and (inp.mouse_down or inp.middle_down or inp.right_down)
+        if mcx != ap.last_mouse_cell_x or mcy != ap.last_mouse_cell_y
+          mbtn: I32 = 32
+          if inp.middle_down and (mouse_rep_mask.* & 2) != 0
+            mbtn = 33
+          elsif inp.right_down and (mouse_rep_mask.* & 4) != 0
+            mbtn = 34
+          end
+          seq = termmod.term_encode_mouse_event(ap.term, mbtn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+          pty_enqueue_str(wq, ap, seq)
+          ap.last_mouse_cell_x = mcx
+          ap.last_mouse_cell_y = mcy
         end
-        seq = termmod.term_encode_mouse_event(ap.term, mbtn, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
-        pty_enqueue_str(wq, ap, seq)
-        ap.last_mouse_cell_x = mcx
-        ap.last_mouse_cell_y = mcy
+      elsif ap.term.mouse_mode == 1003 and in_pane
+        if mcx != ap.last_mouse_cell_x or mcy != ap.last_mouse_cell_y
+          seq = termmod.term_encode_mouse_event(ap.term, 35, mcx, mcy, true, inp.shift_down, inp.alt_down, inp.ctrl_down)
+          pty_enqueue_str(wq, ap, seq)
+          ap.last_mouse_cell_x = mcx
+          ap.last_mouse_cell_y = mcy
+        end
       end
     end
   else
@@ -1108,9 +1117,9 @@ def main() -> I32
     elsif str.starts_with(a, "--show-os-logo=")
       os_logo_override = a.slice(15, a.len).to_string
     elsif str.starts_with(a, "--font-size=")
-      n_opt = str.parse_i64(a.slice(12, a.len).to_string)
-      if n_opt != nil and n_opt >= 8 and n_opt <= 40
-        font_override = n_opt.to_i32
+      n_opt = cfgmod.parse_font_size_px(a.slice(12, a.len).to_string)
+      if n_opt != nil
+        font_override = n_opt
       end
     elsif (a == "-e" or a == "-x" or a == "--") and i + 1 < args.len
       i += 1
@@ -1235,13 +1244,14 @@ def main() -> I32
     if rem_rep >= 0 and rem_rep < wait_ms.to_i64
       wait_ms = rem_rep.to_i32
     end
-    if sync_hold_since_ms > 0
+    sync_still_holding = sync_hold_since_ms > 0 and (now_pre - sync_hold_since_ms) < 200
+    if sync_still_holding and need_present
       rem_sync = 200 - (now_pre - sync_hold_since_ms)
       if rem_sync < wait_ms.to_i64
         wait_ms = rem_sync.to_i32
       end
     end
-    if disp.disp_has_pending_events(&w) or (need_present and disp.disp_has_free_buffer(&w) and sync_hold_since_ms == 0)
+    if disp.disp_has_pending_events(&w) or (need_present and disp.disp_has_free_buffer(&w) and !sync_still_holding)
       wait_ms = 0
     end
     if wait_ms < 0
@@ -1371,8 +1381,12 @@ def main() -> I32
     ap_title_opt = wsmod.ws_active_pane(ws)
     if ap_title_opt != nil
       ap_t: wsmod.Pane = ap_title_opt
-      if ap_t.term.title.len > 0 and ap_t.term.title != last_title
-        last_title = ap_t.term.title
+      want_title = init_title
+      if ap_t.term.title_set and ap_t.term.title.len > 0
+        want_title = ap_t.term.title
+      end
+      if want_title.len > 0 and want_title != last_title
+        last_title = want_title
         disp.disp_set_title(&w, last_title)
       end
       osc52_opt = termmod.term_take_osc52_clipboard(ap_t.term)
