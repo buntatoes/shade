@@ -1,6 +1,7 @@
 # shade
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-green.svg)](LICENSE)
+**Linux and FreeBSD only for now**
 
 A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), with Ghostty-style config, Nerd Font icons, and a built-in status bar for your OS logo, directory, git branch, and active command.
 
