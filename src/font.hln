@@ -29,6 +29,8 @@ const sf_off_slot_bitmap: Usize = 152
 const sf_off_slot_left: Usize = 192
 const sf_off_slot_top: Usize = 196
 const sf_off_size_ascender: Usize = 48
+const sf_off_size_descender: Usize = 56
+const sf_off_size_height: Usize = 64
 const sf_off_bitmap_num_grays: Usize = 24
 const sf_off_bitmap_pixel_mode: Usize = 26
 
@@ -355,7 +357,10 @@ def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
     if fe.cell_h < p + extra * 2
       fe.cell_h = p + extra * 2
     end
-    fe.baseline = p
+    fe.baseline = (fe.cell_h * 3 + 2) / 4
+    if fe.baseline < 4
+      fe.baseline = 4
+    end
     return
   end
 
@@ -381,9 +386,14 @@ def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
     _ = set_sz(fp, 0, p.to_u32)
   end
 
-  # Measure 'M' advance and ascender for exact monospace grid metrics at physical DPI
+  # Measure 'M' advance and ascender/descender/height for balanced monospace grid metrics
   adv: I32 = (p * 6 + 5) / 10
   asc: I32 = (p * 82) / 100
+  desc: I32 = (p * 26 + 50) / 100
+  if desc < 1
+    desc = 1
+  end
+  ft_h: I32 = 0
   lc_opt = fe.fn_load_char
   if fr_opt != nil and lc_opt != nil
     fp: Ptr[U8] = fr_opt
@@ -406,16 +416,41 @@ def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
       if a2 > 4 and a2 <= p + p / 4 + 8
         asc = a2
       end
+      d_raw = sf_read_i64(szp, sf_off_size_descender)
+      if d_raw < 0
+        d2 = ((-d_raw + 32) >> 6).to_i32
+        if d2 >= 1 and d2 <= p
+          desc = d2
+        end
+      end
+      h2 = ((sf_read_i64(szp, sf_off_size_height) + 32) >> 6).to_i32
+      if h2 >= p and h2 <= p * 2 + 16
+        ft_h = h2
+      end
     end
   end
   fe.cell_w = adv
-  fe.cell_h = (p * 128) / 100 + extra
-  if fe.cell_h < p + extra * 2
-    fe.cell_h = p + extra * 2
+  nat_h = asc + desc
+  ch = (p * 128) / 100 + extra
+  if ch < p + extra * 2
+    ch = p + extra * 2
   end
-  bl = asc + extra
-  if bl > fe.cell_h - extra
-    bl = fe.cell_h - extra
+  if ch < nat_h
+    ch = nat_h
+  end
+  if ft_h > ch
+    ch = ft_h
+  end
+  fe.cell_h = ch
+  top_lead: I32 = 0
+  if ch > nat_h
+    top_lead = (ch - nat_h) / 2
+  end
+  bl = asc + top_lead
+  if desc < ch - 4 and bl > ch - desc
+    bl = ch - desc
+  elsif bl > ch - 1
+    bl = ch - 1
   end
   if bl < 4
     bl = 4

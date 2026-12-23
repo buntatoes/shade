@@ -1308,3 +1308,143 @@ def test_home_icon_vertical_centering_fallback_and_powerline_clamp() -> Void
     fnt.term_font_close(&fe)
   end
 end
+
+def test_highlight_contrast_baseline_centering_and_x11_icon() -> Void
+  # 1. WCAG highlight contrast enforcement (LS_COLORS ow=34;42, st=37;44, grep bold red on green)
+  cfg = cfgmod.Config.new() # Tokyo Night default
+  blue_fg = cfg.palette[4]  # #7AA2F7
+  green_bg = cfg.palette[2] # #9ECE6A
+  white_fg = cfg.palette[7] # #A9B1D6
+  red_fg = cfg.palette[1]   # #F7768E
+
+  test.assert(rnd.rgb_contrast_x100(blue_fg, green_bg) < 200, "raw Tokyo Night blue-on-green has poor contrast (< 2.0)")
+  adj_ow = rnd.ensure_fg_contrast(blue_fg, green_bg, 500)
+  test.assert(rnd.rgb_contrast_x100(adj_ow, green_bg) >= 500, "adjusted ow blue-on-green meets >= 5.0:1 contrast")
+
+  adj_st = rnd.ensure_fg_contrast(white_fg, blue_fg, 500)
+  test.assert(rnd.rgb_contrast_x100(adj_st, blue_fg) >= 500, "adjusted st white-on-blue meets >= 5.0:1 contrast")
+
+  adj_grep = rnd.ensure_fg_contrast(red_fg, green_bg, 500)
+  test.assert(rnd.rgb_contrast_x100(adj_grep, green_bg) >= 500, "adjusted grep red-on-green meets >= 5.0:1 contrast")
+
+  # Already high-contrast foreground on dark bar is returned unchanged
+  bar_bg: U32 = 0x24283B
+  test.assert_eq_i64(rnd.ensure_fg_contrast(cfg.fg, bar_bg, 500).to_i64, cfg.fg.to_i64, "high-contrast text untouched")
+
+  # Equal fg==bg stays untouched (e.g. hidden/mask art) and minimum-contrast = 1.0 disables adjustment
+  test.assert_eq_i64(rnd.ensure_fg_contrast(green_bg, green_bg, 500).to_i64, green_bg.to_i64, "fg==bg untouched")
+  test.assert_eq_i64(rnd.ensure_fg_contrast(blue_fg, green_bg, 100).to_i64, blue_fg.to_i64, "min ratio 1.0 disables adjustment")
+
+  # Ghostty minimum-contrast config parsing
+  cfg_mc = cfgmod.Config.new()
+  test.assert(!cfg_mc.minimum_contrast_explicit and cfg_mc.minimum_contrast_x100 == 500, "default minimum_contrast is 5.0 on highlights")
+  cfgmod.apply_config_text(cfg_mc, "minimum-contrast = 7.5\n")
+  test.assert(cfg_mc.minimum_contrast_explicit and cfg_mc.minimum_contrast_x100 == 750, "parsed minimum-contrast = 7.5")
+  cfgmod.apply_config_text(cfg_mc, "minimum-contrast = 1\n")
+  test.assert(cfg_mc.minimum_contrast_explicit and cfg_mc.minimum_contrast_x100 == 100, "minimum-contrast = 1 opts out")
+
+  # Live render_pane draws high-contrast darkened glyph pixels for ow=34;42 cell (not invisible pastel blue)
+  fe_hc = fnt.TermFont.zero()
+  if fnt.term_font_init(&fe_hc, "", 15) and fe_hc.has_ft
+    cw = fe_hc.cell_w
+    ch = fe_hc.cell_h
+    bw = cw * 4
+    bh = ch * 2
+    px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+    test.assert(px_opt != nil, "alloc contrast render fb")
+    if px_opt != nil
+      pixels = bitcast[Ptr[U32]](px_opt)
+      rcfg = cfgmod.Config.new()
+      rcfg.padding_x = 0
+      rcfg.padding_y = 0
+      rcfg.status_bar = cfgmod.bar_none
+      p = make_dummy_pane(4, 2, 0, 0, bw, bh)
+      p.term.cursor_visible = false
+      p.term.grid[0][0] = termmod.Cell.new(77, termmod.color_palette_flag | 4, termmod.color_palette_flag | 2, 0) # 'M' blue on green
+      dmg = rnd.damage_empty()
+      _ = rnd.render_pane(&fe_hc, pixels, bw, bh, p, rcfg, 255, scl.scale_base, true, false, false, 0, true, &dmg)
+      bg_lum = rnd.rgb_rel_lum_10k(rcfg.palette[2])
+      saw_dark_glyph = false
+      ry: I32 = 0
+      while ry < ch
+        rx: I32 = 0
+        while rx < cw
+          px_rgb = pixels[(ry * bw + rx).to_usize] & 0x00FFFFFF
+          if px_rgb != rcfg.palette[2] and rnd.rgb_rel_lum_10k(px_rgb) * 3 < bg_lum
+            saw_dark_glyph = true
+          end
+          rx += 1
+        end
+        ry += 1
+      end
+      test.assert(saw_dark_glyph, "ow=34;42 folder glyph rendered with dark high-contrast ink on bright green bg")
+      fnt.sf_free(px_opt)
+    end
+
+    # 2. Vertical baseline centering: descenders ('g', 'p', 'q', 'y') fit inside cell_h with margin at 14px and 15px
+    sizes = StaticArray[I32, 3].zero()
+    sizes[0] = 14
+    sizes[1] = 15
+    sizes[2] = 16
+    si: Usize = 0
+    while si < 3
+      fnt.sf_apply_pixel_size(&fe_hc, sizes[si])
+      desc_chars = StaticArray[U32, 5].zero()
+      desc_chars[0] = 103 # 'g'
+      desc_chars[1] = 106 # 'j'
+      desc_chars[2] = 112 # 'p'
+      desc_chars[3] = 113 # 'q'
+      desc_chars[4] = 121 # 'y'
+      di: Usize = 0
+      while di < 5
+        g_opt = fnt.sf_get_glyph(&fe_hc, desc_chars[di], 0)
+        if g_opt != nil
+          g: Ptr[fnt.GlyphEntry] = g_opt
+          gy0 = fe_hc.baseline - g.top
+          gy1 = gy0 + g.rows
+          test.assert(gy0 >= 0 and gy1 <= fe_hc.cell_h - 1, "descender fits inside cell_h with bottom breathing room")
+        end
+        di += 1
+      end
+      si += 1
+    end
+    fnt.term_font_close(&fe_hc)
+  end
+
+  # 3. X11 _NET_WM_ICON Shade logo payload: 16/24/32/64px entries, straight ARGB pixels, transparent corners, cyan chevron
+  icon_cnt: I32 = 0
+  icon_opt = disp.x11_build_net_wm_icon_data(&icon_cnt)
+  test.assert(icon_opt != nil, "built X11 _NET_WM_ICON buffer")
+  test.assert_eq_i64(icon_cnt.to_i64, 5960, "_NET_WM_ICON element count matches 16+24+32+64")
+  if icon_opt != nil
+    raw: Ptr[U8] = icon_opt
+    arr = bitcast[Ptr[U64]](raw)
+    # Verify headers at exact offsets
+    test.assert_eq_i64(arr[0].to_i64, 16, "entry 0 width = 16")
+    test.assert_eq_i64(arr[1].to_i64, 16, "entry 0 height = 16")
+    test.assert_eq_i64(arr[258].to_i64, 24, "entry 1 width = 24")
+    test.assert_eq_i64(arr[259].to_i64, 24, "entry 1 height = 24")
+    test.assert_eq_i64(arr[836].to_i64, 32, "entry 2 width = 32")
+    test.assert_eq_i64(arr[837].to_i64, 32, "entry 2 height = 32")
+    test.assert_eq_i64(arr[1862].to_i64, 64, "entry 3 width = 64")
+    test.assert_eq_i64(arr[1863].to_i64, 64, "entry 3 height = 64")
+
+    # Inspect 64x64 entry (base = 1864): corner (0,0) transparent, chevron tip (29,32) cyan, cursor bar (40,40) light
+    base64: Usize = 1864
+    corner_px = arr[base64]
+    test.assert_eq_i64(corner_px.to_i64, 0, "64x64 top-left corner is transparent outside rounded rect")
+    # Chevron apex at SVG (58,64) -> pixel (29, 32)
+    chev_px = arr[base64 + (32 * 64 + 29).to_usize]
+    chev_a = (chev_px >> 24) & 0xFF
+    chev_b = chev_px & 0xFF
+    test.assert(chev_a == 255 and chev_b > 180, "64x64 chevron apex is opaque bright cyan/blue")
+    # Cursor bar center at SVG (81,81) -> pixel (40, 40)
+    cur_px = arr[base64 + (40 * 64 + 40).to_usize]
+    test.assert_eq_i64(cur_px.to_i64, 0xFFC0CAF5, "64x64 cursor bar matches #C0CAF5")
+    # Status bar active pill at SVG (32,106) -> pixel (16, 53)
+    pill_px = arr[base64 + (53 * 64 + 16).to_usize]
+    test.assert_eq_i64(pill_px.to_i64, 0xFF1793D1, "64x64 status bar pill matches #1793D1")
+
+    fnt.sf_free(icon_opt)
+  end
+end

@@ -3205,6 +3205,7 @@ struct X11Disp
   buf_gen: U32
   wm_delete_atom: U64
   net_wm_name_atom: U64
+  net_wm_icon_atom: U64
   net_wm_state_atom: U64
   net_wm_state_fs_atom: U64
   clipboard_atom: U64
@@ -3574,6 +3575,194 @@ def d_dlopen_homebrew_lib(rel_path: Ptr[U8]) -> Ptr[U8]?
   d_dlopen(&buf[0], dx_rtld_lazy)
 end
 
+# Procedural Shade logo rasterizer matching assets/shade.svg (128x128 viewBox)
+# for EWMH _NET_WM_ICON (straight non-premultiplied ARGB in Xlib 32-bit U64 array).
+@[nogc]
+def x11_icon_in_rrect(px: F64, py: F64, x0: F64, y0: F64, x1: F64, y1: F64, r: F64) -> Bool
+  if px < x0 or px > x1 or py < y0 or py > y1
+    return false
+  end
+  qx = px
+  if qx < x0 + r
+    qx = x0 + r
+  elsif qx > x1 - r
+    qx = x1 - r
+  end
+  qy = py
+  if qy < y0 + r
+    qy = y0 + r
+  elsif qy > y1 - r
+    qy = y1 - r
+  end
+  dx = px - qx
+  dy = py - qy
+  dx * dx + dy * dy <= r * r
+end
+
+@[nogc]
+def x11_icon_dist_sq_seg(px: F64, py: F64, ax: F64, ay: F64, bx: F64, by: F64) -> F64
+  abx = bx - ax
+  aby = by - ay
+  len2 = abx * abx + aby * aby
+  if len2 <= 0.0001
+    dx0 = px - ax
+    dy0 = py - ay
+    return dx0 * dx0 + dy0 * dy0
+  end
+  t = ((px - ax) * abx + (py - ay) * aby) / len2
+  if t < 0.0
+    t = 0.0
+  elsif t > 1.0
+    t = 1.0
+  end
+  cx = ax + abx * t
+  cy = ay + aby * t
+  dx = px - cx
+  dy = py - cy
+  dx * dx + dy * dy
+end
+
+@[nogc]
+def x11_icon_lerp_u32(a: I32, b: I32, t: F64) -> U32
+  tc = t
+  if tc < 0.0
+    tc = 0.0
+  elsif tc > 1.0
+    tc = 1.0
+  end
+  v = (a.to_f64 + (b - a).to_f64 * tc + 0.5).to_i32
+  if v < 0
+    return 0
+  elsif v > 255
+    return 255
+  end
+  v.to_u32
+end
+
+@[nogc]
+def x11_icon_sample_rgb(sx: F64, sy: F64, out_r: Ptr[U32], out_g: Ptr[U32], out_b: Ptr[U32]) -> Bool
+  # Outer rounded rect with 4px stroke (x=6..122, y=6..122, rx=26)
+  if !x11_icon_in_rrect(sx, sy, 6.0, 6.0, 122.0, 122.0, 26.0)
+    return false
+  end
+  # Border stroke #3B4261
+  if !x11_icon_in_rrect(sx, sy, 10.0, 10.0, 118.0, 118.0, 22.0)
+    out_r.* = 0x3B
+    out_g.* = 0x42
+    out_b.* = 0x61
+    return true
+  end
+  # Status bar active pill #1793D1 (x=18..46, y=102..110, rx=4)
+  if x11_icon_in_rrect(sx, sy, 18.0, 102.0, 46.0, 110.0, 4.0)
+    out_r.* = 0x17
+    out_g.* = 0x93
+    out_b.* = 0xD1
+    return true
+  end
+  # Status bar track #24283B (x=18..110, y=102..110, rx=4)
+  if x11_icon_in_rrect(sx, sy, 18.0, 102.0, 110.0, 110.0, 4.0)
+    out_r.* = 0x24
+    out_g.* = 0x28
+    out_b.* = 0x3B
+    return true
+  end
+  # Cursor bar #C0CAF5 (x=66..96, y=76..86, rx=5)
+  if x11_icon_in_rrect(sx, sy, 66.0, 76.0, 96.0, 86.0, 5.0)
+    out_r.* = 0xC0
+    out_g.* = 0xCA
+    out_b.* = 0xF5
+    return true
+  end
+  # Chevron '>' path (34,44)->(58,64)->(34,84), stroke-width 11 (r=5.5, r^2=30.25)
+  if x11_icon_dist_sq_seg(sx, sy, 34.0, 44.0, 58.0, 64.0) <= 30.25 or x11_icon_dist_sq_seg(sx, sy, 58.0, 64.0, 34.0, 84.0) <= 30.25
+    ta = ((sx - 34.0) / 24.0 + (sy - 44.0) / 40.0) * 0.5
+    out_r.* = x11_icon_lerp_u32(0x7D, 0x17, ta)
+    out_g.* = x11_icon_lerp_u32(0xCF, 0x93, ta)
+    out_b.* = x11_icon_lerp_u32(0xFF, 0xD1, ta)
+    return true
+  end
+  # Background linear gradient #1E2030 -> #13141C
+  tb = ((sx - 8.0) + (sy - 8.0)) / 224.0
+  out_r.* = x11_icon_lerp_u32(0x1E, 0x13, tb)
+  out_g.* = x11_icon_lerp_u32(0x20, 0x14, tb)
+  out_b.* = x11_icon_lerp_u32(0x30, 0x1C, tb)
+  true
+end
+
+@[nogc]
+def x11_render_shade_icon_entry(dst: Ptr[U64], offset: Usize, size: I32) -> Usize
+  dst[offset] = size.to_u64
+  dst[offset + 1] = size.to_u64
+  inv_sz = 128.0 / size.to_f64
+  pos = offset + 2
+  y: I32 = 0
+  while y < size
+    x: I32 = 0
+    while x < size
+      hits: U32 = 0
+      sr: U32 = 0
+      sg: U32 = 0
+      sb: U32 = 0
+      sy_i: I32 = 0
+      while sy_i < 4
+        py = (y.to_f64 + (sy_i.to_f64 + 0.5) * 0.25) * inv_sz
+        sx_i: I32 = 0
+        while sx_i < 4
+          px = (x.to_f64 + (sx_i.to_f64 + 0.5) * 0.25) * inv_sz
+          cr: U32 = 0
+          cg: U32 = 0
+          cb: U32 = 0
+          if x11_icon_sample_rgb(px, py, &cr, &cg, &cb)
+            hits += 1
+            sr += cr
+            sg += cg
+            sb += cb
+          end
+          sx_i += 1
+        end
+        sy_i += 1
+      end
+      if hits == 0
+        dst[pos] = 0
+      else
+        a = (hits * 255 + 8) / 16
+        if a > 255
+          a = 255
+        end
+        r = (sr + hits / 2) / hits
+        g = (sg + hits / 2) / hits
+        b = (sb + hits / 2) / hits
+        dst[pos] = ((a << 24) | (r << 16) | (g << 8) | b).to_u64
+      end
+      pos += 1
+      x += 1
+    end
+    y += 1
+  end
+  pos
+end
+
+# Build concatenated 16x16, 24x24, 32x32, and 64x64 EWMH _NET_WM_ICON property payload.
+@[nogc]
+def x11_build_net_wm_icon_data(out_count: Ptr[I32]) -> Ptr[U8]?
+  # Total U64 elements: (2+256) + (2+576) + (2+1024) + (2+4096) = 5960
+  total: Usize = 5960
+  raw_opt = d_calloc(total, 8)
+  if raw_opt == nil
+    out_count.* = 0
+    return nil
+  end
+  raw: Ptr[U8] = raw_opt
+  arr = bitcast[Ptr[U64]](raw)
+  off: Usize = 0
+  off = x11_render_shade_icon_entry(arr, off, 16)
+  off = x11_render_shade_icon_entry(arr, off, 24)
+  off = x11_render_shade_icon_entry(arr, off, 32)
+  off = x11_render_shade_icon_entry(arr, off, 64)
+  out_count.* = off.to_i32
+  raw_opt
+end
+
 @[nogc]
 def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], app_id: Ptr[U8], logical_w: I32, logical_h: I32, fullscreen: Bool) -> Bool
   d_ignore_sigpipe()
@@ -3733,6 +3922,7 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], app_id: Ptr[U8], logical_w: I
     w.wm_delete_atom = atom
     _ = set_proto(dpy, wid, &atom, 1)
     w.net_wm_name_atom = intern(dpy, "_NET_WM_NAME", 0)
+    w.net_wm_icon_atom = intern(dpy, "_NET_WM_ICON", 0)
     w.net_wm_state_atom = intern(dpy, "_NET_WM_STATE", 0)
     w.net_wm_state_fs_atom = intern(dpy, "_NET_WM_STATE_FULLSCREEN", 0)
     w.clipboard_atom = intern(dpy, "CLIPBOARD", 0)
@@ -3745,6 +3935,18 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], app_id: Ptr[U8], logical_w: I
   if w.fn_change_property != nil and w.net_wm_name_atom != 0 and w.utf8_string_atom != 0
     chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
     _ = chg_prop(dpy, wid, w.net_wm_name_atom, w.utf8_string_atom, 8, 0, title, d_cstr_len(title).to_i32)
+  end
+
+  if w.fn_change_property != nil and w.net_wm_icon_atom != 0
+    # Set _NET_WM_ICON (XA_CARDINAL=6, format=32) with 16/24/32/64px Shade icons
+    icon_cnt: I32 = 0
+    icon_opt = x11_build_net_wm_icon_data(&icon_cnt)
+    if icon_opt != nil and icon_cnt > 0
+      icon_buf: Ptr[U8] = icon_opt
+      chg_ico = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
+      _ = chg_ico(dpy, wid, w.net_wm_icon_atom, 6, 32, 0, icon_buf, icon_cnt)
+      d_free(icon_opt)
+    end
   end
 
   if w.fn_change_property != nil

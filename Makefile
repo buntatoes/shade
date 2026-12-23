@@ -19,10 +19,12 @@ test:
 
 install: build
 	@mkdir -p $(PREFIX)/bin $(PREFIX)/share/applications $(PREFIX)/share/icons/hicolor/scalable/apps
-	cp $(BIN) $(PREFIX)/bin/shade
-	chmod +x $(PREFIX)/bin/shade
+	cp $(BIN) $(PREFIX)/bin/shade.new
+	chmod +x $(PREFIX)/bin/shade.new
+	mv -f $(PREFIX)/bin/shade.new $(PREFIX)/bin/shade
 	cp assets/shade.desktop $(PREFIX)/share/applications/shade.desktop
 	cp assets/shade.svg $(PREFIX)/share/icons/hicolor/scalable/apps/shade.svg
+	@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor >/dev/null 2>&1 || true
 
 clean:
 	rm -rf build

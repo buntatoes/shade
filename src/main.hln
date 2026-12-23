@@ -494,6 +494,8 @@ def handle_input(
       cfg.padding_y = reloaded.padding_y
       cfg.scrollback_limit = reloaded.scrollback_limit
       cfg.shell_integration = reloaded.shell_integration
+      cfg.minimum_contrast_x100 = reloaded.minimum_contrast_x100
+      cfg.minimum_contrast_explicit = reloaded.minimum_contrast_explicit
       cfg.shell = reloaded.shell
       ws.shell_cmd = reloaded.shell
       cfg.bg = reloaded.bg

@@ -127,6 +127,134 @@ def dim_rgb(rgb: U32) -> U32
   (r << 16) | (g << 8) | b
 end
 
+# 17-point piecewise-linear sRGB-to-linear luminance lookup scaled to 0..10000.
+@[nogc]
+def srgb_lut17(idx: U32) -> U32
+  if idx == 0
+    return 0
+  elsif idx == 1
+    return 52
+  elsif idx == 2
+    return 144
+  elsif idx == 3
+    return 296
+  elsif idx == 4
+    return 513
+  elsif idx == 5
+    return 802
+  elsif idx == 6
+    return 1170
+  elsif idx == 7
+    return 1620
+  elsif idx == 8
+    return 2159
+  elsif idx == 9
+    return 2789
+  elsif idx == 10
+    return 3515
+  elsif idx == 11
+    return 4342
+  elsif idx == 12
+    return 5271
+  elsif idx == 13
+    return 6308
+  elsif idx == 14
+    return 7454
+  elsif idx == 15
+    return 8714
+  end
+  10000
+end
+
+@[nogc]
+def srgb_chan_lin_10k(c: U32) -> U32
+  if c >= 255
+    return 10000
+  end
+  idx = c >> 4
+  rem = c & 15
+  a = srgb_lut17(idx)
+  b = srgb_lut17(idx + 1)
+  a + ((b - a) * rem) / 16
+end
+
+@[nogc]
+def rgb_rel_lum_10k(rgb: U32) -> U32
+  r = srgb_chan_lin_10k((rgb >> 16) & 0xFF)
+  g = srgb_chan_lin_10k((rgb >> 8) & 0xFF)
+  b = srgb_chan_lin_10k(rgb & 0xFF)
+  (2126 * r + 7152 * g + 722 * b) / 10000
+end
+
+# WCAG 2.1 contrast ratio scaled by 100 (100 = 1.0:1, 450 = 4.5:1, 2100 = 21.0:1).
+@[nogc]
+def rgb_contrast_x100(c1: U32, c2: U32) -> I32
+  l1 = rgb_rel_lum_10k(c1)
+  l2 = rgb_rel_lum_10k(c2)
+  if l1 < l2
+    tmp = l1
+    l1 = l2
+    l2 = tmp
+  end
+  (((l1 + 500) * 100) / (l2 + 500)).to_i32
+end
+
+@[nogc]
+def blend_rgb_255(a: U32, b: U32, t255: U32) -> U32
+  inv = 255 - t255
+  r = ((((a >> 16) & 0xFF) * inv) + (((b >> 16) & 0xFF) * t255) + 127) / 255
+  g = ((((a >> 8) & 0xFF) * inv) + (((b >> 8) & 0xFF) * t255) + 127) / 255
+  bl = (((a & 0xFF) * inv) + ((b & 0xFF) * t255) + 127) / 255
+  (r << 16) | (g << 8) | bl
+end
+
+# Shift foreground toward black or white by the smallest hue-preserving step
+# that achieves min_ratio_x100 against bg (leaving high-contrast pairs intact).
+@[nogc]
+def ensure_fg_contrast(fg: U32, bg: U32, min_ratio_x100: I32) -> U32
+  if min_ratio_x100 <= 100 or fg == bg
+    return fg
+  end
+  if rgb_contrast_x100(fg, bg) >= min_ratio_x100
+    return fg
+  end
+  cr_blk = rgb_contrast_x100(0x000000, bg)
+  cr_wht = rgb_contrast_x100(0xFFFFFF, bg)
+  target: U32 = 0xFFFFFF
+  max_cr = cr_wht
+  if cr_blk >= cr_wht
+    target = 0x000000
+    max_cr = cr_blk
+  end
+  if max_cr <= min_ratio_x100
+    return target
+  end
+  lo: I32 = 0
+  hi: I32 = 255
+  best = target
+  while lo <= hi
+    mid = (lo + hi) / 2
+    cand = blend_rgb_255(fg, target, mid.to_u32)
+    if rgb_contrast_x100(cand, bg) >= min_ratio_x100
+      best = cand
+      hi = mid - 1
+    else
+      lo = mid + 1
+    end
+  end
+  best
+end
+
+@[nogc]
+def is_graphic_cell_cp(cp: U32) -> Bool
+  (cp >= 0x2580 and cp <= 0x259F) or (cp >= 0xE0B0 and cp <= 0xE0D7)
+end
+
+@[nogc]
+def is_cell_clipped_glyph_cp(cp: U32) -> Bool
+  fnt.sf_is_nerd_icon_cp(cp) or (cp >= 0x2500 and cp <= 0x259F) or (cp >= 0xE0B0 and cp <= 0xE0D7)
+end
+
 def render_pane(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
@@ -355,6 +483,7 @@ def render_pane(
       end
       if termmod.term_is_selected(t, x, y)
         fg = cfg.sel_fg
+        bg = cfg.sel_bg
       end
 
       is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
@@ -362,6 +491,14 @@ def render_pane(
       cur_block_cursor = is_cursor and cursor_blink_on and cfg.cursor_style == cfgmod.cursor_block
       if cur_block_cursor
         fg = cfg.cursor_fg
+      elsif cell.cp > 32 and !is_graphic_cell_cp(cell.cp) and fg != bg
+        if cfg.minimum_contrast_explicit
+          if cfg.minimum_contrast_x100 > 100
+            fg = ensure_fg_contrast(fg, bg, cfg.minimum_contrast_x100)
+          end
+        elsif bg != pane_bg
+          fg = ensure_fg_contrast(fg, bg, cfg.minimum_contrast_x100)
+        end
       end
 
       cell_span: I32 = 1
@@ -407,7 +544,13 @@ def render_pane(
         if (cell.flags & termmod.attr_italic) != 0
           st = st | 2
         end
-        fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, cy, span_w, cell.cp, fg, st, cell_cx0, row_cy0, cell_cx1, row_cy1)
+        glyph_cx0 = inner_x0
+        glyph_cx1 = inner_x1
+        if is_cell_clipped_glyph_cp(cell.cp)
+          glyph_cx0 = cell_cx0
+          glyph_cx1 = cell_cx1
+        end
+        fnt.draw_glyph_cell_clipped(fe, pixels, buf_w, buf_h, cx, cy, span_w, cell.cp, fg, st, glyph_cx0, row_cy0, glyph_cx1, row_cy1)
       end
 
       if !is_hidden and (cell.flags & termmod.attr_underline) != 0

@@ -46,6 +46,8 @@ class Config
   widget_gpu_temp: Bool
   widget_sparkline: Bool
   shell_integration: Bool
+  minimum_contrast_x100: I32
+  minimum_contrast_explicit: Bool
   shell: String
   config_path: String
 
@@ -81,6 +83,8 @@ class Config
     @widget_gpu_temp = true
     @widget_sparkline = true
     @shell_integration = true
+    @minimum_contrast_x100 = 500
+    @minimum_contrast_explicit = false
     @shell = ""
     @config_path = ""
 
@@ -497,6 +501,49 @@ def parse_font_size_px(raw: String) -> I32?
   px
 end
 
+def parse_minimum_contrast_x100(raw: String) -> I32?
+  s = str.trim(parse_config_value(raw))
+  if s.len == 0
+    return nil
+  end
+  whole: I32 = 0
+  frac: I32 = 0
+  frac_scale: I32 = 100
+  seen_dot = false
+  has_digit = false
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch >= 48 and ch <= 57
+      has_digit = true
+      d = (ch - 48).to_i32
+      if !seen_dot
+        if whole < 1000
+          whole = whole * 10 + d
+        end
+      elsif frac_scale > 1
+        frac_scale = frac_scale / 10
+        frac = frac + d * frac_scale
+      end
+    elsif ch == 46 and !seen_dot
+      seen_dot = true
+    else
+      return nil
+    end
+    i += 1
+  end
+  if !has_digit
+    return nil
+  end
+  v = whole * 100 + frac
+  if v < 100
+    v = 100
+  elsif v > 2100
+    v = 2100
+  end
+  v
+end
+
 def parse_opacity_pct(raw: String) -> I32?
   s = str.trim(parse_config_value(raw))
   if s.len == 0
@@ -719,6 +766,12 @@ def apply_config_text(cfg: Config, text: String) -> Void
       parse_widget_tokens(cfg, v)
     elsif k == "shell-integration"
       cfg.shell_integration = parse_bool_cfg(v)
+    elsif k == "minimum-contrast"
+      mc = parse_minimum_contrast_x100(v)
+      if mc != nil
+        cfg.minimum_contrast_x100 = mc
+        cfg.minimum_contrast_explicit = true
+      end
     elsif k == "shell" or k == "command"
       cfg.shell = v
     elsif k == "background"
