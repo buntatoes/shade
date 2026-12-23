@@ -72,7 +72,7 @@ class Config
     @cursor_style = cursor_block
     @cursor_blink = true
     @status_bar = bar_bottom
-    @os_logo_mode = os_logo_none
+    @os_logo_mode = os_logo_prompt
     @bg_opacity_pct = 100
     @widget_position = widget_inline
     @widget_cpu = true

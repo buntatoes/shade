@@ -605,8 +605,27 @@ def test_shell_prompt_safety_and_hook_preservation() -> Void
   test.assert(str.contains(zshrc, "SHADE_ORIG_ZDOTDIR"), "zshrc restores original ZDOTDIR")
   test.assert(str.contains(zshrc, "]133;D;%d"), "zshrc emits OSC 133;D")
   test.assert(str.contains(zshrc, "%{${__sp_e}["), "zshrc wraps escapes in %{...%}")
+  test.assert(!str.contains(zshrc, ";48;2;"), "floating zsh prompt has no solid background pills")
+  test.assert(!str.contains(zshrc, shp.cp_to_utf8_str(sp.icon_pl_right)), "floating zsh prompt has no Powerline triangles")
+  test.assert(str.contains(zshrc, shp.cp_to_utf8_str(0x276F)), "floating zsh prompt uses chevron indicator")
   test.assert(!str.contains(zshrc, "|| (( SHADE_CPU"), "zshrc fixed &&/|| precedence bug")
   test.assert(str.contains(zshrc, "precmd_functions+=(__shade_precmd)"), "zshrc appends precmd cleanly")
+
+  # Verify dynamic OS/distro detection across platforms and /etc/os-release variants
+  os_deb = sp.parse_os_release_identity("linux", "ID=debian\nVERSION_ID=\"12\"\n")
+  test.assert_eq_i64(os_deb.icon_cp.to_i64, sp.icon_debian.to_i64, "detects Debian icon")
+  os_fbsd = sp.parse_os_release_identity("freebsd", "")
+  test.assert_eq_i64(os_fbsd.icon_cp.to_i64, sp.icon_freebsd.to_i64, "detects FreeBSD icon")
+  os_arch = sp.parse_os_release_identity("linux", "ID=arch\n")
+  test.assert_eq_i64(os_arch.icon_cp.to_i64, sp.icon_arch.to_i64, "detects Arch icon")
+  os_fed = sp.parse_os_release_identity("linux", "ID=bazzite\nID_LIKE=fedora\n")
+  test.assert_eq_i64(os_fed.icon_cp.to_i64, sp.icon_fedora.to_i64, "detects Fedora derivative icon")
+  os_sol = sp.parse_os_release_identity("linux", "ID=solus\n")
+  test.assert_eq_i64(os_sol.icon_cp.to_i64, sp.icon_solus.to_i64, "detects Solus icon")
+  os_mac = sp.parse_os_release_identity("macos", "")
+  test.assert_eq_i64(os_mac.icon_cp.to_i64, sp.icon_apple.to_i64, "detects macOS icon")
+  os_like = sp.parse_os_release_identity("linux", "ID=customdist\nID_LIKE=\"ubuntu debian\"\n")
+  test.assert_eq_i64(os_like.icon_cp.to_i64, sp.icon_ubuntu.to_i64, "falls back to ID_LIKE family icon")
 
   # Verify bash rcfile syntax with real `bash -n`
   chk = proc.run_argv("bash", ["-n", rc_path])

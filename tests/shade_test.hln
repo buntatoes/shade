@@ -290,9 +290,9 @@ end
 def test_ghostty_config_parser() -> Void
   c = cfgmod.Config.new()
   test.assert_eq_i64(c.bg_opacity_pct.to_i64, 100, "default opaque 100%")
-  test.assert_eq_i64(c.os_logo_mode.to_i64, cfgmod.os_logo_none.to_i64, "default os logo none")
+  test.assert_eq_i64(c.os_logo_mode.to_i64, cfgmod.os_logo_prompt.to_i64, "default os logo prompt")
   test.assert(!cfgmod.cfg_show_logo_bar(c), "bar logo hidden by default")
-  test.assert(!cfgmod.cfg_show_logo_prompt(c), "prompt logo hidden by default")
+  test.assert(cfgmod.cfg_show_logo_prompt(c), "prompt logo shown by default")
 
   cfgmod.apply_config_text(c, "theme = dracula\nfont-size = 18\nscroll-lines = 5\ncursor-style = bar\ncursor-style-blink = false\nstatus-bar = top\nbackground-opacity = 0.85\nshow-os-logo = bar\npalette = 4=#123456\n")
   test.assert_eq_i64(c.bg.to_i64, 0x282A36, "dracula bg")

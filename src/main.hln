@@ -20,7 +20,7 @@ import "telemetry" as telmod
 import "term" as termmod
 import "workspace" as wsmod
 
-const shade_version: String = "0.1.2"
+const shade_version: String = "0.1.3"
 
 def print_help() -> Void
   puts("shade #{shade_version} — fast native terminal emulator written in H")

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
-# Built-in inline Powerline shell prompt right at the cursor:
-# [ OS Logo ]>[ Dir ]>[ Git ]>[ CPU% ]>[ RAM ]>[ CPU°C ]>[ GPU°C ]>
+# Built-in minimal floating shell prompt right at the cursor:
+# <OS Logo>  <Home/Dir>  <Git>  <CPU%>  <RAM>  <CPU°C>  <GPU°C>
+# ❯
 # Reads live telemetry from /tmp/shade-tel-<uid>.env with zero subprocess forks.
 
 import "std/fs" as fs
@@ -95,7 +96,7 @@ def write_file_atomic_private(dst: String, content: String) -> Void
 end
 
 # Write per-user bash rcfile sourcing ~/.bashrc first, then rendering Shade's
-# inline Powerline prompt with OS logo, directory, git branch, CPU, RAM, and temps.
+# minimal floating-icon prompt with OS logo, directory, git branch, CPU, RAM, and temps.
 def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   uid = sp_getuid()
   rt_dir = telmod.telemetry_runtime_dir()
@@ -111,19 +112,16 @@ def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   temp_icon = cp_to_utf8_str(telmod.icon_temp)
   gpu_icon = cp_to_utf8_str(telmod.icon_gpu)
   deg_sym = cp_to_utf8_str(0x00B0)
-  pl_tri = cp_to_utf8_str(sp.icon_pl_right)
+  prompt_sym = cp_to_utf8_str(0x276F)
 
   c_os = rgb_str(os_id.accent_rgb)
-  c_dir = rgb_str(cfgmod.blend_rgb_u32(cfg.bg, cfg.accent, 26))
-  c_git = rgb_str(cfg.palette[2])
-  c_pill1 = rgb_str(cfg.bar_pill_bg)
-  c_pill2 = rgb_str(cfgmod.blend_rgb_u32(cfg.bar_pill_bg, cfg.bg, 35))
+  c_acc = rgb_str(cfg.accent)
+  c_git = rgb_str(cfg.palette[5])
   c_cool = rgb_str(cfg.palette[6])
   c_ok = rgb_str(cfg.palette[2])
   c_warn = rgb_str(cfg.palette[3])
   c_hot = rgb_str(cfg.palette[1])
   c_fg = rgb_str(cfg.fg)
-  c_dark = "17;18;24"
 
   w_cpu = bool_flag(cfg.widget_cpu)
   w_ram = bool_flag(cfg.widget_ram)
@@ -178,26 +176,26 @@ def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  done\n"
   s = s + "}\n"
   s = s + "__shade_seg() {\n"
-  s = s + "  local bg=\"$1\" fg=\"$2\" bold=\"$3\" txt=\"$4\"\n"
+  s = s + "  local fg=\"$1\" bold=\"$2\" txt=\"$3\"\n"
   s = s + "  txt=\"${txt//$'\\r'/}\"\n"
   s = s + "  txt=\"${txt//$'\\n'/}\"\n"
   s = s + "  txt=\"${txt//$'\\e'/}\"\n"
   s = s + "  txt=\"${txt//$'\\a'/}\"\n"
-  s = s + "  if [[ -n \"$__sp_prev\" ]]; then\n"
-  s = s + "    __sp_out+=\"\\[${__sp_e}[0;38;2;${__sp_prev};48;2;${bg}m\\]#{pl_tri}\"\n"
+  s = s + "  if [[ -n \"$__sp_out\" ]]; then\n"
+  s = s + "    __sp_out+=\"  \"\n"
   s = s + "  fi\n"
   s = s + "  local sty=\"0\"\n"
   s = s + "  [[ \"$bold\" == \"1\" ]] && sty=\"1\"\n"
-  s = s + "  __sp_out+=\"\\[${__sp_e}[${sty};38;2;${fg};48;2;${bg}m\\] \"\n"
+  s = s + "  __sp_out+=\"\\[${__sp_e}[${sty};38;2;${fg}m\\]\"\n"
   s = s + "  if shopt -q promptvars; then\n"
   s = s + "    __sp_segs[__sp_idx]=\"$txt\"\n"
-  s = s + "    __sp_out+=\"\\${__sp_segs[${__sp_idx}]} \"\n"
+  s = s + "    __sp_out+=\"\\${__sp_segs[${__sp_idx}]}\"\n"
   s = s + "    __sp_idx=$(( __sp_idx + 1 ))\n"
   s = s + "  else\n"
   s = s + "    txt=\"${txt//\\\\/\\\\\\\\}\"\n"
-  s = s + "    __sp_out+=\"${txt} \"\n"
+  s = s + "    __sp_out+=\"${txt}\"\n"
   s = s + "  fi\n"
-  s = s + "  __sp_prev=\"$bg\"\n"
+  s = s + "  __sp_out+=\"\\[${__sp_e}[0m\\]\"\n"
   s = s + "}\n"
   s = s + "__shade_prompt() {\n"
   s = s + "  local ec=$?\n"
@@ -251,41 +249,41 @@ def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  __shade_git_branch\n"
   s = s + "  local br=\"$__sp_br\"\n"
   s = s + "  __sp_out=\"\"\n"
-  s = s + "  __sp_prev=\"\"\n"
   s = s + "  __sp_segs=()\n"
   s = s + "  __sp_idx=0\n"
   if cfgmod.cfg_show_logo_prompt(cfg)
-    s = s + "  __shade_seg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+    s = s + "  __shade_seg '#{c_os}' 1 '#{os_icon}'\n"
   end
-  s = s + "  __shade_seg '#{c_dir}' '#{c_fg}' 1 \"${di} ${wd}\"\n"
+  s = s + "  __shade_seg '#{c_fg}' 1 \"${di} ${wd}\"\n"
   s = s + "  if [[ -n \"$br\" ]]; then\n"
-  s = s + "    __shade_seg '#{c_git}' '#{c_dark}' 1 \"#{git_icon} ${br}\"\n"
+  s = s + "    __shade_seg '#{c_git}' 1 \"#{git_icon} ${br}\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_cpu}' == '1' ]]; then\n"
   s = s + "    local cf='#{c_ok}'\n"
   s = s + "    if (( SHADE_CPU >= 85 )); then cf='#{c_hot}'; elif (( SHADE_CPU >= 60 )); then cf='#{c_warn}'; fi\n"
-  s = s + "    __shade_seg '#{c_pill1}' \"$cf\" 0 \"#{cpu_icon} ${SHADE_CPU}%\"\n"
+  s = s + "    __shade_seg \"$cf\" 0 \"#{cpu_icon} ${SHADE_CPU}%\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_ram}' == '1' && -n \"$SHADE_RAM\" ]]; then\n"
   s = s + "    local rf='#{c_fg}'\n"
   s = s + "    if (( SHADE_RAMP >= 85 )); then rf='#{c_hot}'; elif (( SHADE_RAMP >= 65 )); then rf='#{c_warn}'; fi\n"
-  s = s + "    __shade_seg '#{c_pill2}' \"$rf\" 0 \"#{ram_icon} ${SHADE_RAM}\"\n"
+  s = s + "    __shade_seg \"$rf\" 0 \"#{ram_icon} ${SHADE_RAM}\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_ct}' == '1' && SHADE_CT -gt 0 ]]; then\n"
   s = s + "    local tf='#{c_cool}'\n"
   s = s + "    if (( SHADE_CT >= 80 )); then tf='#{c_hot}'; elif (( SHADE_CT >= 65 )); then tf='#{c_warn}'; fi\n"
-  s = s + "    __shade_seg '#{c_pill1}' \"$tf\" 0 \"#{temp_icon} ${SHADE_CT}#{deg_sym}C\"\n"
+  s = s + "    __shade_seg \"$tf\" 0 \"#{temp_icon} ${SHADE_CT}#{deg_sym}C\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_gt}' == '1' && SHADE_GT -gt 0 ]]; then\n"
   s = s + "    local gf='#{c_cool}'\n"
   s = s + "    if (( SHADE_GT >= 80 )); then gf='#{c_hot}'; elif (( SHADE_GT >= 65 )); then gf='#{c_warn}'; fi\n"
-  s = s + "    __shade_seg '#{c_pill2}' \"$gf\" 0 \"#{gpu_icon} ${SHADE_GT}#{deg_sym}C\"\n"
+  s = s + "    __shade_seg \"$gf\" 0 \"#{gpu_icon} ${SHADE_GT}#{deg_sym}C\"\n"
   s = s + "  fi\n"
+  s = s + "  local pc='#{c_acc}'\n"
   s = s + "  if (( ec != 0 )); then\n"
-  s = s + "    __shade_seg '#{c_hot}' '#{c_dark}' 1 \"!${ec}\"\n"
+  s = s + "    __shade_seg '#{c_hot}' 1 \"!${ec}\"\n"
+  s = s + "    pc='#{c_hot}'\n"
   s = s + "  fi\n"
-  s = s + "  __sp_out+=\"\\[${__sp_e}[0;38;2;${__sp_prev}m\\]#{pl_tri}\\[${__sp_e}[0m\\] \"\n"
-  s = s + "  PS1=\"$__sp_out\"\n"
+  s = s + "  PS1=\"${__sp_out}\\n\\[${__sp_e}[1;38;2;${pc}m\\]#{prompt_sym}\\[${__sp_e}[0m\\] \"\n"
   s = s + "}\n"
   s = s + "PROMPT_COMMAND='__shade_prompt'\n"
 
@@ -294,7 +292,7 @@ def write_bash_init(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
 end
 
 # Write per-user ZDOTDIR (.zshenv + .zshrc) restoring original ZDOTDIR and sourcing
-# user's startup files first, then rendering Shade's inline Powerline prompt.
+# user's startup files first, then rendering Shade's minimal floating-icon prompt.
 def write_zsh_zdotdir(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   uid = sp_getuid()
   rt_dir = telmod.telemetry_runtime_dir()
@@ -316,19 +314,16 @@ def write_zsh_zdotdir(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   temp_icon = cp_to_utf8_str(telmod.icon_temp)
   gpu_icon = cp_to_utf8_str(telmod.icon_gpu)
   deg_sym = cp_to_utf8_str(0x00B0)
-  pl_tri = cp_to_utf8_str(sp.icon_pl_right)
+  prompt_sym = cp_to_utf8_str(0x276F)
 
   c_os = rgb_str(os_id.accent_rgb)
-  c_dir = rgb_str(cfgmod.blend_rgb_u32(cfg.bg, cfg.accent, 26))
-  c_git = rgb_str(cfg.palette[2])
-  c_pill1 = rgb_str(cfg.bar_pill_bg)
-  c_pill2 = rgb_str(cfgmod.blend_rgb_u32(cfg.bar_pill_bg, cfg.bg, 35))
+  c_acc = rgb_str(cfg.accent)
+  c_git = rgb_str(cfg.palette[5])
   c_cool = rgb_str(cfg.palette[6])
   c_ok = rgb_str(cfg.palette[2])
   c_warn = rgb_str(cfg.palette[3])
   c_hot = rgb_str(cfg.palette[1])
   c_fg = rgb_str(cfg.fg)
-  c_dark = "17;18;24"
 
   w_cpu = bool_flag(cfg.widget_cpu)
   w_ram = bool_flag(cfg.widget_ram)
@@ -376,26 +371,26 @@ def write_zsh_zdotdir(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  done\n"
   s = s + "}\n"
   s = s + "__shade_zseg() {\n"
-  s = s + "  local bg=\"$1\" fg=\"$2\" bold=\"$3\" txt=\"$4\"\n"
+  s = s + "  local fg=\"$1\" bold=\"$2\" txt=\"$3\"\n"
   s = s + "  txt=\"${txt//$'\\r'/}\"\n"
   s = s + "  txt=\"${txt//$'\\n'/}\"\n"
   s = s + "  txt=\"${txt//$'\\e'/}\"\n"
   s = s + "  txt=\"${txt//$'\\a'/}\"\n"
   s = s + "  txt=\"${txt//\\%/%%}\"\n"
-  s = s + "  if [[ -n \"$__sp_prev\" ]]; then\n"
-  s = s + "    __sp_out+=\"%{${__sp_e}[0;38;2;${__sp_prev};48;2;${bg}m%}#{pl_tri}\"\n"
+  s = s + "  if [[ -n \"$__sp_out\" ]]; then\n"
+  s = s + "    __sp_out+=\"  \"\n"
   s = s + "  fi\n"
   s = s + "  local sty=\"0\"\n"
   s = s + "  [[ \"$bold\" == \"1\" ]] && sty=\"1\"\n"
-  s = s + "  __sp_out+=\"%{${__sp_e}[${sty};38;2;${fg};48;2;${bg}m%} \"\n"
+  s = s + "  __sp_out+=\"%{${__sp_e}[${sty};38;2;${fg}m%}\"\n"
   s = s + "  if [[ -o prompt_subst ]]; then\n"
   s = s + "    __sp_zidx=$(( __sp_zidx + 1 ))\n"
   s = s + "    __sp_zsegs[__sp_zidx]=\"$txt\"\n"
-  s = s + "    __sp_out+=\"\\${__sp_zsegs[${__sp_zidx}]} \"\n"
+  s = s + "    __sp_out+=\"\\${__sp_zsegs[${__sp_zidx}]}\"\n"
   s = s + "  else\n"
-  s = s + "    __sp_out+=\"${txt} \"\n"
+  s = s + "    __sp_out+=\"${txt}\"\n"
   s = s + "  fi\n"
-  s = s + "  __sp_prev=\"$bg\"\n"
+  s = s + "  __sp_out+=\"%{${__sp_e}[0m%}\"\n"
   s = s + "}\n"
   s = s + "__shade_precmd() {\n"
   s = s + "  local ec=$?\n"
@@ -439,37 +434,39 @@ def write_zsh_zdotdir(os_id: sp.OsIdentity, cfg: cfgmod.Config) -> String
   s = s + "  __shade_git_branch\n"
   s = s + "  local br=\"$__sp_br\"\n"
   s = s + "  __sp_out=\"\"\n"
-  s = s + "  __sp_prev=\"\"\n"
   s = s + "  __sp_zsegs=()\n"
   s = s + "  __sp_zidx=0\n"
   if cfgmod.cfg_show_logo_prompt(cfg)
-    s = s + "  __shade_zseg '#{c_os}' '#{c_dark}' 1 '#{os_icon}'\n"
+    s = s + "  __shade_zseg '#{c_os}' 1 '#{os_icon}'\n"
   end
-  s = s + "  __shade_zseg '#{c_dir}' '#{c_fg}' 1 \"${di} ${wd}\"\n"
-  s = s + "  [[ -n \"$br\" ]] && __shade_zseg '#{c_git}' '#{c_dark}' 1 \"#{git_icon} ${br}\"\n"
+  s = s + "  __shade_zseg '#{c_fg}' 1 \"${di} ${wd}\"\n"
+  s = s + "  [[ -n \"$br\" ]] && __shade_zseg '#{c_git}' 1 \"#{git_icon} ${br}\"\n"
   s = s + "  if [[ '#{w_cpu}' == '1' ]]; then\n"
   s = s + "    local cf='#{c_ok}'\n"
   s = s + "    if (( SHADE_CPU >= 85 )); then cf='#{c_hot}'; elif (( SHADE_CPU >= 60 )); then cf='#{c_warn}'; fi\n"
-  s = s + "    __shade_zseg '#{c_pill1}' \"$cf\" 0 \"#{cpu_icon} ${SHADE_CPU}%\"\n"
+  s = s + "    __shade_zseg \"$cf\" 0 \"#{cpu_icon} ${SHADE_CPU}%\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_ram}' == '1' && -n \"$SHADE_RAM\" ]]; then\n"
   s = s + "    local rf='#{c_fg}'\n"
   s = s + "    if (( SHADE_RAMP >= 85 )); then rf='#{c_hot}'; elif (( SHADE_RAMP >= 65 )); then rf='#{c_warn}'; fi\n"
-  s = s + "    __shade_zseg '#{c_pill2}' \"$rf\" 0 \"#{ram_icon} ${SHADE_RAM}\"\n"
+  s = s + "    __shade_zseg \"$rf\" 0 \"#{ram_icon} ${SHADE_RAM}\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_ct}' == '1' && SHADE_CT -gt 0 ]]; then\n"
   s = s + "    local tf='#{c_cool}'\n"
   s = s + "    if (( SHADE_CT >= 80 )); then tf='#{c_hot}'; elif (( SHADE_CT >= 65 )); then tf='#{c_warn}'; fi\n"
-  s = s + "    __shade_zseg '#{c_pill1}' \"$tf\" 0 \"#{temp_icon} ${SHADE_CT}#{deg_sym}C\"\n"
+  s = s + "    __shade_zseg \"$tf\" 0 \"#{temp_icon} ${SHADE_CT}#{deg_sym}C\"\n"
   s = s + "  fi\n"
   s = s + "  if [[ '#{w_gt}' == '1' && SHADE_GT -gt 0 ]]; then\n"
   s = s + "    local gf='#{c_cool}'\n"
   s = s + "    if (( SHADE_GT >= 80 )); then gf='#{c_hot}'; elif (( SHADE_GT >= 65 )); then gf='#{c_warn}'; fi\n"
-  s = s + "    __shade_zseg '#{c_pill2}' \"$gf\" 0 \"#{gpu_icon} ${SHADE_GT}#{deg_sym}C\"\n"
+  s = s + "    __shade_zseg \"$gf\" 0 \"#{gpu_icon} ${SHADE_GT}#{deg_sym}C\"\n"
   s = s + "  fi\n"
-  s = s + "  (( ec != 0 )) && __shade_zseg '#{c_hot}' '#{c_dark}' 1 \"!${ec}\"\n"
-  s = s + "  __sp_out+=\"%{${__sp_e}[0;38;2;${__sp_prev}m%}#{pl_tri}%{${__sp_e}[0m%} \"\n"
-  s = s + "  PROMPT=\"$__sp_out\"\n"
+  s = s + "  local pc='#{c_acc}'\n"
+  s = s + "  if (( ec != 0 )); then\n"
+  s = s + "    __shade_zseg '#{c_hot}' 1 \"!${ec}\"\n"
+  s = s + "    pc='#{c_hot}'\n"
+  s = s + "  fi\n"
+  s = s + "  PROMPT=\"${__sp_out}\"$'\\n'\"%{${__sp_e}[1;38;2;${pc}m%}#{prompt_sym}%{${__sp_e}[0m%} \"\n"
   s = s + "}\n"
   s = s + "if (( ${precmd_functions[(Ie)__shade_precmd]} == 0 )); then\n"
   s = s + "  precmd_functions+=(__shade_precmd)\n"

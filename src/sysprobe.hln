@@ -202,12 +202,12 @@ def parse_os_release_identity(os_name: String, raw: String) -> OsIdentity
     id.label = "omarchy"
     id.icon_cp = icon_arch
     id.accent_rgb = 0x1793D1
-  elsif parsed_id == "arch" or parsed_id == "archarm" or parsed_id == "archcraft"
-    id.distro_id = "arch"
-    id.label = "arch"
+  elsif parsed_id == "arch" or parsed_id == "archarm" or parsed_id == "archcraft" or parsed_id == "steamos"
+    id.distro_id = parsed_id
+    id.label = parsed_id
     id.icon_cp = icon_arch
     id.accent_rgb = 0x1793D1
-  elsif parsed_id == "fedora" or parsed_id == "nobara" or parsed_id == "bazzite" or parsed_id == "ultramarine"
+  elsif parsed_id == "fedora" or parsed_id == "nobara" or parsed_id == "bazzite" or parsed_id == "ultramarine" or parsed_id == "aurora" or parsed_id == "bluefin"
     id.distro_id = parsed_id
     id.label = parsed_id
     id.icon_cp = icon_fedora
@@ -257,7 +257,7 @@ def parse_os_release_identity(os_name: String, raw: String) -> OsIdentity
     id.label = "raspbian"
     id.icon_cp = icon_raspbian
     id.accent_rgb = 0xC51A4A
-  elsif parsed_id == "debian" or parsed_id == "mx" or parsed_id == "antix"
+  elsif parsed_id == "debian" or parsed_id == "mx" or parsed_id == "antix" or parsed_id == "tails"
     id.distro_id = parsed_id
     id.label = parsed_id
     id.icon_cp = icon_debian

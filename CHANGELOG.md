@@ -2,12 +2,16 @@
 
 All notable changes to `shade` are documented in this file.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-23
 
 ### Added
 - Built-in `h-crimson` (`h-obsidian` / `h`) theme preset in `src/config.hln`.
 - Fontconfig (`libfontconfig.so.1`) font resolution and Debian `/usr/share/fonts/truetype/` lookup paths in `src/font.hln`.
 - Standard terminal CLI flags (`-x`, `-T`/`--title <text>`, `--dir <path>`, `--working-directory`, `--app-id <id>`) and multi-argument shell-safe `exec` quoting for `-e`/`-x`/`--` in `src/main.hln`.
+
+### Changed
+- Made the minimal floating-icon shell prompt (OS icon, home/folder path, git branch, floating telemetry, and `❯` input line with zero Powerline ribbon bars) and `show-os-logo = prompt` (prompt line only, hidden on the bottom status bar) the default in `src/shell_prompt.hln` and `src/config.hln`.
+- Expanded `/etc/os-release` exact distro matching in `src/sysprobe.hln` (`aurora`, `bluefin`, `steamos`, `tails`) alongside existing Linux, BSD, macOS, Windows, and `ID_LIKE` detection.
 
 ### Fixed
 - Set X11 `WM_CLASS` (`<app_id>\0Shade\0`) in `src/display.hln` so desktop environments, compositors, and window managers match `shade` windows consistently.
