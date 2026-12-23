@@ -3537,7 +3537,7 @@ def d_dlopen_homebrew_lib(rel_path: Ptr[U8]) -> Ptr[U8]?
 end
 
 @[nogc]
-def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I32, fullscreen: Bool) -> Bool
+def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], app_id: Ptr[U8], logical_w: I32, logical_h: I32, fullscreen: Bool) -> Bool
   d_ignore_sigpipe()
   w.* = x11_disp_empty()
   if !d_env_nonempty("DISPLAY")
@@ -3707,6 +3707,38 @@ def x11_disp_open(w: Ptr[X11Disp], title: Ptr[U8], logical_w: I32, logical_h: I3
   if w.fn_change_property != nil and w.net_wm_name_atom != 0 and w.utf8_string_atom != 0
     chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
     _ = chg_prop(dpy, wid, w.net_wm_name_atom, w.utf8_string_atom, 8, 0, title, d_cstr_len(title).to_i32)
+  end
+
+  if w.fn_change_property != nil
+    # Set WM_CLASS (XA_WM_CLASS=67, XA_STRING=31) as "<app_id>\0Shade\0"
+    chg_cls = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](w.fn_change_property)
+    wmc = StaticArray[U8, 128].zero()
+    alen = d_cstr_len(app_id)
+    pos: Usize = 0
+    if alen == 0 or alen > 64
+      wmc[0] = 115 # 's'
+      wmc[1] = 104 # 'h'
+      wmc[2] = 97  # 'a'
+      wmc[3] = 100 # 'd'
+      wmc[4] = 101 # 'e'
+      pos = 5
+    else
+      ai: Usize = 0
+      while ai < alen
+        wmc[ai] = app_id[ai]
+        ai += 1
+      end
+      pos = alen
+    end
+    wmc[pos] = 0
+    pos += 1
+    wmc[pos] = 83  # 'S'
+    wmc[pos + 1] = 104 # 'h'
+    wmc[pos + 2] = 97  # 'a'
+    wmc[pos + 3] = 100 # 'd'
+    wmc[pos + 4] = 101 # 'e'
+    wmc[pos + 5] = 0
+    _ = chg_cls(dpy, wid, 67, 31, 8, 0, &wmc[0], (pos + 6).to_i32)
   end
 
   xkb_opt = d_dlopen("libxkbcommon.so.0", dx_rtld_lazy)
@@ -4274,14 +4306,14 @@ def disp_open(w: Ptr[DispWindow], title: Ptr[U8], app_id: Ptr[U8], width: I32, h
       return true
     end
     if requested == hlev.DisplayBackend.auto and has_x11
-      if x11_disp_open(&w.x11, title, width, height, false)
+      if x11_disp_open(&w.x11, title, app_id, width, height, false)
         w.backend = hlev.DisplayBackend.x11
         return true
       end
     end
     return false
   elsif first == hlev.DisplayBackend.x11
-    if x11_disp_open(&w.x11, title, width, height, false)
+    if x11_disp_open(&w.x11, title, app_id, width, height, false)
       w.backend = hlev.DisplayBackend.x11
       return true
     end

@@ -449,3 +449,15 @@ def test_telemetry_parsers() -> Void
   test.assert_eq_i64(telmod.parse_millideg_c("45250\n").to_i64, 45, "millideg temp")
   test.assert_eq_i64(telmod.spark_cp_for_pct(100).to_i64, 0x2588, "sparkline full bar")
 end
+
+def test_h_crimson_theme_and_fontconfig() -> Void
+  cfg = cfgmod.Config.new()
+  cfgmod.apply_config_text(cfg, "theme = h-crimson\n")
+  test.assert_eq_i64(cfg.bg.to_i64, 0x08080A, "h-crimson bg")
+  test.assert_eq_i64(cfg.fg.to_i64, 0xF4F4F6, "h-crimson fg")
+  test.assert_eq_i64(cfg.accent.to_i64, 0xD61B48, "h-crimson accent")
+  test.assert_eq_i64(cfg.cursor_bg.to_i64, 0xFF4774, "h-crimson cursor")
+
+  fc_mono = fnt.sf_fontconfig_match("monospace:style=Regular", "")
+  test.assert(fc_mono != nil, "fontconfig resolves monospace")
+end

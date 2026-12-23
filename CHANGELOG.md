@@ -2,6 +2,16 @@
 
 All notable changes to `shade` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Built-in `h-crimson` (`h-obsidian` / `h`) theme preset in `src/config.hln`.
+- Fontconfig (`libfontconfig.so.1`) font resolution and Debian `/usr/share/fonts/truetype/` lookup paths in `src/font.hln`.
+- Standard terminal CLI flags (`-x`, `-T`/`--title <text>`, `--dir <path>`, `--working-directory`, `--app-id <id>`) and multi-argument shell-safe `exec` quoting for `-e`/`-x`/`--` in `src/main.hln`.
+
+### Fixed
+- Set X11 `WM_CLASS` (`<app_id>\0Shade\0`) in `src/display.hln` so desktop environments, compositors, and window managers match `shade` windows consistently.
+
 ## [0.1.2] - 2026-12-19
 
 ### Changed

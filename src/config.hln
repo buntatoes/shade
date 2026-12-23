@@ -328,6 +328,30 @@ def apply_theme_preset(cfg: Config, name_in: String) -> Void
     cfg.palette[13] = 0xB48EAD
     cfg.palette[14] = 0x8FBCBB
     cfg.palette[15] = 0xECEFF4
+  elsif name == "h-crimson" or name == "h-obsidian" or name == "h"
+    cfg.bg = 0x08080A
+    cfg.fg = 0xF4F4F6
+    cfg.accent = 0xD61B48
+    cfg.cursor_bg = 0xFF4774
+    cfg.cursor_fg = 0x08080A
+    cfg.sel_bg = 0x4A1525
+    cfg.sel_fg = 0xF4F4F6
+    cfg.palette[0] = 0x131319
+    cfg.palette[1] = 0xFF6B8F
+    cfg.palette[2] = 0xB8F28A
+    cfg.palette[3] = 0xFFCB77
+    cfg.palette[4] = 0x60A5FA
+    cfg.palette[5] = 0xF472B6
+    cfg.palette[6] = 0x14B8A6
+    cfg.palette[7] = 0xD4D4DC
+    cfg.palette[8] = 0x52525E
+    cfg.palette[9] = 0xFF4774
+    cfg.palette[10] = 0x6EE7B7
+    cfg.palette[11] = 0xFFD166
+    cfg.palette[12] = 0x93C5FD
+    cfg.palette[13] = 0xFF8FA8
+    cfg.palette[14] = 0x2DD4BF
+    cfg.palette[15] = 0xF4F4F6
   else
     # Tokyo Night (default)
     cfg.bg = 0x1A1B26

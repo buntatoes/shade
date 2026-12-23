@@ -29,7 +29,7 @@ def print_help() -> Void
   puts("")
   puts("Options:")
   puts("  --config=<path>        Load custom Ghostty-style config file")
-  puts("  --theme=<name>         Theme preset (auto, tokyo-night, catppuccin-mocha, gruvbox-dark, dracula, nord)")
+  puts("  --theme=<name>         Theme preset (auto, tokyo-night, catppuccin-mocha, gruvbox-dark, dracula, nord, h-crimson)")
   puts("  --font-size=<px>       Initial font size in pixels (8..40)")
   puts("  --shell=<path>         Shell executable override")
   puts("  --dir=<path>           Initial working directory")
@@ -1018,6 +1018,25 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
   1
 end
 
+def shell_quote_arg(s: String) -> String
+  out = Array[U8].new()
+  out.push(39) # '\''
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 39
+      out.push(39)
+      out.push(92)
+      out.push(39)
+      out.push(39)
+    else
+      out.push(s[i])
+    end
+    i += 1
+  end
+  out.push(39)
+  out.as_slice.to_string
+end
+
 def main() -> I32
   args = env.args()
   cfg_path = ""
@@ -1053,12 +1072,28 @@ def main() -> I32
       shell_override = a.slice(8, a.len).to_string
     elsif str.starts_with(a, "--dir=")
       init_dir = a.slice(6, a.len).to_string
+    elsif a == "--dir" and i + 1 < args.len
+      i += 1
+      init_dir = args[i]
+    elsif str.starts_with(a, "--working-directory=")
+      init_dir = a.slice(20, a.len).to_string
+    elsif a == "--working-directory" and i + 1 < args.len
+      i += 1
+      init_dir = args[i]
     elsif str.starts_with(a, "--title=")
       init_title = a.slice(8, a.len).to_string
+    elsif (a == "-T" or a == "--title") and i + 1 < args.len
+      i += 1
+      init_title = args[i]
     elsif str.starts_with(a, "--app-id=")
       aid = a.slice(9, a.len).to_string
       if aid.len > 0
         app_id = aid
+      end
+    elsif a == "--app-id" and i + 1 < args.len
+      i += 1
+      if args[i].len > 0
+        app_id = args[i]
       end
     elsif str.starts_with(a, "--backend=")
       backend_name = a.slice(10, a.len).to_string
@@ -1077,14 +1112,18 @@ def main() -> I32
       if n_opt != nil and n_opt >= 8 and n_opt <= 40
         font_override = n_opt.to_i32
       end
-    elsif (a == "-e" or a == "--") and i + 1 < args.len
+    elsif (a == "-e" or a == "-x" or a == "--") and i + 1 < args.len
       i += 1
-      joined = args[i]
-      while i + 1 < args.len
-        i += 1
-        joined = joined + " " + args[i]
+      if i + 1 == args.len
+        cmd_arg = args[i]
+      else
+        joined = "exec " + shell_quote_arg(args[i])
+        while i + 1 < args.len
+          i += 1
+          joined = joined + " " + shell_quote_arg(args[i])
+        end
+        cmd_arg = joined
       end
-      cmd_arg = joined
       break
     end
     i += 1

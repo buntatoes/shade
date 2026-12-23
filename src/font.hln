@@ -184,6 +184,110 @@ def sf_open_candidate_list(fe: Ptr[TermFont], paths: Array[String], out_face: Pt
   false
 end
 
+def sf_cstr_to_string(p: Ptr[U8]) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < 1024 and p[i] != 0
+    out.push(p[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def sf_fontconfig_match(pattern_str: String, require_substr: String) -> String?
+  fc_opt = sf_dlopen("libfontconfig.so.1", sf_rtld_lazy)
+  if fc_opt == nil
+    return nil
+  end
+  fc: Ptr[U8] = fc_opt
+  fn_init = sf_dlsym(fc, "FcInitLoadConfigAndFonts")
+  fn_parse = sf_dlsym(fc, "FcNameParse")
+  fn_cfg_sub = sf_dlsym(fc, "FcConfigSubstitute")
+  fn_def_sub = sf_dlsym(fc, "FcDefaultSubstitute")
+  fn_match = sf_dlsym(fc, "FcFontMatch")
+  fn_get_str = sf_dlsym(fc, "FcPatternGetString")
+  fn_pat_destroy = sf_dlsym(fc, "FcPatternDestroy")
+  fn_cfg_destroy = sf_dlsym(fc, "FcConfigDestroy")
+  if fn_init == nil or fn_parse == nil or fn_cfg_sub == nil or fn_def_sub == nil or fn_match == nil or fn_get_str == nil or fn_pat_destroy == nil
+    _ = sf_dlclose(fc)
+    return nil
+  end
+
+  init_cb = bitcast[@[nogc] Fn() -> Ptr[U8]?](fn_init)
+  parse_cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](fn_parse)
+  cfg_sub_cb = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], I32) -> I32](fn_cfg_sub)
+  def_sub_cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](fn_def_sub)
+  match_cb = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], Ptr[I32]) -> Ptr[U8]?](fn_match)
+  get_str_cb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[Ptr[U8]?]) -> I32](fn_get_str)
+  pat_destroy_cb = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](fn_pat_destroy)
+
+  cfg_opt = init_cb()
+  pat_opt = parse_cb(pattern_str.cstr)
+  if pat_opt == nil
+    if cfg_opt != nil and fn_cfg_destroy != nil
+      cfg_p: Ptr[U8] = cfg_opt
+      bitcast[@[nogc] Fn(Ptr[U8]) -> Void](fn_cfg_destroy)(cfg_p)
+    end
+    _ = sf_dlclose(fc)
+    return nil
+  end
+  pat: Ptr[U8] = pat_opt
+  _ = cfg_sub_cb(cfg_opt, pat, 0)
+  def_sub_cb(pat)
+  fc_res: I32 = 0
+  matched_opt = match_cb(cfg_opt, pat, &fc_res)
+  out_path: String? = nil
+  if matched_opt != nil and fc_res == 0
+    matched: Ptr[U8] = matched_opt
+    ok = true
+    if require_substr.len > 0
+      fam_opt: Ptr[U8]? = nil
+      rc_fam = get_str_cb(matched, "family".cstr, 0, &fam_opt)
+      if rc_fam == 0 and fam_opt != nil
+        fam_p = fam_opt
+        fam_s = str.to_lower(sf_cstr_to_string(fam_p))
+        if !str.contains(fam_s, str.to_lower(require_substr))
+          ok = false
+        end
+      else
+        ok = false
+      end
+    end
+    if ok
+      file_opt: Ptr[U8]? = nil
+      rc_file = get_str_cb(matched, "file".cstr, 0, &file_opt)
+      if rc_file == 0 and file_opt != nil
+        fp = file_opt
+        cand = sf_cstr_to_string(fp)
+        if cand.len > 0 and sf_access(cand.cstr, 4) == 0
+          out_path = cand
+        end
+      end
+    end
+    pat_destroy_cb(matched)
+  end
+  pat_destroy_cb(pat)
+  if cfg_opt != nil and fn_cfg_destroy != nil
+    cfg_p: Ptr[U8] = cfg_opt
+    bitcast[@[nogc] Fn(Ptr[U8]) -> Void](fn_cfg_destroy)(cfg_p)
+  end
+  _ = sf_dlclose(fc)
+  out_path
+end
+
+def sf_open_fontconfig(fe: Ptr[TermFont], family: String, style: String, require_substr: String, out_face: Ptr[Ptr[U8]?]) -> Bool
+  pat = family
+  if style.len > 0
+    pat = "#{family}:style=#{style}"
+  end
+  p_opt = sf_fontconfig_match(pat, require_substr)
+  if p_opt == nil
+    return false
+  end
+  p: String = p_opt
+  sf_try_face(fe, p.cstr, out_face)
+end
+
 @[nogc]
 def sf_apply_pixel_size(fe: Ptr[TermFont], px: I32) -> Void
   p = px
@@ -352,8 +456,17 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
   bold: Ptr[U8]? = nil
   ital: Ptr[U8]? = nil
 
-  # Prefer user-selected font family if requested
-  if str.contains(pref, "maple")
+  # Prefer user-selected font family if requested (Fontconfig first, then direct paths)
+  if str.trim(preferred_family).len > 0
+    trimmed_pref = str.trim(preferred_family)
+    if sf_open_fontconfig(fe, trimmed_pref, "Regular", trimmed_pref, &reg)
+      sf_copy_label(fe, trimmed_pref.cstr)
+      _ = sf_open_fontconfig(fe, trimmed_pref, "Bold", trimmed_pref, &bold)
+      _ = sf_open_fontconfig(fe, trimmed_pref, "Italic", trimmed_pref, &ital)
+    end
+  end
+
+  if reg == nil and str.contains(pref, "maple")
     _ = sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/MapleMono-NF-CN-Regular.ttf",
       "/usr/local/share/fonts/MapleMono-NF-CN-Regular.ttf",
@@ -372,7 +485,7 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
         "#{home}/.local/share/fonts/MapleMono-NF-CN-Italic.ttf"
       ], &ital)
     end
-  elsif str.contains(pref, "fira")
+  elsif reg == nil and str.contains(pref, "fira")
     if sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
       "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Regular.ttf",
@@ -385,7 +498,7 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
         "#{home}/.local/share/fonts/FiraCodeNerdFont-Bold.ttf"
       ], &bold)
     end
-  elsif str.contains(pref, "hack")
+  elsif reg == nil and str.contains(pref, "hack")
     if sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/HackNerdFont-Regular.ttf",
       "/usr/share/fonts/TTF/HackNerdFontMono-Regular.ttf",
@@ -401,7 +514,7 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
         "#{home}/.local/share/fonts/HackNerdFont-Italic.ttf"
       ], &ital)
     end
-  elsif str.contains(pref, "iosevka")
+  elsif reg == nil and str.contains(pref, "iosevka")
     if sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/IosevkaNerdFont-Regular.ttf",
       "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf",
@@ -417,7 +530,7 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
         "#{home}/.local/share/fonts/IosevkaNerdFont-Italic.ttf"
       ], &ital)
     end
-  elsif str.contains(pref, "caskaydia") or str.contains(pref, "cascadia")
+  elsif reg == nil and (str.contains(pref, "caskaydia") or str.contains(pref, "cascadia"))
     if sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf",
       "/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf",
@@ -433,7 +546,7 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
         "#{home}/.local/share/fonts/CaskaydiaCoveNerdFont-Italic.ttf"
       ], &ital)
     end
-  elsif str.contains(pref, "dejavu")
+  elsif reg == nil and str.contains(pref, "dejavu")
     if sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
       "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
@@ -448,7 +561,11 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
   end
 
   if reg == nil
-    if sf_open_candidate_list(fe, [
+    if sf_open_fontconfig(fe, "JetBrainsMono Nerd Font", "Regular", "jetbrains", &reg)
+      sf_copy_label(fe, "JetBrainsMono NF")
+      _ = sf_open_fontconfig(fe, "JetBrainsMono Nerd Font", "Bold", "jetbrains", &bold)
+      _ = sf_open_fontconfig(fe, "JetBrainsMono Nerd Font", "Italic", "jetbrains", &ital)
+    elsif sf_open_candidate_list(fe, [
       "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
       "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
       "/usr/local/share/fonts/JetBrainsMono/JetBrainsMonoNerdFont-Regular.ttf",
@@ -482,6 +599,14 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
       "/usr/share/fonts/TTF/MesloLGSNerdFont-Regular.ttf"
     ], &reg)
       sf_copy_label(fe, "Nerd Font")
+    elsif sf_open_fontconfig(fe, "JetBrains Mono", "Regular", "jetbrains", &reg)
+      sf_copy_label(fe, "JetBrains Mono")
+      _ = sf_open_fontconfig(fe, "JetBrains Mono", "Bold", "jetbrains", &bold)
+      _ = sf_open_fontconfig(fe, "JetBrains Mono", "Italic", "jetbrains", &ital)
+    elsif sf_open_fontconfig(fe, "monospace", "Regular", "", &reg)
+      sf_copy_label(fe, "System Mono")
+      _ = sf_open_fontconfig(fe, "monospace", "Bold", "", &bold)
+      _ = sf_open_fontconfig(fe, "monospace", "Italic", "", &ital)
     elsif sf_open_candidate_list(fe, [
       "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
       "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
@@ -516,13 +641,19 @@ def term_font_init(fe: Ptr[TermFont], preferred_family: String, px_size: I32) ->
 
   # Symbol / broad Unicode fallback face
   fb: Ptr[U8]? = nil
-  _ = sf_open_candidate_list(fe, [
-    "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
-    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
-  ], &fb)
+  if !sf_open_fontconfig(fe, "Symbols Nerd Font Mono", "Regular", "symbols", &fb)
+    if !sf_open_fontconfig(fe, "Symbols Nerd Font", "Regular", "symbols", &fb)
+      _ = sf_open_candidate_list(fe, [
+        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/local/share/fonts/dejavu/DejaVuSans.ttf"
+      ], &fb)
+    end
+  end
   fe.face_fallback = fb
 
   pool_opt = sf_calloc(sf_pool_cap, 1)
