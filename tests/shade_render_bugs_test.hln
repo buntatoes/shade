@@ -41,13 +41,19 @@ def make_dummy_ws(cfg: cfgmod.Config, pane: wsmod.Pane) -> wsmod.Workspace
 end
 
 def test_scale_tiny_windows_and_overflow() -> Void
-  # Small window with bottom bar: pane area must not overlap status bar
+  # Without tabs (tab_count=0) and with bottom bar: pane starts at y=0
   ay: I32 = 0
   ah: I32 = 0
-  scl.scale_compute_pane_area(300, 60, 20, 120, 1, cfgmod.bar_bottom, &ay, &ah)
-  test.assert_eq_i64(ay.to_i64, 0, "bottom bar starts pane at y=0")
+  scl.scale_compute_pane_area(300, 60, 20, 120, 0, cfgmod.bar_bottom, &ay, &ah)
+  test.assert_eq_i64(ay.to_i64, 0, "bottom bar without tab bar starts pane at y=0")
   test.assert_eq_i64(ah.to_i64, 30, "pane height stops before 30px bottom bar")
   test.assert(ay + ah <= 60, "pane never exceeds buf_h")
+
+  # With top tab bar (tab_count=1) and bottom status bar: pane sits between both bars
+  scl.scale_compute_pane_area(300, 90, 20, 120, 1, cfgmod.bar_bottom, &ay, &ah)
+  test.assert_eq_i64(ay.to_i64, 30, "top tab bar offsets pane start to y=30")
+  test.assert_eq_i64(ah.to_i64, 30, "pane height stops before 30px bottom bar")
+  test.assert(ay + ah <= 90, "pane never exceeds buf_h with tab bar")
 
   # Ultra-tiny and zero/negative heights never overflow or divide by zero
   scl.scale_compute_pane_area(100, 10, 20, 120, 2, cfgmod.bar_top, &ay, &ah)
@@ -1447,4 +1453,314 @@ def test_highlight_contrast_baseline_centering_and_x11_icon() -> Void
 
     fnt.sf_free(icon_opt)
   end
+end
+
+def test_context_menu_and_interactive_scrollbar() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101218
+  cfg.fg = 0xE6E9F2
+  cfg.accent = 0x7AA2F7
+  cfg.border_color = 0x3B4261
+  cfg.bar_bg = 0x0C0E14
+  cfg.bar_pill_bg = 0x1F2335
+  cfg.sel_bg = 0x33467C
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.status_bar = cfgmod.bar_none
+
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 14)
+
+  bw: I32 = 400
+  bh: I32 = 240
+  p = make_dummy_pane(40, 12, 0, 0, bw, bh)
+  ws = make_dummy_ws(cfg, p)
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+
+  # 1. ContextMenu geometry, hit-testing, and right/bottom edge flipping
+  cm = rnd.ctx_menu_empty()
+  test.assert(!cm.open, "context menu starts closed")
+  rnd.ctx_menu_open(&cm, &fe, 50, 40, bw, bh, scl.scale_base, false, p.id)
+  test.assert(cm.open and !cm.can_copy, "menu open with copy disabled")
+  test.assert_eq_i64(cm.x.to_i64, 50, "menu x placed at cursor when space available")
+  test.assert_eq_i64(cm.y.to_i64, 40, "menu y placed at cursor when space available")
+  test.assert(rnd.ctx_menu_contains(&cm, cm.x + 10, cm.y + 10), "interior point contained")
+  test.assert(!rnd.ctx_menu_contains(&cm, cm.x - 1, cm.y + 10), "left outside point excluded")
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + cm.pad_y + 2).to_i64, rnd.ctx_item_copy.to_i64, "row 0 hits Copy")
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + cm.pad_y + cm.item_h + 2).to_i64, rnd.ctx_item_paste.to_i64, "row 1 hits Paste")
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + 1).to_i64, rnd.ctx_item_none.to_i64, "top padding hits none")
+
+  # Near bottom-right corner flips cleanly inside bounds
+  rnd.ctx_menu_open(&cm, &fe, bw - 5, bh - 5, bw, bh, scl.scale_base, true, p.id)
+  test.assert(cm.x >= 0 and cm.x + cm.w <= bw - 4, "menu flipped left inside right bound")
+  test.assert(cm.y >= 0 and cm.y + cm.h <= bh - 4, "menu flipped up inside bottom bound")
+  test.assert(cm.can_copy, "copy enabled when selection active")
+
+  # 2. Pixel render of context menu on top of frame buffer: hover highlight + shadow + no out-of-bounds bleed
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc context menu fb")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+  rnd.ctx_menu_open(&cm, &fe, 40, 30, bw, bh, scl.scale_base, true, p.id)
+  cm.hover_item = rnd.ctx_item_paste
+  dmg = rnd.render_frame_dirty_ex(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, &cm, -1, -1)
+  test.assert(dmg.valid, "menu render produces valid damage")
+  exp_border = 0xFF000000 | cfg.border_color
+  exp_pill = 0xFF000000 | cfg.bar_pill_bg
+  exp_hover = 0xFF000000 | cfg.sel_bg
+  exp_accent = 0xFF000000 | cfg.accent
+  exp_bg = 0xFF000000 | cfg.bg
+  test.assert_eq_i64(pixels[(cm.y * bw + cm.x + 10).to_usize].to_i64, exp_border.to_i64, "menu top border painted")
+  test.assert_eq_i64(pixels[((cm.y + cm.pad_y + 2) * bw + cm.x + 4).to_usize].to_i64, exp_pill.to_i64, "unhovered Copy uses pill bg")
+  py_paste = cm.y + cm.pad_y + cm.item_h + 2
+  test.assert_eq_i64(pixels[(py_paste * bw + cm.x + 6).to_usize].to_i64, exp_hover.to_i64, "hovered Paste uses sel_bg highlight")
+  test.assert_eq_i64(pixels[(py_paste * bw + cm.x + 2).to_usize].to_i64, exp_accent.to_i64, "hovered Paste shows accent indicator bar")
+  test.assert_eq_i64(pixels[((cm.y - 4) * bw + cm.x).to_usize].to_i64, exp_bg.to_i64, "no pixel bleed above menu")
+
+  # Closing menu with force_full restores underlying background cleanly
+  rnd.ctx_menu_close(&cm)
+  _ = rnd.render_frame_dirty_ex(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, &cm, -1, -1)
+  test.assert_eq_i64(pixels[(cm.y * bw + cm.x + 10).to_usize].to_i64, exp_bg.to_i64, "closing menu restores background")
+
+  # 3. Interactive scrollbar geometry: hidden when empty or alt screen
+  sb_empty = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, false, false)
+  test.assert(!sb_empty.visible, "scrollbar hidden with empty scrollback")
+
+  i: I32 = 0
+  while i < 40
+    termmod.term_feed_str(p.term, "history line\r\n")
+    i += 1
+  end
+  test.assert(p.term.scrollback.len > 20, "scrollback populated")
+
+  sb_rest = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, false, false)
+  sb_hov = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, true, false)
+  test.assert(sb_rest.visible, "scrollbar visible when scrollback populated")
+  test.assert_eq_i64(sb_rest.thumb_w.to_i64, 3, "resting scrollbar thumb is 3px")
+  test.assert_eq_i64(sb_hov.thumb_w.to_i64, 6, "hovered scrollbar thumb widens to 6px")
+  test.assert(rnd.scrollbar_point_in_hit(&sb_rest, bw - 3, 20), "right-edge hit zone accepts pointer")
+  test.assert(!rnd.scrollbar_point_in_hit(&sb_rest, 20, 20), "terminal interior outside scrollbar hit zone")
+  test.assert(rnd.scrollbar_point_in_thumb(&sb_rest, bw - 3, sb_rest.thumb_y + 1), "thumb hit test matches resting bottom thumb")
+
+  # Offset mapping: top of track => sb_len, bottom => 0, grab offset preserved
+  top_vo = rnd.scrollbar_offset_for_y(&sb_rest, sb_rest.inner_y0, 0)
+  bot_vo = rnd.scrollbar_offset_for_y(&sb_rest, sb_rest.inner_y1, sb_rest.thumb_h)
+  test.assert_eq_i64(top_vo.to_i64, sb_rest.sb_len.to_i64, "top of track maps to max scrollback offset")
+  test.assert_eq_i64(bot_vo.to_i64, 0, "bottom of track maps to live prompt offset 0")
+  mid_y = sb_rest.inner_y0 + (sb_rest.track_h_tot - sb_rest.thumb_h) / 2
+  mid_vo = rnd.scrollbar_offset_for_y(&sb_rest, mid_y, 0)
+  test.assert(mid_vo > 0 and mid_vo < sb_rest.sb_len, "midpoint maps strictly between 0 and sb_len")
+
+  # Hovering right edge at view_offset == 0 renders subtle track + widened thumb
+  _ = rnd.render_frame_dirty_ex(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, false, nil, p.id, -1)
+  saw_hover_thumb = false
+  sy: I32 = sb_hov.thumb_y
+  while sy < sb_hov.thumb_y + sb_hov.thumb_h
+    pv = pixels[(sy * bw + sb_hov.thumb_x + 2).to_usize] & 0x00FFFFFF
+    if pv != cfg.bg
+      saw_hover_thumb = true
+      break
+    end
+    sy += 1
+  end
+  test.assert(saw_hover_thumb, "hovering right edge reveals scrollbar thumb at view_offset=0")
+
+  # Alt screen hides scrollbar even when primary scrollback exists
+  p.term.in_alt_screen = true
+  sb_alt = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, true, true)
+  test.assert(!sb_alt.visible, "scrollbar hidden in alt screen")
+  p.term.in_alt_screen = false
+
+  fnt.sf_free(px_opt)
+end
+
+def make_tab_with_pane(id: I32, title: String, cols: I32, rows: I32, rx: I32, ry: I32, rw: I32, rh: I32) -> wsmod.Tab
+  tab = wsmod.Tab.new()
+  p = make_dummy_pane(cols, rows, rx, ry, rw, rh)
+  p.id = id
+  if title.len > 0
+    p.term.title = title
+    p.term.title_set = true
+  end
+  tab.panes.push(p)
+  tab.active_idx = 0
+  tab
+end
+
+def test_top_tabs_layout_hit_lifecycle_and_render() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101218
+  cfg.fg = 0xE6E9F2
+  cfg.accent = 0x7AA2F7
+  cfg.border_color = 0x3B4261
+  cfg.bar_bg = 0x0C0E14
+  cfg.bar_pill_bg = 0x1F2335
+  cfg.sel_bg = 0x33467C
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.status_bar = cfgmod.bar_none
+
+  fe = fnt.TermFont.zero()
+  fe.cell_w = 9
+  fe.cell_h = 18
+  fe.baseline = 14
+
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+  bw: I32 = 640
+  bh: I32 = 240
+  tab_h = rnd.tab_bar_height(fe.cell_h, scl.scale_base, 1, bh)
+  test.assert_eq_i64(tab_h.to_i64, 28, "top tab bar height matches cell_h + 10")
+
+  # 1. Single tab shows tab bar with cwd/proc/title fallback chain, close 'x', and '+' button
+  ws = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+  t0 = make_tab_with_pane(1, "", 70, 12, 0, tab_h, bw, bh - tab_h)
+  ws.tabs.push(t0)
+  ws.active_tab = 0
+  test.assert_eq_str(rnd.tab_display_title(t0, 0), "~", "default probe cwd_short shown when no OSC title")
+  t0.panes[0].probe.cwd_short = ""
+  t0.panes[0].probe.proc_name = ""
+  test.assert_eq_str(rnd.tab_display_title(t0, 0), "Terminal", "default tab title is Terminal when empty")
+  t0.panes[0].probe.proc_name = "zsh"
+  test.assert_eq_str(rnd.tab_display_title(t0, 0), "zsh", "proc_name fallback used when cwd empty")
+  t0.panes[0].probe.cwd_short = "~"
+
+  g1 = rnd.compute_tab_bar_geom(&fe, ws, bw, bh, scl.scale_base)
+  test.assert(g1.visible and g1.count == 1, "single tab renders visible tab bar slot")
+  test.assert_eq_i64(g1.bar_h.to_i64, tab_h.to_i64, "tab bar geom matches tab_bar_height")
+  s0 = g1.slots[0]
+  h_sel = rnd.tab_bar_hit_test(&g1, s0.x + 8, tab_h / 2)
+  test.assert(h_sel.kind == rnd.tab_hit_select and h_sel.tab_idx == 0, "tab body hit selects tab 0")
+  h_cls = rnd.tab_bar_hit_test(&g1, s0.close_x + s0.close_w / 2, s0.close_y + s0.close_h / 2)
+  test.assert(h_cls.kind == rnd.tab_hit_close and h_cls.tab_idx == 0, "close button hit closes tab 0")
+  h_new = rnd.tab_bar_hit_test(&g1, g1.new_x + g1.new_w / 2, g1.new_y + g1.new_h / 2)
+  test.assert(h_new.kind == rnd.tab_hit_new, "+ button hit opens new tab")
+  h_out = rnd.tab_bar_hit_test(&g1, s0.x + 8, tab_h)
+  test.assert(h_out.kind == rnd.tab_hit_none, "viewport pixel below tab bar rejected")
+
+  # 2. Content offset: pane area, scrollbar, and context menu stay below top tab bar
+  ay: I32 = 0
+  ah: I32 = 0
+  scl.scale_compute_pane_area(bw, bh, fe.cell_h, scl.scale_base, ws.tabs.len, cfgmod.bar_none, &ay, &ah)
+  test.assert_eq_i64(ay.to_i64, tab_h.to_i64, "pane starts immediately below tab bar")
+  test.assert_eq_i64(ah.to_i64, (bh - tab_h).to_i64, "pane consumes remaining height")
+
+  i: I32 = 0
+  while i < 30
+    termmod.term_feed_str(t0.panes[0].term, "scroll line\r\n")
+    i += 1
+  end
+  sb = rnd.compute_scrollbar_geom(t0.panes[0], false, bw, bh, scl.scale_base, true, false)
+  test.assert(sb.visible and sb.inner_y0 == tab_h, "scrollbar track starts at tab bar bottom")
+  test.assert(!rnd.scrollbar_point_in_hit(&sb, bw - 3, tab_h - 1), "tab bar row excluded from scrollbar hit zone")
+
+  cm = rnd.ctx_menu_empty()
+  rnd.ctx_menu_open_in_bounds(&cm, &fe, 40, 2, bw, bh, tab_h, scl.scale_base, true, t0.panes[0].id)
+  test.assert(cm.y >= tab_h, "context menu clamped below top tab bar")
+
+  # 3. Multiple tabs: titles, narrow overflow clamping, and lifecycle transitions
+  t1 = make_tab_with_pane(2, "editor", 70, 12, 0, tab_h, bw, bh - tab_h)
+  t2 = make_tab_with_pane(3, "build", 70, 12, 0, tab_h, bw, bh - tab_h)
+  ws.tabs.push(t1)
+  ws.tabs.push(t2)
+  ws.active_tab = 1
+  test.assert_eq_str(rnd.tab_display_title(t1, 1), "editor", "OSC title shown in tab")
+
+  g3 = rnd.compute_tab_bar_geom(&fe, ws, bw, bh, scl.scale_base)
+  test.assert_eq_i64(g3.count.to_i64, 3, "three tab slots computed")
+  test.assert(g3.slots[1].x >= g3.slots[0].x + g3.slots[0].w, "tab 1 does not overlap tab 0")
+  test.assert(g3.slots[2].x >= g3.slots[1].x + g3.slots[1].w, "tab 2 does not overlap tab 1")
+  test.assert(g3.new_x >= g3.slots[2].x + g3.slots[2].w, "+ button sits after last tab")
+  test.assert(g3.new_x + g3.new_w <= bw, "+ button stays inside window width")
+
+  # Narrow window shrinks tabs evenly and keeps '+' strictly inside bounds
+  gn = rnd.compute_tab_bar_geom(&fe, ws, 160, 80, scl.scale_base)
+  test.assert(gn.visible and gn.count == 3, "narrow bar keeps all 3 tabs")
+  test.assert(gn.new_x >= 0 and gn.new_x + gn.new_w <= 160, "narrow bar keeps + button in bounds")
+  test.assert(gn.slots[2].x + gn.slots[2].w <= 160, "narrow bar keeps tabs in bounds")
+
+  # Switch and step wrapping
+  test.assert(wsmod.ws_step_tab(ws, 1) and ws.active_tab == 2, "step +1 moves to tab 2")
+  test.assert(wsmod.ws_step_tab(ws, 1) and ws.active_tab == 0, "step +1 wraps to tab 0")
+  test.assert(wsmod.ws_step_tab(ws, -1) and ws.active_tab == 2, "step -1 wraps to tab 2")
+  test.assert(wsmod.ws_select_tab(ws, 1) and ws.active_tab == 1, "select tab 1")
+  test.assert(!wsmod.ws_select_tab(ws, 99), "out-of-range select ignored")
+
+  # Closing background tab before active shifts active_tab so focus stays on "editor" (id=2)
+  test.assert(wsmod.ws_close_tab(ws, 0), "close background tab 0")
+  test.assert_eq_i64(ws.tabs.len.to_i64, 2, "2 tabs left after closing tab 0")
+  test.assert_eq_i64(ws.active_tab.to_i64, 0, "active_tab shifted 1 -> 0")
+  test.assert_eq_i64(ws.tabs[ws.active_tab.to_usize].panes[0].id.to_i64, 2, "focus stayed on id=2")
+
+  # Add tab at end and close background tab after active: focus stays on id=2
+  t3 = make_tab_with_pane(4, "logs", 70, 12, 0, tab_h, bw, bh - tab_h)
+  ws.tabs.push(t3)
+  test.assert(wsmod.ws_close_tab(ws, 2), "close background tab 2")
+  test.assert_eq_i64(ws.active_tab.to_i64, 0, "closing later tab leaves active_tab at 0")
+  test.assert_eq_i64(ws.tabs[0].panes[0].id.to_i64, 2, "focus remained on id=2")
+
+  # Closing active tab switches to neighbor (id=3)
+  test.assert(wsmod.ws_close_tab(ws, 0), "close active tab 0")
+  test.assert_eq_i64(ws.tabs.len.to_i64, 1, "1 tab remaining")
+  test.assert_eq_i64(ws.active_tab.to_i64, 0, "active tab clamped to neighbor 0")
+  test.assert_eq_i64(ws.tabs[0].panes[0].id.to_i64, 3, "neighbor id=3 now active")
+
+  # Closing last remaining tab empties workspace cleanly
+  test.assert(wsmod.ws_close_tab(ws, 0), "close final tab")
+  test.assert_eq_i64(ws.tabs.len.to_i64, 0, "workspace empty after last tab closed")
+  test.assert_eq_i64(ws.active_tab.to_i64, 0, "active_tab reset to 0")
+  test.assert(!wsmod.ws_close_tab(ws, 0), "closing empty workspace returns false")
+
+  # 4. Render regression: tab bar chrome and terminal viewport stay cleanly separated
+  ta = make_tab_with_pane(10, "one", 70, 12, 0, tab_h, bw, bh - tab_h)
+  tb = make_tab_with_pane(11, "two", 70, 12, 0, tab_h, bw, bh - tab_h)
+  ws.tabs.push(ta)
+  ws.tabs.push(tb)
+  ws.active_tab = 0
+  # Paint a distinct background cell on row 0 col 0 of active tab
+  ta.panes[0].term.grid[0][0] = termmod.Cell.new(32, cfg.fg, 0x224466, 0)
+
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc tab render fb")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+  gr = rnd.compute_tab_bar_geom(&fe, ws, bw, bh, scl.scale_base)
+  dmg = rnd.render_frame_dirty_tabs(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, nil, -1, -1, 1, 1, true)
+  test.assert(dmg.valid, "tab render produces valid damage")
+
+  exp_accent = 0xFF000000 | cfg.accent
+  exp_bar_bg = 0xFF000000 | cfg.bar_bg
+  exp_cell_bg = 0xFF224466
+  exp_white = 0xFFFFFFFF
+  # Active tab top accent stripe
+  test.assert_eq_i64(pixels[(0 * bw + gr.slots[0].x + 10).to_usize].to_i64, exp_accent.to_i64, "active tab draws top accent bar")
+  # Empty right region of tab bar uses bar_bg
+  test.assert_eq_i64(pixels[(6 * bw + bw - 4).to_usize].to_i64, exp_bar_bg.to_i64, "empty tab bar region uses bar_bg")
+  # Viewport row 0 starts strictly at tab_h and never bleeds into tab bar row tab_h - 1
+  test.assert_eq_i64(pixels[(tab_h * bw + 2).to_usize].to_i64, exp_cell_bg.to_i64, "viewport row 0 begins at y=tab_h")
+  test.assert(pixels[((tab_h - 1) * bw + 2).to_usize] != exp_cell_bg, "viewport bg does not bleed into tab bar")
+  # Hovered close button on tab 1 paints close 'x' in white
+  saw_close_px = false
+  cy_i: I32 = gr.slots[1].close_y
+  while cy_i < gr.slots[1].close_y + gr.slots[1].close_h
+    cx_i: I32 = gr.slots[1].close_x
+    while cx_i < gr.slots[1].close_x + gr.slots[1].close_w
+      if pixels[(cy_i * bw + cx_i).to_usize] == exp_white
+        saw_close_px = true
+      end
+      cx_i += 1
+    end
+    cy_i += 1
+  end
+  test.assert(saw_close_px, "hovered close button draws crisp x glyph")
+  # Hovered '+' button paints hover pill distinct from bar_bg
+  plus_bg = pixels[((gr.new_y + 1) * bw + gr.new_x + 1).to_usize]
+  test.assert(plus_bg != exp_bar_bg, "hovered + button renders hover background")
+
+  fnt.sf_free(px_opt)
 end

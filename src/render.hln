@@ -255,7 +255,400 @@ def is_cell_clipped_glyph_cp(cp: U32) -> Bool
   fnt.sf_is_nerd_icon_cp(cp) or (cp >= 0x2500 and cp <= 0x259F) or (cp >= 0xE0B0 and cp <= 0xE0D7)
 end
 
-def render_pane(
+const ctx_item_none: I32 = -1
+const ctx_item_copy: I32 = 0
+const ctx_item_paste: I32 = 1
+const ctx_item_count: I32 = 2
+
+struct ScrollbarGeom
+  visible: Bool
+  inner_x0: I32
+  inner_y0: I32
+  inner_x1: I32
+  inner_y1: I32
+  hit_x0: I32
+  track_h_tot: I32
+  thumb_x: I32
+  thumb_y: I32
+  thumb_w: I32
+  thumb_h: I32
+  sb_len: I32
+  view_offset: I32
+end
+
+@[nogc]
+def compute_scrollbar_geom(
+  pane: wsmod.Pane,
+  multi_pane: Bool,
+  buf_w: I32,
+  buf_h: I32,
+  scale_x120: I32,
+  hovered: Bool,
+  dragging: Bool
+) -> ScrollbarGeom
+  g = ScrollbarGeom.zero()
+  t = pane.term
+  if t.in_alt_screen or t.scrollback.len == 0 or pane.rect_w <= 0 or pane.rect_h <= 0 or buf_w <= 0 or buf_h <= 0
+    return g
+  end
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  inner_x0 = pane.rect_x
+  inner_y0 = pane.rect_y
+  inner_x1 = pane.rect_x + pane.rect_w
+  inner_y1 = pane.rect_y + pane.rect_h
+  if multi_pane
+    inner_x0 = pane.rect_x + s1
+    inner_y0 = pane.rect_y + s2
+    inner_x1 = pane.rect_x + pane.rect_w - s1
+    inner_y1 = pane.rect_y + pane.rect_h - s1
+  end
+  if inner_x0 < 0
+    inner_x0 = 0
+  end
+  if inner_y0 < 0
+    inner_y0 = 0
+  end
+  if inner_x1 > buf_w
+    inner_x1 = buf_w
+  end
+  if inner_y1 > buf_h
+    inner_y1 = buf_h
+  end
+  track_h_tot = inner_y1 - inner_y0
+  if track_h_tot <= 0 or inner_x1 <= inner_x0
+    return g
+  end
+  sb_len = t.scrollback.len.to_i32
+  vo = t.view_offset
+  if vo < 0
+    vo = 0
+  elsif vo > sb_len
+    vo = sb_len
+  end
+  total_lines = sb_len.to_i64 + t.rows.to_i64
+  if total_lines <= 0
+    return g
+  end
+  thumb_h = ((track_h_tot.to_i64 * t.rows.to_i64) / total_lines).to_i32
+  min_thumb = scl.scale_px(20, scale_x120)
+  if thumb_h < min_thumb
+    thumb_h = min_thumb
+  end
+  if thumb_h > track_h_tot
+    thumb_h = track_h_tot
+  end
+  frac_from_top = sb_len - vo
+  track_h = track_h_tot - thumb_h
+  thumb_y = inner_y0
+  if track_h > 0 and sb_len > 0
+    thumb_y = inner_y0 + ((frac_from_top.to_i64 * track_h.to_i64) / sb_len.to_i64).to_i32
+  end
+  sb_w = scl.scale_px(3, scale_x120)
+  if hovered or dragging
+    sb_w = scl.scale_px(6, scale_x120)
+  end
+  sb_margin = scl.scale_px(2, scale_x120)
+  thumb_x = inner_x1 - sb_w - sb_margin
+  if thumb_x < inner_x0
+    thumb_x = inner_x0
+  end
+  hit_w = scl.scale_px(12, scale_x120)
+  if sb_w + sb_margin * 2 > hit_w
+    hit_w = sb_w + sb_margin * 2
+  end
+  hit_x0 = inner_x1 - hit_w
+  if hit_x0 < inner_x0
+    hit_x0 = inner_x0
+  end
+
+  g.visible = true
+  g.inner_x0 = inner_x0
+  g.inner_y0 = inner_y0
+  g.inner_x1 = inner_x1
+  g.inner_y1 = inner_y1
+  g.hit_x0 = hit_x0
+  g.track_h_tot = track_h_tot
+  g.thumb_x = thumb_x
+  g.thumb_y = thumb_y
+  g.thumb_w = sb_w
+  g.thumb_h = thumb_h
+  g.sb_len = sb_len
+  g.view_offset = vo
+  g
+end
+
+@[nogc]
+def scrollbar_point_in_hit(g: Ptr[ScrollbarGeom], mx: I32, my: I32) -> Bool
+  g.visible and mx >= g.hit_x0 and mx < g.inner_x1 and my >= g.inner_y0 and my < g.inner_y1
+end
+
+@[nogc]
+def scrollbar_point_in_thumb(g: Ptr[ScrollbarGeom], mx: I32, my: I32) -> Bool
+  scrollbar_point_in_hit(g, mx, my) and my >= g.thumb_y and my < g.thumb_y + g.thumb_h
+end
+
+@[nogc]
+def scrollbar_offset_for_y(g: Ptr[ScrollbarGeom], my: I32, grab_offset_y: I32) -> I32
+  if !g.visible or g.sb_len <= 0
+    return 0
+  end
+  track_h = g.track_h_tot - g.thumb_h
+  if track_h <= 0
+    return 0
+  end
+  rel_y = (my - grab_offset_y) - g.inner_y0
+  if rel_y < 0
+    rel_y = 0
+  elsif rel_y > track_h
+    rel_y = track_h
+  end
+  frac_from_top = ((rel_y.to_i64 * g.sb_len.to_i64 + (track_h.to_i64 / 2)) / track_h.to_i64).to_i32
+  if frac_from_top < 0
+    frac_from_top = 0
+  elsif frac_from_top > g.sb_len
+    frac_from_top = g.sb_len
+  end
+  g.sb_len - frac_from_top
+end
+
+struct ContextMenu
+  open: Bool
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+  item_h: I32
+  pad_y: I32
+  hover_item: I32
+  can_copy: Bool
+  pane_id: I32
+end
+
+@[nogc]
+def ctx_menu_empty() -> ContextMenu
+  m = ContextMenu.zero()
+  m.hover_item = ctx_item_none
+  m
+end
+
+def ctx_menu_open_in_bounds(
+  m: Ptr[ContextMenu],
+  fe: Ptr[fnt.TermFont],
+  mx: I32,
+  my: I32,
+  buf_w: I32,
+  buf_h: I32,
+  min_y: I32,
+  scale_x120: I32,
+  can_copy: Bool,
+  pane_id: I32
+) -> Void
+  cw = fe.cell_w
+  ch = fe.cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+  pad_x = scl.scale_px(12, scale_x120)
+  pad_y = scl.scale_px(5, scale_x120)
+  item_h = ch + scl.scale_px(10, scale_x120)
+  gap_w = scl.scale_px(20, scale_x120)
+  # Widest row: "Paste" (5) + gap + "Ctrl+Shift+V" (12)
+  menu_w = pad_x * 2 + 5 * cw + gap_w + 12 * cw
+  min_w = scl.scale_px(176, scale_x120)
+  if menu_w < min_w
+    menu_w = min_w
+  end
+  menu_h = pad_y * 2 + item_h * ctx_item_count
+  margin = scl.scale_px(4, scale_x120)
+  top_bound = min_y
+  if top_bound < 0
+    top_bound = 0
+  end
+  top_min = top_bound + margin
+  if top_min + menu_h > buf_h - margin
+    top_min = top_bound
+  end
+
+  px = mx
+  py = my
+  if px + menu_w > buf_w - margin
+    px = mx - menu_w
+  end
+  if py + menu_h > buf_h - margin
+    py = my - menu_h
+  end
+  if px + menu_w > buf_w - margin
+    px = buf_w - margin - menu_w
+  end
+  if py + menu_h > buf_h - margin
+    py = buf_h - margin - menu_h
+  end
+  if px < margin
+    px = margin
+  end
+  if py < top_min
+    py = top_min
+  end
+  if px < 0
+    px = 0
+  end
+  if py < 0
+    py = 0
+  end
+
+  m.open = true
+  m.x = px
+  m.y = py
+  m.w = menu_w
+  m.h = menu_h
+  m.item_h = item_h
+  m.pad_y = pad_y
+  m.hover_item = ctx_item_none
+  m.can_copy = can_copy
+  m.pane_id = pane_id
+end
+
+def ctx_menu_open(
+  m: Ptr[ContextMenu],
+  fe: Ptr[fnt.TermFont],
+  mx: I32,
+  my: I32,
+  buf_w: I32,
+  buf_h: I32,
+  scale_x120: I32,
+  can_copy: Bool,
+  pane_id: I32
+) -> Void
+  ctx_menu_open_in_bounds(m, fe, mx, my, buf_w, buf_h, 0, scale_x120, can_copy, pane_id)
+end
+
+@[nogc]
+def ctx_menu_close(m: Ptr[ContextMenu]) -> Void
+  m.open = false
+  m.hover_item = ctx_item_none
+end
+
+@[nogc]
+def ctx_menu_contains(m: Ptr[ContextMenu], mx: I32, my: I32) -> Bool
+  m.open and mx >= m.x and mx < m.x + m.w and my >= m.y and my < m.y + m.h
+end
+
+@[nogc]
+def ctx_menu_hit_item(m: Ptr[ContextMenu], mx: I32, my: I32) -> I32
+  if !ctx_menu_contains(m, mx, my) or m.item_h <= 0
+    return ctx_item_none
+  end
+  ry = my - (m.y + m.pad_y)
+  if ry < 0
+    return ctx_item_none
+  end
+  idx = ry / m.item_h
+  if idx < 0 or idx >= ctx_item_count
+    return ctx_item_none
+  end
+  idx
+end
+
+def render_context_menu(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  m: Ptr[ContextMenu],
+  cfg: cfgmod.Config,
+  scale_x120: I32,
+  dmg: Ptr[DamageRect]
+) -> Void
+  if !m.open or m.w <= 0 or m.h <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s3 = scl.scale_px(3, scale_x120)
+  pad_x = scl.scale_px(12, scale_x120)
+  cw = fe.cell_w
+  ch = fe.cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+
+  # Subtle offset shadow
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, m.x + s3, m.y + s3, m.w, m.h, 0x000000, 128, 0, 0, buf_w, buf_h)
+  # Solid elevated popup background and border
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x, m.y, m.w, m.h, cfg.bar_pill_bg, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x, m.y, m.w, s1, cfg.border_color, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x, m.y + m.h - s1, m.w, s1, cfg.border_color, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x, m.y, s1, m.h, cfg.border_color, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x + m.w - s1, m.y, s1, m.h, cfg.border_color, 0, 0, buf_w, buf_h)
+
+  cx0 = m.x + s1
+  cy0 = m.y + s1
+  cx1 = m.x + m.w - s1
+  cy1 = m.y + m.h - s1
+  if cx1 > buf_w
+    cx1 = buf_w
+  end
+  if cy1 > buf_h
+    cy1 = buf_h
+  end
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+
+  hint_fg = ensure_fg_contrast(cfg.palette[8], cfg.bar_pill_bg, 350)
+  disabled_fg = blend_rgb_255(cfg.bar_pill_bg, cfg.fg, 115)
+
+  idx: I32 = 0
+  while idx < ctx_item_count
+    iy = m.y + m.pad_y + idx * m.item_h
+    enabled = true
+    label = "Paste"
+    hint = "Ctrl+Shift+V"
+    if idx == ctx_item_copy
+      label = "Copy"
+      hint = "Ctrl+Shift+C"
+      enabled = m.can_copy
+    end
+    is_hover = enabled and (m.hover_item == idx)
+    row_bg = cfg.bar_pill_bg
+    if is_hover
+      row_bg = cfg.sel_bg
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x + s2, iy, m.w - s2 * 2, m.item_h, row_bg, cx0, cy0, cx1, cy1)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, m.x + s2, iy, s2, m.item_h, cfg.accent, cx0, cy0, cx1, cy1)
+    end
+    lfg = ensure_fg_contrast(cfg.fg, row_bg, 450)
+    hfg = hint_fg
+    if is_hover
+      hfg = ensure_fg_contrast(cfg.fg, row_bg, 450)
+    end
+    if !enabled
+      lfg = disabled_fg
+      hfg = blend_rgb_255(cfg.bar_pill_bg, cfg.palette[8], 130)
+    end
+    ty = iy + (m.item_h - ch) / 2
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, m.x + pad_x, ty, label.cstr, label.len, lfg, 0, cx0, cy0, cx1, cy1)
+    hw = fnt.utf8_display_cols(hint) * cw
+    hx = m.x + m.w - pad_x - hw
+    if hx > m.x + pad_x + 6 * cw
+      _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, hx, ty, hint.cstr, hint.len, hfg, 0, cx0, cy0, cx1, cy1)
+    end
+    idx += 1
+  end
+
+  damage_union(dmg, m.x, m.y, m.w + s3, m.h + s3)
+end
+
+def render_pane_ex(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
@@ -269,6 +662,8 @@ def render_pane(
   cursor_blink_on: Bool,
   buf_idx: I32,
   force_full: Bool,
+  sb_hovered: Bool,
+  sb_dragging: Bool,
   dmg: Ptr[DamageRect]
 ) -> Bool
   px = pane.rect_x
@@ -599,42 +994,47 @@ def render_pane(
     t.full_dirty_mask = t.full_dirty_mask & clear_mask
   end
 
-  # Scrollbar thumb when viewing scrollback, clipped strictly to pane interior.
-  track_h_tot = inner_y1 - inner_y0
-  if (do_full or any_row_drawn) and t.view_offset > 0 and t.scrollback.len > 0 and track_h_tot > 0 and inner_x1 > inner_x0
-    sb_len = t.scrollback.len.to_i32
-    total_lines = sb_len + t.rows
-    thumb_h = (track_h_tot * t.rows) / total_lines
-    min_thumb = scl.scale_px(20, scale_x120)
-    if thumb_h < min_thumb
-      thumb_h = min_thumb
+  # Scrollbar thumb when viewing scrollback or hovering/dragging scrollbar edge, clipped strictly to pane interior.
+  sb = compute_scrollbar_geom(pane, multi_pane, buf_w, buf_h, scale_x120, sb_hovered, sb_dragging)
+  if (do_full or any_row_drawn or sb_hovered or sb_dragging) and sb.visible and (t.view_offset > 0 or sb_hovered or sb_dragging)
+    if sb_hovered or sb_dragging
+      fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot, cfg.border_color, 150, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
     end
-    if thumb_h > track_h_tot
-      thumb_h = track_h_tot
+    thumb_col = cfg.accent
+    if sb_dragging
+      thumb_col = blend_rgb_255(cfg.accent, 0xFFFFFF, 60)
+    elsif sb_hovered
+      thumb_col = blend_rgb_255(cfg.accent, 0xFFFFFF, 30)
     end
-    frac_from_top = sb_len - t.view_offset
-    if frac_from_top < 0
-      frac_from_top = 0
-    elsif frac_from_top > sb_len
-      frac_from_top = sb_len
-    end
-    track_h = track_h_tot - thumb_h
-    thumb_y = inner_y0
-    if track_h > 0
-      thumb_y = inner_y0 + (frac_from_top * track_h) / sb_len
-    end
-    sb_w = scl.scale_px(3, scale_x120)
-    sb_margin = scl.scale_px(2, scale_x120)
-    sb_x = inner_x1 - sb_w - sb_margin
-    if sb_x < inner_x0
-      sb_x = inner_x0
-    end
-    fnt.fill_rect_clipped(pixels, buf_w, buf_h, sb_x, thumb_y, sb_w, thumb_h, cfg.accent, inner_x0, inner_y0, inner_x1, inner_y1)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.thumb_y, sb.thumb_w, sb.thumb_h, thumb_col, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
     if !do_full
-      damage_union(dmg, sb_x, thumb_y, sb_w, thumb_h)
+      if sb_hovered or sb_dragging
+        damage_union(dmg, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot)
+      else
+        damage_union(dmg, sb.thumb_x, sb.thumb_y, sb.thumb_w, sb.thumb_h)
+      end
     end
   end
   drew_cursor_row
+end
+
+def render_pane(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  pane: wsmod.Pane,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  scale_x120: I32,
+  is_active: Bool,
+  multi_pane: Bool,
+  cursor_blink_on: Bool,
+  buf_idx: I32,
+  force_full: Bool,
+  dmg: Ptr[DamageRect]
+) -> Bool
+  render_pane_ex(fe, pixels, buf_w, buf_h, pane, cfg, bg_alpha, scale_x120, is_active, multi_pane, cursor_blink_on, buf_idx, force_full, false, false, dmg)
 end
 
 # Draw a Powerline pill segment: [bg_col | icon + text ]> transitioning into next_bg
@@ -705,6 +1105,536 @@ def draw_pill(
   x0 + seg_w + tri_w
 end
 
+const tab_bar_max_slots: Usize = 64
+const tab_hit_none: I32 = 0
+const tab_hit_select: I32 = 1
+const tab_hit_close: I32 = 2
+const tab_hit_new: I32 = 3
+
+struct TabSlotGeom
+  tab_idx: I32
+  x: I32
+  w: I32
+  close_x: I32
+  close_y: I32
+  close_w: I32
+  close_h: I32
+end
+
+struct TabBarGeom
+  visible: Bool
+  bar_h: I32
+  count: I32
+  slots: StaticArray[TabSlotGeom, 64]
+  new_x: I32
+  new_y: I32
+  new_w: I32
+  new_h: I32
+end
+
+struct TabBarHit
+  kind: I32
+  tab_idx: I32
+end
+
+@[nogc]
+def tab_bar_height(cell_h: I32, scale_x120: I32, tab_count: Usize, buf_h: I32) -> I32
+  if tab_count == 0 or buf_h <= 0
+    return 0
+  end
+  ch = cell_h
+  if ch < 6
+    ch = 16
+  end
+  bar_pad = scl.scale_px(10, scale_x120)
+  h = ch + bar_pad
+  if h > buf_h
+    h = buf_h
+  end
+  h
+end
+
+def tab_display_title(tab: wsmod.Tab, tab_idx: I32) -> String
+  _ = tab_idx
+  if tab.panes.len > 0
+    p_idx = tab.active_idx
+    if p_idx < 0 or p_idx >= tab.panes.len.to_i32
+      p_idx = 0
+    end
+    p = tab.panes[p_idx.to_usize]
+    if p.term.title_set and p.term.title.len > 0
+      return p.term.title
+    end
+    if p.probe.cwd_short.len > 0
+      return p.probe.cwd_short
+    end
+    if p.probe.proc_name.len > 0
+      return p.probe.proc_name
+    end
+  end
+  "Terminal"
+end
+
+def compute_tab_bar_geom(
+  fe: Ptr[fnt.TermFont],
+  ws: wsmod.Workspace,
+  buf_w: I32,
+  buf_h: I32,
+  scale_x120: I32
+) -> TabBarGeom
+  g = TabBarGeom.zero()
+  if ws.tabs.len == 0 or buf_w <= 0 or buf_h <= 0
+    return g
+  end
+  bar_h = tab_bar_height(fe.cell_h, scale_x120, ws.tabs.len, buf_h)
+  if bar_h <= 0
+    return g
+  end
+  s2 = scl.scale_px(2, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
+  s6 = scl.scale_px(6, scale_x120)
+  s8 = scl.scale_px(8, scale_x120)
+  s10 = scl.scale_px(10, scale_x120)
+  cw = fe.cell_w
+  if cw < 4
+    cw = 8
+  end
+
+  g.visible = true
+  g.bar_h = bar_h
+
+  btn_h = bar_h - s6
+  if btn_h < scl.scale_px(14, scale_x120)
+    btn_h = bar_h - s2
+  end
+  if btn_h < 1
+    btn_h = 1
+  end
+  if btn_h > bar_h
+    btn_h = bar_h
+  end
+  new_w = btn_h
+  if new_w > buf_w
+    new_w = buf_w
+  end
+  new_y = (bar_h - btn_h) / 2
+  if new_y < 0
+    new_y = 0
+  end
+
+  n_i32 = ws.tabs.len.to_i32
+  if n_i32 > tab_bar_max_slots.to_i32
+    n_i32 = tab_bar_max_slots.to_i32
+  end
+
+  gap = s2
+  left_pad = s4
+  right_reserve = new_w + s6
+  avail_w = buf_w - left_pad - right_reserve
+  if avail_w < n_i32
+    avail_w = buf_w - left_pad - new_w
+  end
+  if avail_w < 1
+    avail_w = 1
+  end
+
+  close_sz = btn_h - s2
+  if close_sz > scl.scale_px(16, scale_x120)
+    close_sz = scl.scale_px(16, scale_x120)
+  end
+  if close_sz < scl.scale_px(12, scale_x120)
+    close_sz = btn_h
+  end
+  if bar_h > s2 and close_sz > bar_h - s2
+    close_sz = bar_h - s2
+  end
+  if close_sz < 1
+    close_sz = 1
+  end
+  close_y = (bar_h - close_sz) / 2
+  if close_y < 0
+    close_y = 0
+  end
+
+  min_tab_w = scl.scale_px(120, scale_x120)
+  max_tab_w = scl.scale_px(220, scale_x120)
+  if min_tab_w > max_tab_w
+    min_tab_w = max_tab_w
+  end
+
+  pref_w = StaticArray[I32, 64].zero()
+  total_pref: I64 = 0
+  i: I32 = 0
+  while i < n_i32
+    title = fnt.utf8_truncate_cols(tab_display_title(ws.tabs[i.to_usize], i), 24)
+    tw = s10 + fnt.utf8_display_cols(title) * cw + s8 + close_sz + s6
+    if tw < min_tab_w
+      tw = min_tab_w
+    end
+    if tw > max_tab_w
+      tw = max_tab_w
+    end
+    pref_w[i.to_usize] = tw
+    total_pref += tw.to_i64
+    if i > 0
+      total_pref += gap.to_i64
+    end
+    i += 1
+  end
+
+  use_equal = total_pref > avail_w.to_i64
+  eq_w: I32 = 0
+  eq_rem: I32 = 0
+  if use_equal
+    gaps_tot = gap * (n_i32 - 1)
+    if avail_w < n_i32 + gaps_tot
+      gap = 0
+      gaps_tot = 0
+    end
+    rem_w = avail_w - gaps_tot
+    if rem_w < 1
+      rem_w = 1
+    end
+    eq_w = rem_w / n_i32
+    eq_rem = rem_w % n_i32
+  end
+
+  x = left_pad
+  if x >= buf_w
+    x = 0
+  end
+  i = 0
+  while i < n_i32 and x < buf_w
+    w = pref_w[i.to_usize]
+    if use_equal
+      w = eq_w
+      if i < eq_rem
+        w += 1
+      end
+    end
+    if w < 1
+      w = 1
+    end
+    if x + w > buf_w - new_w
+      w = (buf_w - new_w) - x
+    end
+    if w <= 0
+      break
+    end
+    cw_box = close_sz
+    cx = x + w - cw_box - s4
+    if cx < x + s2
+      cx = x + w - cw_box
+    end
+    if cx < x
+      cx = x
+      cw_box = w
+    end
+    if cx + cw_box > x + w
+      cw_box = x + w - cx
+    end
+    if cw_box < 0
+      cw_box = 0
+    end
+    g.slots[i.to_usize] = TabSlotGeom.new(i, x, w, cx, close_y, cw_box, close_sz)
+    x += w + gap
+    i += 1
+  end
+  g.count = i
+
+  new_x = x + s2
+  if g.count == 0
+    new_x = left_pad
+  end
+  if new_x + new_w > buf_w - s2
+    new_x = buf_w - new_w - s2
+  end
+  if new_x < 0
+    new_x = 0
+  end
+  g.new_x = new_x
+  g.new_y = new_y
+  g.new_w = new_w
+  g.new_h = btn_h
+  g
+end
+
+@[nogc]
+def tab_bar_hit_test(g: Ptr[TabBarGeom], mx: I32, my: I32) -> TabBarHit
+  if !g.visible or mx < 0 or my < 0 or my >= g.bar_h
+    return TabBarHit.new(tab_hit_none, -1)
+  end
+  if g.new_w > 0 and g.new_h > 0 and mx >= g.new_x and mx < g.new_x + g.new_w and my >= g.new_y and my < g.new_y + g.new_h
+    return TabBarHit.new(tab_hit_new, -1)
+  end
+  i: I32 = 0
+  while i < g.count
+    slot = g.slots[i.to_usize]
+    if mx >= slot.x and mx < slot.x + slot.w
+      if slot.close_w > 0 and slot.close_h > 0 and mx >= slot.close_x and mx < slot.close_x + slot.close_w and my >= slot.close_y and my < slot.close_y + slot.close_h
+        return TabBarHit.new(tab_hit_close, slot.tab_idx)
+      end
+      return TabBarHit.new(tab_hit_select, slot.tab_idx)
+    end
+    i += 1
+  end
+  TabBarHit.new(tab_hit_none, -1)
+end
+
+@[nogc]
+def draw_plus_icon_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  w: I32,
+  h: I32,
+  color: U32,
+  thick: I32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  min_d = w
+  if h < min_d
+    min_d = h
+  end
+  if min_d <= 0
+    return
+  end
+  t = thick
+  if t < 1
+    t = 1
+  end
+  if t > min_d
+    t = min_d
+  end
+  arm = (min_d * 5) / 10
+  if arm < t + 2 and min_d >= t + 2
+    arm = t + 2
+  end
+  if arm > min_d - 2 and min_d > 2
+    arm = min_d - 2
+  end
+  if arm < t
+    arm = t
+  end
+  hx = x + (w - arm) / 2
+  hy = y + (h - t) / 2
+  vx = x + (w - t) / 2
+  vy = y + (h - arm) / 2
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, hx, hy, arm, t, color, clip_x0, clip_y0, clip_x1, clip_y1)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, vx, vy, t, arm, color, clip_x0, clip_y0, clip_x1, clip_y1)
+end
+
+@[nogc]
+def draw_close_icon_clipped(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  x: I32,
+  y: I32,
+  w: I32,
+  h: I32,
+  color: U32,
+  thick: I32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32
+) -> Void
+  min_d = w
+  if h < min_d
+    min_d = h
+  end
+  if min_d <= 0
+    return
+  end
+  t = thick
+  if t < 1
+    t = 1
+  end
+  if t > min_d
+    t = min_d
+  end
+  span = (min_d * 48) / 100
+  if span < t + 2 and min_d >= t + 2
+    span = t + 2
+  end
+  if span > min_d - 2 and min_d > 2
+    span = min_d - 2
+  end
+  if span < t
+    span = t
+  end
+  x0 = x + (w - span) / 2
+  y0 = y + (h - span) / 2
+  steps = span - t
+  k: I32 = 0
+  while k <= steps
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, x0 + k, y0 + k, t, t, color, clip_x0, clip_y0, clip_x1, clip_y1)
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, x0 + steps - k, y0 + k, t, t, color, clip_x0, clip_y0, clip_x1, clip_y1)
+    k += 1
+  end
+end
+
+def render_tab_bar_ex(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  os_id: sp.OsIdentity,
+  bar_h: I32,
+  scale_x120: I32,
+  hover_tab: I32,
+  hover_close_tab: I32,
+  hover_new: Bool
+) -> Void
+  _ = os_id
+  if bar_h <= 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s4 = scl.scale_px(4, scale_x120)
+  s8 = scl.scale_px(8, scale_x120)
+
+  g = compute_tab_bar_geom(fe, ws, buf_w, buf_h, scale_x120)
+  eff_h = bar_h
+  if eff_h > buf_h
+    eff_h = buf_h
+  end
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, 0, 0, buf_w, eff_h, cfg.bar_bg, bg_alpha, 0, 0, buf_w, eff_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, 0, eff_h - s1, buf_w, s1, cfg.border_color, 0, 0, buf_w, eff_h)
+
+  cw = fe.cell_w
+  if cw < 4
+    cw = 8
+  end
+  ch = fe.cell_h
+  ty = (eff_h - ch) / 2
+  inactive_bg = blend_rgb_255(cfg.bar_bg, cfg.bar_pill_bg, 72)
+  icon_thick = scl.scale_px(1, scale_x120)
+  if scale_x120 >= 180
+    icon_thick = scl.scale_px(2, scale_x120)
+  end
+
+  i: I32 = 0
+  while i < g.count
+    slot = g.slots[i.to_usize]
+    tab = ws.tabs[slot.tab_idx.to_usize]
+    active = (slot.tab_idx == ws.active_tab)
+    hovered = (slot.tab_idx == hover_tab)
+    close_hov = (slot.tab_idx == hover_close_tab)
+
+    tbg = inactive_bg
+    tbg_a: U32 = 255
+    if !active and !hovered
+      tbg_a = bg_alpha
+    end
+    tfg = ensure_fg_contrast(cfg.palette[8], tbg, 400)
+    if hovered and !active
+      tbg = cfg.bar_pill_bg
+      tfg = ensure_fg_contrast(cfg.fg, tbg, 450)
+    end
+    if active
+      tbg = cfg.bg
+      tbg_a = bg_alpha
+      tfg = cfg.fg
+    end
+
+    tab_x1 = slot.x + slot.w
+    if tab_x1 > buf_w
+      tab_x1 = buf_w
+    end
+    body_y = s2
+    body_h = eff_h - s2 - s1
+    if active
+      body_h = eff_h - s2
+    end
+    if body_h < 1
+      body_y = 0
+      body_h = eff_h
+    end
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, slot.x, body_y, slot.w, body_h, tbg, tbg_a, slot.x, 0, tab_x1, eff_h)
+
+    if active
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, slot.x, 0, slot.w, s2, cfg.accent, slot.x, 0, tab_x1, eff_h)
+      # Side dividers frame the active tab cleanly.
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, slot.x, 0, s1, eff_h, cfg.border_color, slot.x, 0, tab_x1, eff_h)
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, tab_x1 - s1, 0, s1, eff_h, cfg.border_color, slot.x, 0, tab_x1, eff_h)
+    else
+      # Subtle separator after inactive tabs.
+      if slot.tab_idx + 1 != ws.active_tab
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, tab_x1 - s1, s4, s1, eff_h - s8, cfg.border_color, slot.x, 0, tab_x1, eff_h)
+      end
+    end
+
+    # Draw label strictly to the left of the close button.
+    text_x0 = slot.x + s8
+    text_x1 = slot.close_x - s4
+    if text_x1 > tab_x1
+      text_x1 = tab_x1
+    end
+    if text_x1 > text_x0 + cw
+      max_cols = (text_x1 - text_x0) / cw
+      label = fnt.utf8_truncate_cols(tab_display_title(tab, slot.tab_idx), max_cols)
+      tst: U8 = 0
+      if active
+        tst = 1
+      end
+      _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, text_x0, ty, label.cstr, label.len, tfg, tst, text_x0, 0, text_x1, eff_h - s1)
+    end
+
+    # Draw clickable close 'x' button.
+    if slot.close_w > 0 and slot.close_h > 0
+      close_x1 = slot.close_x + slot.close_w
+      if close_x1 > tab_x1
+        close_x1 = tab_x1
+      end
+      close_y1 = slot.close_y + slot.close_h
+      if close_y1 > eff_h
+        close_y1 = eff_h
+      end
+      x_fg = ensure_fg_contrast(cfg.palette[8], tbg, 350)
+      if active
+        x_fg = ensure_fg_contrast(cfg.fg, tbg, 450)
+      end
+      if close_hov
+        hov_bg = blend_rgb_255(tbg, cfg.palette[1], 185)
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, slot.close_x, slot.close_y, slot.close_w, slot.close_h, hov_bg, slot.close_x, slot.close_y, close_x1, close_y1)
+        x_fg = 0xFFFFFF
+      end
+      draw_close_icon_clipped(pixels, buf_w, buf_h, slot.close_x, slot.close_y, slot.close_w, slot.close_h, x_fg, icon_thick, slot.close_x, slot.close_y, close_x1, close_y1)
+    end
+
+    i += 1
+  end
+
+  # Draw clickable '+' new-tab button.
+  if g.new_w > 0 and g.new_h > 0
+    nx1 = g.new_x + g.new_w
+    if nx1 > buf_w
+      nx1 = buf_w
+    end
+    ny1 = g.new_y + g.new_h
+    if ny1 > eff_h
+      ny1 = eff_h
+    end
+    plus_fg = ensure_fg_contrast(cfg.fg, cfg.bar_bg, 450)
+    if hover_new
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.new_x, g.new_y, g.new_w, g.new_h, cfg.bar_pill_bg, g.new_x, g.new_y, nx1, ny1)
+      plus_fg = cfg.fg
+    end
+    draw_plus_icon_clipped(pixels, buf_w, buf_h, g.new_x, g.new_y, g.new_w, g.new_h, plus_fg, icon_thick, g.new_x, g.new_y, nx1, ny1)
+  end
+end
+
 def render_tab_bar(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
@@ -717,63 +1647,7 @@ def render_tab_bar(
   bar_h: I32,
   scale_x120: I32
 ) -> Void
-  _ = os_id
-  if bar_h <= 0 or buf_w <= 0 or buf_h <= 0
-    return
-  end
-  s1 = scl.scale_px(1, scale_x120)
-  s2 = scl.scale_px(2, scale_x120)
-  s3 = scl.scale_px(3, scale_x120)
-  s4 = scl.scale_px(4, scale_x120)
-  s6 = scl.scale_px(6, scale_x120)
-  s10 = scl.scale_px(10, scale_x120)
-  s12 = scl.scale_px(12, scale_x120)
-  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, 0, 0, buf_w, bar_h, cfg.bar_bg, bg_alpha, 0, 0, buf_w, bar_h)
-  fnt.fill_rect_clipped(pixels, buf_w, buf_h, 0, bar_h - s1, buf_w, s1, cfg.border_color, 0, 0, buf_w, bar_h)
-
-  cw = fe.cell_w
-  ch = fe.cell_h
-  ty = (bar_h - ch) / 2
-  x = s6
-  i: I32 = 0
-  while i < ws.tabs.len.to_i32 and x < buf_w
-    tab = ws.tabs[i.to_usize]
-    active = (i == ws.active_tab)
-    label = "tab #{i + 1}"
-    if tab.panes.len > 0
-      p_idx = tab.active_idx
-      if p_idx < 0 or p_idx >= tab.panes.len.to_i32
-        p_idx = 0
-      end
-      p = tab.panes[p_idx.to_usize]
-      if p.probe.cwd_short.len > 0
-        label = "#{i + 1}: #{p.probe.cwd_short}"
-      end
-    end
-    label = fnt.utf8_truncate_cols(label, 26)
-    tw = s10 + fnt.utf8_display_cols(label) * cw + s12
-    tbg = cfg.bar_bg
-    tfg = cfg.palette[8]
-    if active
-      tbg = cfg.bg
-      tfg = cfg.fg
-    end
-    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, x, s2, tw, bar_h - s3, tbg, bg_alpha, 0, 0, buf_w, bar_h)
-    if active
-      fnt.fill_rect_clipped(pixels, buf_w, buf_h, x, 0, tw, s2, cfg.accent, 0, 0, buf_w, bar_h)
-    end
-    tst: U8 = 0
-    if active
-      tst = 1
-    end
-    tab_clip_x1 = x + tw
-    if tab_clip_x1 > buf_w
-      tab_clip_x1 = buf_w
-    end
-    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, x + s10, ty, label.cstr, label.len, tfg, tst, x, 0, tab_clip_x1, bar_h - s1)
-    x += tw + s4
-    i += 1
-  end
+  render_tab_bar_ex(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, bar_h, scale_x120, -1, -1, false)
 end
 
 def metric_color_pct(pct: I32, cfg: cfgmod.Config) -> U32
@@ -1282,7 +2156,7 @@ def render_status_bar(
   end
 end
 
-def render_frame_dirty(
+def render_frame_dirty_tabs(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
@@ -1297,7 +2171,13 @@ def render_frame_dirty(
   logical_font_px: I32,
   buf_idx: I32,
   force_full: Bool,
-  redraw_chrome: Bool
+  redraw_chrome: Bool,
+  ctx_menu: Ptr[ContextMenu]?,
+  sb_hover_pane_id: I32,
+  sb_drag_pane_id: I32,
+  tab_hover_idx: I32,
+  tab_hover_close_idx: I32,
+  tab_hover_new: Bool
 ) -> DamageRect
   dmg = damage_empty()
   if buf_w <= 0 or buf_h <= 0
@@ -1310,16 +2190,10 @@ def render_frame_dirty(
   end
   bar_pad = scl.scale_px(10, scale_x120)
 
-  tab_h: I32 = 0
-  if ws.tabs.len > 1
-    tab_h = fe.cell_h + bar_pad
-    if tab_h > buf_h
-      tab_h = buf_h
-    end
-    if draw_chrome
-      render_tab_bar(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tab_h, scale_x120)
-      damage_union(&dmg, 0, 0, buf_w, tab_h)
-    end
+  tab_h = tab_bar_height(fe.cell_h, scale_x120, ws.tabs.len, buf_h)
+  if tab_h > 0 and draw_chrome
+    render_tab_bar_ex(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tab_h, scale_x120, tab_hover_idx, tab_hover_close_idx, tab_hover_new)
+    damage_union(&dmg, 0, 0, buf_w, tab_h)
   end
 
   status_h: I32 = 0
@@ -1349,7 +2223,9 @@ def render_frame_dirty(
     multi = (t.panes.len > 1 and !t.zoomed)
     if t.zoomed and t.active_idx >= 0 and t.active_idx < t.panes.len.to_i32
       ap = t.panes[t.active_idx.to_usize]
-      drew_cur = render_pane(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, &dmg)
+      shov = (sb_hover_pane_id == ap.id)
+      sdrag = (sb_drag_pane_id == ap.id)
+      drew_cur = render_pane_ex(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, shov, sdrag, &dmg)
       if drew_cur or force_full
         render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120, false, &dmg)
       end
@@ -1358,7 +2234,9 @@ def render_frame_dirty(
       while i < t.panes.len.to_i32
         p = t.panes[i.to_usize]
         act = (i == t.active_idx)
-        drew_cur = render_pane(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, &dmg)
+        shov = (sb_hover_pane_id == p.id)
+        sdrag = (sb_drag_pane_id == p.id)
+        drew_cur = render_pane_ex(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, shov, sdrag, &dmg)
         if act and (drew_cur or force_full)
           render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120, multi, &dmg)
         end
@@ -1372,8 +2250,58 @@ def render_frame_dirty(
     damage_union(&dmg, 0, status_y, buf_w, status_h)
   end
 
+  if ctx_menu != nil
+    cm: Ptr[ContextMenu] = ctx_menu
+    if cm.open
+      render_context_menu(fe, pixels, buf_w, buf_h, cm, cfg, scale_x120, &dmg)
+    end
+  end
+
   damage_clamp(&dmg, buf_w, buf_h)
   dmg
+end
+
+def render_frame_dirty_ex(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  os_id: sp.OsIdentity,
+  tel: telmod.Telemetry,
+  cursor_blink_on: Bool,
+  scale_x120: I32,
+  logical_font_px: I32,
+  buf_idx: I32,
+  force_full: Bool,
+  redraw_chrome: Bool,
+  ctx_menu: Ptr[ContextMenu]?,
+  sb_hover_pane_id: I32,
+  sb_drag_pane_id: I32
+) -> DamageRect
+  render_frame_dirty_tabs(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tel, cursor_blink_on, scale_x120, logical_font_px, buf_idx, force_full, redraw_chrome, ctx_menu, sb_hover_pane_id, sb_drag_pane_id, -1, -1, false)
+end
+
+def render_frame_dirty(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  os_id: sp.OsIdentity,
+  tel: telmod.Telemetry,
+  cursor_blink_on: Bool,
+  scale_x120: I32,
+  logical_font_px: I32,
+  buf_idx: I32,
+  force_full: Bool,
+  redraw_chrome: Bool
+) -> DamageRect
+  render_frame_dirty_ex(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tel, cursor_blink_on, scale_x120, logical_font_px, buf_idx, force_full, redraw_chrome, nil, -1, -1)
 end
 
 def render_frame(

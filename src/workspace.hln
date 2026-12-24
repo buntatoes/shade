@@ -167,6 +167,66 @@ def ws_new_tab(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h
   ws.active_tab = ws.tabs.len.to_i32 - 1
 end
 
+# Switch active tab to idx; returns true when active_tab changed.
+def ws_select_tab(ws: Workspace, idx: I32) -> Bool
+  if idx < 0 or idx >= ws.tabs.len.to_i32 or idx == ws.active_tab
+    return false
+  end
+  ws.active_tab = idx
+  true
+end
+
+# Cycle active tab by delta (+1 next, -1 previous), wrapping across tabs.
+def ws_step_tab(ws: Workspace, delta: I32) -> Bool
+  n = ws.tabs.len.to_i32
+  if n <= 1
+    return false
+  end
+  step = delta % n
+  if step < 0
+    step += n
+  end
+  next_idx = (ws.active_tab + step) % n
+  if next_idx == ws.active_tab
+    return false
+  end
+  ws.active_tab = next_idx
+  true
+end
+
+# Close tab at idx and all of its panes; returns true if a tab was removed.
+# Closing a background tab keeps focus on the previously active tab.
+# Closing the active tab selects an adjacent tab (or leaves tabs empty).
+def ws_close_tab(ws: Workspace, idx: I32) -> Bool
+  n = ws.tabs.len.to_i32
+  if idx < 0 or idx >= n
+    return false
+  end
+  closing = ws.tabs[idx.to_usize]
+  pi: Usize = 0
+  while pi < closing.panes.len
+    ptymod.pty_close(closing.panes[pi].pty)
+    pi += 1
+  end
+  next_tabs = Array[Tab].new()
+  ti: I32 = 0
+  while ti < n
+    if ti != idx
+      next_tabs.push(ws.tabs[ti.to_usize])
+    end
+    ti += 1
+  end
+  ws.tabs = next_tabs
+  if ws.tabs.len == 0
+    ws.active_tab = 0
+  elsif idx < ws.active_tab
+    ws.active_tab -= 1
+  elsif ws.active_tab >= ws.tabs.len.to_i32
+    ws.active_tab = ws.tabs.len.to_i32 - 1
+  end
+  true
+end
+
 def ws_split_active(
   ws: Workspace,
   mode: I32,

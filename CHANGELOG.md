@@ -2,6 +2,16 @@
 
 All notable changes to `shade` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Right-click **Copy / Paste** context menu (`ContextMenu` in `src/render.hln`, wired in `src/main.hln`) with theme-aware borders, subtle shadow, hover highlight, disabled `Copy` state when no text is selected, edge flipping/clamping, pointer cursor updates, and `Shift+Right-Click` override inside mouse-reporting apps.
+- Interactive scrollback scrollbar (`ScrollbarGeom` in `src/render.hln`, wired in `src/main.hln`): clicking the right-edge track jumps to that scrollback position, dragging the thumb scrubs smoothly through history without starting text selection, hovering the right edge reveals and widens the thumb (even at the bottom prompt when scrollback exists), and 64-bit math prevents overflow on large scrollbacks.
+- XFCE-style always-visible top tab bar (`TabBarGeom` / `TabBarHit` in `src/render.hln`, `ws_select_tab` / `ws_step_tab` / `ws_close_tab` in `src/workspace.hln`, `scale_compute_pane_area` in `src/scale.hln`, wired in `src/main.hln`): displays tab title (OSC 2 title, CWD, process name, or `Terminal`), active-tab accent stripe, clickable and hoverable close (`×`) and new-tab (`+`) buttons, middle-click tab close, narrow-window shrinking, pointer cursor updates, `Ctrl+PageDown` / `Ctrl+PageUp` cycling alongside `Ctrl+Tab` / `Ctrl+Shift+Tab`, background/active title refresh, and context-menu top clamping below the tab bar.
+
+### Fixed
+- Allow mouse wheel scrolling anywhere in the window when a single pane (or zoomed pane) is shown, instead of dropping wheel events over the status or tab bar (`src/main.hln`).
+
 ## [0.1.3] - 2026-12-23
 
 ### Added

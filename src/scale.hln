@@ -109,7 +109,7 @@ def scale_compute_pane_area(
   end
   bar_pad = scale_px(10, scale_x120)
   tab_h: I32 = 0
-  if tab_count > 1
+  if tab_count > 0
     tab_h = ch + bar_pad
   end
   bar_h: I32 = 0

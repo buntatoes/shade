@@ -269,15 +269,145 @@ def apply_scrollback_limit_all(ws: wsmod.Workspace, new_limit: I32) -> Void
   end
 end
 
+class UiState
+  ctx_menu: rnd.ContextMenu
+  sb_drag_active: Bool
+  sb_drag_pane_id: I32
+  sb_drag_grab_y: I32
+  sb_hover_pane_id: I32
+  tab_hover_idx: I32
+  tab_hover_close_idx: I32
+  tab_hover_new: Bool
+  tab_bar_hover: Bool
+  cursor_shape: ev.CursorShape
+
+  def initialize()
+    @ctx_menu = rnd.ctx_menu_empty()
+    @sb_drag_active = false
+    @sb_drag_pane_id = -1
+    @sb_drag_grab_y = 0
+    @sb_hover_pane_id = -1
+    @tab_hover_idx = -1
+    @tab_hover_close_idx = -1
+    @tab_hover_new = false
+    @tab_bar_hover = false
+    @cursor_shape = ev.CursorShape.text
+  end
+end
+
+def pane_top_bound(
+  cfg: cfgmod.Config,
+  fe: Ptr[fnt.TermFont],
+  buf_h: I32,
+  scale_x120: I32,
+  tab_count: Usize
+) -> I32
+  ay: I32 = 0
+  ah: I32 = buf_h
+  scl.scale_compute_pane_area(1, buf_h, fe.cell_h, scale_x120, tab_count, cfg.status_bar, &ay, &ah)
+  ay
+end
+
+def clear_tab_interaction(ws: wsmod.Workspace, ui: UiState, mouse_rep_mask: Ptr[U8]) -> Void
+  ap_opt = wsmod.ws_active_pane(ws)
+  if ap_opt != nil
+    ap_opt.term.sel_dragging = false
+  end
+  ui.sb_hover_pane_id = -1
+  mouse_rep_mask.* = 0
+end
+
+def tab_titles_sig(ws: wsmod.Workspace) -> U64
+  h: U64 = 1469598103934665603
+  h = (h ^ ws.tabs.len.to_u64) * 1099511628211
+  h = (h ^ ws.active_tab.to_u64) * 1099511628211
+  ti: Usize = 0
+  while ti < ws.tabs.len
+    label = rnd.tab_display_title(ws.tabs[ti], ti.to_i32)
+    h = (h ^ (ti.to_u64 + 1)) * 1099511628211
+    bi: Usize = 0
+    while bi < label.len
+      h = (h ^ label[bi].to_u64) * 1099511628211
+      bi += 1
+    end
+    ti += 1
+  end
+  h
+end
+
+def ui_cancel_overlays(ui: UiState, full_mask: Ptr[U8], chrome_mask: Ptr[U8]) -> Bool
+  changed = false
+  if ui.ctx_menu.open
+    rnd.ctx_menu_close(&ui.ctx_menu)
+    full_mask.* = 3
+    chrome_mask.* = 3
+    changed = true
+  end
+  if ui.sb_drag_active
+    ui.sb_drag_active = false
+    ui.sb_drag_pane_id = -1
+    full_mask.* = 3
+    chrome_mask.* = 3
+    changed = true
+  end
+  changed
+end
+
+def sync_cursor_shape(w: Ptr[disp.DispWindow], ui: UiState, mx: I32, my: I32) -> Void
+  want = ev.CursorShape.text
+  if ui.ctx_menu.open
+    item = rnd.ctx_menu_hit_item(&ui.ctx_menu, mx, my)
+    if item == rnd.ctx_item_paste or (item == rnd.ctx_item_copy and ui.ctx_menu.can_copy)
+      want = ev.CursorShape.pointer
+    else
+      want = ev.CursorShape.default
+    end
+  elsif ui.sb_drag_active or ui.sb_hover_pane_id >= 0
+    want = ev.CursorShape.default
+  elsif ui.tab_hover_new or ui.tab_hover_close_idx >= 0 or ui.tab_hover_idx >= 0
+    want = ev.CursorShape.pointer
+  elsif ui.tab_bar_hover
+    want = ev.CursorShape.default
+  end
+  if want != ui.cursor_shape
+    ui.cursor_shape = want
+    disp.disp_set_cursor(w, want)
+  end
+end
+
+def copy_pane_selection(w: Ptr[disp.DispWindow], pane: wsmod.Pane) -> Void
+  txt = termmod.term_selected_text(pane.term)
+  if txt.len > 0
+    _ = disp.disp_set_clipboard(w, txt)
+  end
+end
+
+def paste_clipboard_to_pane(w: Ptr[disp.DispWindow], wq: PtyWriteQueue, pane: wsmod.Pane, chrome_mask: Ptr[U8]) -> Void
+  clip = disp.disp_get_clipboard(w)
+  if clip.len > 0
+    payload = disp.disp_build_bracketed_paste(clip, pane.term.bracketed_paste)
+    pty_enqueue_str(wq, pane, payload)
+    if pane.term.view_offset > 0
+      pane.term.view_offset = 0
+      termmod.term_mark_all_dirty(pane.term)
+      chrome_mask.* = 3
+    end
+  end
+end
+
 def handle_wheel_scroll(
   pane: wsmod.Pane,
   wq: PtyWriteQueue,
   cfg: cfgmod.Config,
   fe: Ptr[fnt.TermFont],
   inp: disp.DispInput,
-  scale_x120: I32
+  scale_x120: I32,
+  allow_outside_pane: Bool
 ) -> Bool
   in_pane = disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, pane.rect_x, pane.rect_y, pane.rect_w, pane.rect_h)
+  if !in_pane and !allow_outside_pane
+    return false
+  end
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
   raw_cx = scl.scale_pixel_to_cell(inp.mouse_x, pane.rect_x + pad_x, fe.cell_w)
@@ -310,10 +440,6 @@ def handle_wheel_scroll(
       i += 1
     end
     return true
-  end
-
-  if !in_pane
-    return false
   end
 
   unit = scl.scroll_lines_unit_v120(cfg.scroll_lines)
@@ -385,31 +511,150 @@ def handle_input(
   scale_x120: I32,
   full_mask: Ptr[U8],
   chrome_mask: Ptr[U8],
-  mouse_rep_mask: Ptr[U8]
+  mouse_rep_mask: Ptr[U8],
+  ui: UiState
 ) -> Bool
   need_relayout = false
   had_activity = false
   pad_x = scl.scale_px(cfg.padding_x, scale_x120)
   pad_y = scl.scale_px(cfg.padding_y, scale_x120)
 
+  if inp.focus_out
+    if ui.tab_hover_idx >= 0 or ui.tab_hover_close_idx >= 0 or ui.tab_hover_new or ui.tab_bar_hover
+      ui.tab_hover_idx = -1
+      ui.tab_hover_close_idx = -1
+      ui.tab_hover_new = false
+      ui.tab_bar_hover = false
+      chrome_mask.* = 3
+      had_activity = true
+    end
+    if ui_cancel_overlays(ui, full_mask, chrome_mask)
+      had_activity = true
+    end
+  end
+
   # Fullscreen toggle (plain F11 without modifiers)
   if inp.f11_pressed
+    _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
     disp.disp_set_fullscreen(w, !disp.disp_is_fullscreen(w))
     full_mask.* = 3
     chrome_mask.* = 3
     return true
   end
 
+  # Right-click context menu interaction (Copy / Paste)
+  if ui.ctx_menu.open
+    if inp.mouse_moved
+      new_hover = rnd.ctx_menu_hit_item(&ui.ctx_menu, inp.mouse_x, inp.mouse_y)
+      if new_hover != ui.ctx_menu.hover_item
+        ui.ctx_menu.hover_item = new_hover
+        full_mask.* = 3
+        chrome_mask.* = 3
+        had_activity = true
+      end
+    end
+    if inp.mouse_pressed
+      item = rnd.ctx_menu_hit_item(&ui.ctx_menu, inp.mouse_x, inp.mouse_y)
+      if item == rnd.ctx_item_copy
+        if ui.ctx_menu.can_copy
+          target_opt = ws_find_pane_by_id(ws, ui.ctx_menu.pane_id)
+          if target_opt == nil
+            target_opt = wsmod.ws_active_pane(ws)
+          end
+          if target_opt != nil
+            copy_pane_selection(w, target_opt)
+          end
+          rnd.ctx_menu_close(&ui.ctx_menu)
+          full_mask.* = 3
+          chrome_mask.* = 3
+        end
+        return true
+      elsif item == rnd.ctx_item_paste
+        target_opt = ws_find_pane_by_id(ws, ui.ctx_menu.pane_id)
+        if target_opt == nil
+          target_opt = wsmod.ws_active_pane(ws)
+        end
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        if target_opt != nil
+          paste_clipboard_to_pane(w, wq, target_opt, chrome_mask)
+        end
+        return true
+      elsif !rnd.ctx_menu_contains(&ui.ctx_menu, inp.mouse_x, inp.mouse_y)
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      end
+      return had_activity
+    end
+    if inp.key_escape
+      rnd.ctx_menu_close(&ui.ctx_menu)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    end
+    if inp.right_pressed
+      tab_h_rc = rnd.tab_bar_height(fe.cell_h, scale_x120, ws.tabs.len, buf_h)
+      if inp.mouse_y >= 0 and inp.mouse_y < tab_h_rc
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      end
+      at_m_opt = wsmod.ws_active_tab(ws)
+      ap_m_opt = wsmod.ws_active_pane(ws)
+      if at_m_opt != nil and ap_m_opt != nil
+        at_m: wsmod.Tab = at_m_opt
+        ap_m: wsmod.Pane = ap_m_opt
+        if !at_m.zoomed and at_m.panes.len > 1
+          pi_m: I32 = 0
+          while pi_m < at_m.panes.len.to_i32
+            pm = at_m.panes[pi_m.to_usize]
+            if disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, pm.rect_x, pm.rect_y, pm.rect_w, pm.rect_h)
+              if at_m.active_idx != pi_m
+                ap_m.term.sel_dragging = false
+                mouse_rep_mask.* = 0
+                at_m.active_idx = pi_m
+              end
+              ap_m = pm
+              break
+            end
+            pi_m += 1
+          end
+        end
+        top_min = pane_top_bound(cfg, fe, buf_h, scale_x120, ws.tabs.len)
+        rnd.ctx_menu_open_in_bounds(&ui.ctx_menu, fe, inp.mouse_x, inp.mouse_y, buf_w, buf_h, top_min, scale_x120, ap_m.term.sel_active, ap_m.id)
+        full_mask.* = 3
+        chrome_mask.* = 3
+      end
+      return true
+    end
+    if inp.scroll_v120_y != 0 or inp.key_enter or inp.key_backspace or inp.key_delete or inp.key_tab or inp.key_left or inp.key_right or inp.key_up or inp.key_down or inp.key_home or inp.key_end or inp.key_page_up or inp.key_page_down or inp.key_insert or inp.key_fn != 0 or inp.ctrl_key != 0 or inp.text_len > 0 or inp.key_char_count > 0
+      rnd.ctx_menu_close(&ui.ctx_menu)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
+    elsif inp.right_released or inp.mouse_released or inp.middle_pressed or inp.middle_released
+      return had_activity
+    end
+  end
+
   # Ctrl+Shift shortcuts (without Alt so Ctrl+Alt+Shift passes through to PTY)
   if inp.ctrl_down and inp.shift_down and !inp.alt_down
     if inp.key_tab and ws.tabs.len > 1
-      ws.active_tab = (ws.active_tab + ws.tabs.len.to_i32 - 1) % ws.tabs.len.to_i32
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      clear_tab_interaction(ws, ui, mouse_rep_mask)
+      _ = wsmod.ws_step_tab(ws, -1)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
     end
     ck = inp.ctrl_key
     if ck == 84 or ck == 116 # Ctrl+Shift+T: new tab
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      clear_tab_interaction(ws, ui, mouse_rep_mask)
       cwd = ""
       ap = wsmod.ws_active_pane(ws)
       if ap != nil
@@ -427,12 +672,17 @@ def handle_input(
       chrome_mask.* = 3
       had_activity = true
     elsif ck == 87 or ck == 119 # Ctrl+Shift+W: close pane/tab
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      clear_tab_interaction(ws, ui, mouse_rep_mask)
       _ = wsmod.ws_close_active_pane(ws)
-      need_relayout = true
+      if ws.tabs.len > 0
+        need_relayout = true
+      end
       full_mask.* = 3
       chrome_mask.* = 3
       had_activity = true
     elsif ck == 68 or ck == 100 # Ctrl+Shift+D: split right
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       ay: I32 = 0
       ah: I32 = buf_h
       scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
@@ -441,6 +691,7 @@ def handle_input(
       chrome_mask.* = 3
       had_activity = true
     elsif ck == 69 or ck == 101 # Ctrl+Shift+E: split down
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       ay: I32 = 0
       ah: I32 = buf_h
       scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len, cfg.status_bar, &ay, &ah)
@@ -449,6 +700,7 @@ def handle_input(
       chrome_mask.* = 3
       had_activity = true
     elsif ck == 90 or ck == 122 # Ctrl+Shift+Z: zoom/unzoom active pane
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       at_opt = wsmod.ws_active_tab(ws)
       if at_opt != nil
         at: wsmod.Tab = at_opt
@@ -461,27 +713,13 @@ def handle_input(
     elsif ck == 67 or ck == 99 # Ctrl+Shift+C: copy selection
       ap_opt = wsmod.ws_active_pane(ws)
       if ap_opt != nil
-        ap: wsmod.Pane = ap_opt
-        txt = termmod.term_selected_text(ap.term)
-        if txt.len > 0
-          _ = disp.disp_set_clipboard(w, txt)
-        end
+        copy_pane_selection(w, ap_opt)
       end
       return true
     elsif ck == 86 or ck == 118 # Ctrl+Shift+V: paste clipboard
       ap_opt = wsmod.ws_active_pane(ws)
       if ap_opt != nil
-        ap: wsmod.Pane = ap_opt
-        clip = disp.disp_get_clipboard(w)
-        if clip.len > 0
-          payload = disp.disp_build_bracketed_paste(clip, ap.term.bracketed_paste)
-          pty_enqueue_str(wq, ap, payload)
-          if ap.term.view_offset > 0
-            ap.term.view_offset = 0
-            termmod.term_mark_all_dirty(ap.term)
-            chrome_mask.* = 3
-          end
-        end
+        paste_clipboard_to_pane(w, wq, ap_opt, chrome_mask)
       end
       return true
     elsif ck == 44 or ck == 60 # Ctrl+Shift+,: reload config & theme
@@ -594,10 +832,19 @@ def handle_input(
     end
   end
 
-  # Font size zoom & tab cycle: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+Tab
-  if inp.ctrl_down and !inp.shift_down
-    if inp.key_tab and ws.tabs.len > 1
-      ws.active_tab = (ws.active_tab + 1) % ws.tabs.len.to_i32
+  # Font size zoom & tab cycle: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+Tab / Ctrl+PageUp / Ctrl+PageDown
+  if inp.ctrl_down and !inp.shift_down and !inp.alt_down
+    if (inp.key_tab or inp.key_page_down) and ws.tabs.len > 1
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      clear_tab_interaction(ws, ui, mouse_rep_mask)
+      _ = wsmod.ws_step_tab(ws, 1)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    elsif inp.key_page_up and ws.tabs.len > 1
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      clear_tab_interaction(ws, ui, mouse_rep_mask)
+      _ = wsmod.ws_step_tab(ws, -1)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -630,7 +877,9 @@ def handle_input(
     if ch0 >= 49 and ch0 <= 57
       idx = (ch0 - 49).to_i32
       if idx < ws.tabs.len.to_i32
-        ws.active_tab = idx
+        _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+        clear_tab_interaction(ws, ui, mouse_rep_mask)
+        _ = wsmod.ws_select_tab(ws, idx)
         full_mask.* = 3
         chrome_mask.* = 3
         return true
@@ -683,17 +932,157 @@ def handle_input(
     end
   end
 
-  # Mouse wheel / touchpad scroll (routed to hovered pane in multi-pane splits)
+  multi_pane = false
+  at_mp_opt = wsmod.ws_active_tab(ws)
+  if at_mp_opt != nil
+    at_mp: wsmod.Tab = at_mp_opt
+    multi_pane = (at_mp.panes.len > 1 and !at_mp.zoomed)
+  end
+
+  # Mouse wheel / touchpad scroll (routed to hovered pane in multi-pane splits;
+  # anywhere in window when single-pane/zoomed).
   if inp.scroll_v120_y != 0 or inp.scroll_stop_y
     target = ap
     hp_opt = wsmod.ws_pane_at_point(ws, inp.mouse_x, inp.mouse_y)
     if hp_opt != nil
       target = hp_opt
     end
-    if handle_wheel_scroll(target, wq, cfg, fe, inp, scale_x120)
+    if handle_wheel_scroll(target, wq, cfg, fe, inp, scale_x120, !multi_pane)
       chrome_mask.* = 3
       had_activity = true
     end
+  end
+
+  # Track active scrollbar drag across frames
+  if ui.sb_drag_active
+    drag_p_opt = ws_find_pane_by_id(ws, ui.sb_drag_pane_id)
+    if inp.mouse_down and drag_p_opt != nil
+      dp: wsmod.Pane = drag_p_opt
+      sg = rnd.compute_scrollbar_geom(dp, multi_pane, buf_w, buf_h, scale_x120, true, true)
+      if sg.visible
+        new_vo = rnd.scrollbar_offset_for_y(&sg, inp.mouse_y, ui.sb_drag_grab_y)
+        delta = new_vo - dp.term.view_offset
+        if delta != 0
+          termmod.term_scroll_view(dp.term, delta)
+          chrome_mask.* = 3
+          full_mask.* = 3
+        end
+      end
+      return true
+    else
+      ui.sb_drag_active = false
+      ui.sb_drag_pane_id = -1
+      full_mask.* = 3
+      chrome_mask.* = 3
+      had_activity = true
+    end
+  end
+
+  # Top tab bar hover and click handling (ignored during active scrollbar/selection drags)
+  if !ui.sb_drag_active and !ap.term.sel_dragging
+    tbg = rnd.compute_tab_bar_geom(fe, ws, buf_w, buf_h, scale_x120)
+    in_tab_bar = tbg.visible and inp.mouse_inside and inp.mouse_y >= 0 and inp.mouse_y < tbg.bar_h
+    new_th_idx: I32 = -1
+    new_th_close: I32 = -1
+    new_th_new = false
+    if in_tab_bar
+      thit = rnd.tab_bar_hit_test(&tbg, inp.mouse_x, inp.mouse_y)
+      if thit.kind == rnd.tab_hit_new
+        new_th_new = true
+      elsif thit.kind == rnd.tab_hit_close
+        new_th_idx = thit.tab_idx
+        new_th_close = thit.tab_idx
+      elsif thit.kind == rnd.tab_hit_select
+        new_th_idx = thit.tab_idx
+      end
+    end
+    if new_th_idx != ui.tab_hover_idx or new_th_close != ui.tab_hover_close_idx or new_th_new != ui.tab_hover_new or in_tab_bar != ui.tab_bar_hover
+      ui.tab_hover_idx = new_th_idx
+      ui.tab_hover_close_idx = new_th_close
+      ui.tab_hover_new = new_th_new
+      ui.tab_bar_hover = in_tab_bar
+      chrome_mask.* = 3
+      had_activity = true
+    end
+    if tbg.visible and inp.mouse_y >= 0 and inp.mouse_y < tbg.bar_h
+      if inp.mouse_pressed
+        phit = rnd.tab_bar_hit_test(&tbg, inp.mouse_x, inp.mouse_y)
+        if phit.kind == rnd.tab_hit_new
+          _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+          clear_tab_interaction(ws, ui, mouse_rep_mask)
+          cwd = ap.probe.cwd_full
+          ay_n: I32 = 0
+          ah_n: I32 = buf_h
+          scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len + 1, cfg.status_bar, &ay_n, &ah_n)
+          ic_n: I32 = 80
+          ir_n: I32 = 24
+          scl.scale_compute_grid(buf_w, ah_n, pad_x, pad_y, fe.cell_w, fe.cell_h, &ic_n, &ir_n)
+          wsmod.ws_new_tab(ws, cwd, ic_n, ir_n, buf_w, ah_n, false)
+          relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+          full_mask.* = 3
+          chrome_mask.* = 3
+          return true
+        elsif phit.kind == rnd.tab_hit_close
+          _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+          clear_tab_interaction(ws, ui, mouse_rep_mask)
+          if wsmod.ws_close_tab(ws, phit.tab_idx) and ws.tabs.len > 0
+            relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+          end
+          ui.tab_hover_idx = -1
+          ui.tab_hover_close_idx = -1
+          ui.tab_hover_new = false
+          full_mask.* = 3
+          chrome_mask.* = 3
+          return true
+        elsif phit.kind == rnd.tab_hit_select
+          _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+          if phit.tab_idx != ws.active_tab
+            clear_tab_interaction(ws, ui, mouse_rep_mask)
+            _ = wsmod.ws_select_tab(ws, phit.tab_idx)
+            full_mask.* = 3
+            chrome_mask.* = 3
+          end
+          return true
+        end
+        return had_activity
+      elsif inp.middle_pressed
+        mhit = rnd.tab_bar_hit_test(&tbg, inp.mouse_x, inp.mouse_y)
+        if mhit.kind == rnd.tab_hit_select or mhit.kind == rnd.tab_hit_close
+          _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+          clear_tab_interaction(ws, ui, mouse_rep_mask)
+          if wsmod.ws_close_tab(ws, mhit.tab_idx) and ws.tabs.len > 0
+            relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+          end
+          ui.tab_hover_idx = -1
+          ui.tab_hover_close_idx = -1
+          ui.tab_hover_new = false
+          full_mask.* = 3
+          chrome_mask.* = 3
+          return true
+        end
+        return had_activity
+      elsif inp.right_pressed
+        return had_activity
+      end
+    end
+  end
+
+  # Update scrollbar hover state
+  new_sb_hover: I32 = -1
+  if at_mp_opt != nil
+    hp_sb = wsmod.ws_pane_at_point(ws, inp.mouse_x, inp.mouse_y)
+    if hp_sb != nil and !(hp_sb.term.mouse_reporting and !inp.shift_down)
+      sh_geom = rnd.compute_scrollbar_geom(hp_sb, multi_pane, buf_w, buf_h, scale_x120, false, false)
+      if rnd.scrollbar_point_in_hit(&sh_geom, inp.mouse_x, inp.mouse_y)
+        new_sb_hover = hp_sb.id
+      end
+    end
+  end
+  if new_sb_hover != ui.sb_hover_pane_id
+    ui.sb_hover_pane_id = new_sb_hover
+    full_mask.* = 3
+    chrome_mask.* = 3
+    had_activity = true
   end
 
   # Focus clicked pane in multi-pane split
@@ -791,8 +1180,43 @@ def handle_input(
     end
   else
     mouse_rep_mask.* = 0
-    # Local text selection in physical pixel coordinates (evaluate press, drag, release independently)
+    # Right-click opens Copy / Paste context menu while preserving active selection
+    if inp.right_pressed
+      ap.term.sel_dragging = false
+      top_min = pane_top_bound(cfg, fe, buf_h, scale_x120, ws.tabs.len)
+      rnd.ctx_menu_open_in_bounds(&ui.ctx_menu, fe, inp.mouse_x, inp.mouse_y, buf_w, buf_h, top_min, scale_x120, ap.term.sel_active, ap.id)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    end
+    # Left-click on scrollbar track or thumb starts scrollbar scrubbing
+    sb_handled = false
     if inp.mouse_pressed
+      sg_click = rnd.compute_scrollbar_geom(ap, multi_pane, buf_w, buf_h, scale_x120, true, true)
+      if rnd.scrollbar_point_in_hit(&sg_click, inp.mouse_x, inp.mouse_y)
+        grab_y = sg_click.thumb_h / 2
+        if rnd.scrollbar_point_in_thumb(&sg_click, inp.mouse_x, inp.mouse_y)
+          grab_y = inp.mouse_y - sg_click.thumb_y
+        else
+          new_vo = rnd.scrollbar_offset_for_y(&sg_click, inp.mouse_y, grab_y)
+          delta = new_vo - ap.term.view_offset
+          if delta != 0
+            termmod.term_scroll_view(ap.term, delta)
+          end
+        end
+        ap.term.sel_dragging = false
+        ui.sb_drag_active = true
+        ui.sb_drag_pane_id = ap.id
+        ui.sb_drag_grab_y = grab_y
+        ui.sb_hover_pane_id = ap.id
+        full_mask.* = 3
+        chrome_mask.* = 3
+        had_activity = true
+        sb_handled = true
+      end
+    end
+    # Local text selection in physical pixel coordinates (evaluate press, drag, release independently)
+    if !sb_handled and inp.mouse_pressed
       was_sel = ap.term.sel_active
       cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
       cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
@@ -1214,10 +1638,12 @@ def main() -> I32
   last_scale = cur_scale
   last_buf_gen = init_pb.buf_gen
   last_title = init_title
+  last_tab_sig = tab_titles_sig(ws)
   full_mask: U8 = 3
   chrome_mask: U8 = 3
   mouse_rep_mask: U8 = 0
   wq = PtyWriteQueue.new()
+  ui = UiState.new()
   need_present = true
   last_blink_ms = time.now_ms()
   last_probe_ms = time.now_ms()
@@ -1335,6 +1761,7 @@ def main() -> I32
         last_w = cur_w
         last_h = cur_h
         relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+        _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
         full_mask = 3
         chrome_mask = 3
         need_present = true
@@ -1342,6 +1769,7 @@ def main() -> I32
         last_w = cur_w
         last_h = cur_h
         relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+        _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
         full_mask = 3
         chrome_mask = 3
         need_present = true
@@ -1354,7 +1782,7 @@ def main() -> I32
     end
 
     inp = disp.disp_input(&w)
-    if handle_input(&w, ws, wq, cfg, os_id, &fe, &logical_font_px, inp, cur_w, cur_h, pb_scale, &full_mask, &chrome_mask, &mouse_rep_mask)
+    if handle_input(&w, ws, wq, cfg, os_id, &fe, &logical_font_px, inp, cur_w, cur_h, pb_scale, &full_mask, &chrome_mask, &mouse_rep_mask, ui)
       if !blink_on
         blink_on = true
         ap_b = wsmod.ws_active_pane(ws)
@@ -1365,6 +1793,7 @@ def main() -> I32
       last_blink_ms = time.now_ms()
       need_present = true
     end
+    sync_cursor_shape(&w, ui, inp.mouse_x, inp.mouse_y)
     if ws.tabs.len == 0
       break
     end
@@ -1397,12 +1826,25 @@ def main() -> I32
       end
     end
 
+    cur_tab_sig = tab_titles_sig(ws)
+    if cur_tab_sig != last_tab_sig
+      last_tab_sig = cur_tab_sig
+      chrome_mask = 3
+      need_present = true
+    end
+
     reaped = wsmod.ws_reap_dead(ws)
     if reaped
       if ws.tabs.len == 0
         break
       end
+      _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
+      clear_tab_interaction(ws, ui, &mouse_rep_mask)
+      ui.tab_hover_idx = -1
+      ui.tab_hover_close_idx = -1
+      ui.tab_hover_new = false
       relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+      last_tab_sig = tab_titles_sig(ws)
       full_mask = 3
       chrome_mask = 3
       need_present = true
@@ -1485,7 +1927,11 @@ def main() -> I32
           bg_a = cfgmod.cfg_bg_alpha(cfg)
         end
         eff_blink = !cfg.cursor_blink or blink_on
-        dmg = rnd.render_frame_dirty(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, eff_blink, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome)
+        drag_pid: I32 = -1
+        if ui.sb_drag_active
+          drag_pid = ui.sb_drag_pane_id
+        end
+        dmg = rnd.render_frame_dirty_tabs(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, eff_blink, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome, &ui.ctx_menu, ui.sb_hover_pane_id, drag_pid, ui.tab_hover_idx, ui.tab_hover_close_idx, ui.tab_hover_new)
         full_mask = full_mask & clear_mask
         chrome_mask = chrome_mask & clear_mask
         if dmg.valid
