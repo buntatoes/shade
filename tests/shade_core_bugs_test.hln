@@ -791,6 +791,88 @@ def test_telemetry_bounds_negative_temps_first_sample_and_fd_hygiene() -> Void
   test.assert(!fs.exists("#{env_p}.tmp"), "atomic rename left no stale .tmp file")
 end
 
+def test_telemetry_cpu_sensor_prefers_tccd_and_tdie_over_tctl_and_acpitz() -> Void
+  pid = t_getpid()
+  root1 = "/tmp/shade-hwmon-amd-#{pid}"
+  h0 = "#{root1}/hwmon0"
+  h1 = "#{root1}/hwmon1"
+  _ = fs.mkdir_all(h0)
+  _ = fs.mkdir_all(h1)
+
+  # hwmon0 is lower-priority acpitz; hwmon1 is AMD k10temp with Tctl (41.5C) + Tccd1 (29.2C) + Tccd2 (28.6C)
+  _ = fs.write_file("#{h0}/name", "acpitz\n")
+  _ = fs.write_file("#{h0}/temp1_input", "55000\n")
+  _ = fs.write_file("#{h1}/name", "k10temp\n")
+  _ = fs.write_file("#{h1}/temp1_label", "Tctl\n")
+  _ = fs.write_file("#{h1}/temp1_input", "41500\n")
+  _ = fs.write_file("#{h1}/temp3_label", "Tccd1\n")
+  _ = fs.write_file("#{h1}/temp3_input", "29250\n")
+  _ = fs.write_file("#{h1}/temp4_label", "Tccd2\n")
+  _ = fs.write_file("#{h1}/temp4_input", "28625\n")
+
+  tel1 = telmod.Telemetry.new()
+  telmod.discover_sensors_in_root(tel1, root1, false)
+  test.assert_eq_i64(tel1.cpu_temp_paths.len.to_i64, 2, "k10temp selects both Tccd1 and Tccd2")
+  test.assert_eq_str(tel1.cpu_temp_path, "#{h1}/temp3_input", "k10temp prefers Tccd1 over Tctl and acpitz")
+  test.assert_eq_i64(telmod.read_cpu_temp_c(tel1).to_i64, 29, "idle Tccd max reports 29C instead of 42C Tctl")
+
+  # Under single-CCD load, max(Tccd1, Tccd2) tracks the hotter active chiplet
+  _ = fs.write_file("#{h1}/temp4_input", "67400\n")
+  test.assert_eq_i64(telmod.read_cpu_temp_c(tel1).to_i64, 67, "single-CCD load tracks max Tccd")
+
+  # Older AMD k10temp with Tctl offset + Tdie (no Tccd*) prefers Tdie
+  root2 = "/tmp/shade-hwmon-tdie-#{pid}"
+  h2 = "#{root2}/hwmon0"
+  _ = fs.mkdir_all(h2)
+  _ = fs.write_file("#{h2}/name", "k10temp\n")
+  _ = fs.write_file("#{h2}/temp1_label", "Tctl\n")
+  _ = fs.write_file("#{h2}/temp1_input", "65000\n")
+  _ = fs.write_file("#{h2}/temp2_label", "Tdie\n")
+  _ = fs.write_file("#{h2}/temp2_input", "38200\n")
+
+  tel2 = telmod.Telemetry.new()
+  telmod.discover_sensors_in_root(tel2, root2, false)
+  test.assert_eq_i64(tel2.cpu_temp_paths.len.to_i64, 1, "Tdie-only k10temp selects 1 path")
+  test.assert_eq_str(tel2.cpu_temp_path, "#{h2}/temp2_input", "k10temp prefers Tdie over Tctl")
+  test.assert_eq_i64(telmod.read_cpu_temp_c(tel2).to_i64, 38, "Tdie reads 38C instead of 65C Tctl")
+
+  # Intel coretemp prefers Package id 0 over individual Core entries
+  root3 = "/tmp/shade-hwmon-intel-#{pid}"
+  h3 = "#{root3}/hwmon0"
+  _ = fs.mkdir_all(h3)
+  _ = fs.write_file("#{h3}/name", "coretemp\n")
+  _ = fs.write_file("#{h3}/temp1_label", "Core 0\n")
+  _ = fs.write_file("#{h3}/temp1_input", "31000\n")
+  _ = fs.write_file("#{h3}/temp2_label", "Package id 0\n")
+  _ = fs.write_file("#{h3}/temp2_input", "34000\n")
+
+  tel3 = telmod.Telemetry.new()
+  telmod.discover_sensors_in_root(tel3, root3, false)
+  test.assert_eq_str(tel3.cpu_temp_path, "#{h3}/temp2_input", "coretemp prefers Package id 0")
+  test.assert_eq_i64(telmod.read_cpu_temp_c(tel3).to_i64, 34, "coretemp reads Package id 0 temp")
+
+  # Cleanup temp test files
+  _ = fs.remove("#{h0}/name")
+  _ = fs.remove("#{h0}/temp1_input")
+  _ = fs.remove("#{h1}/name")
+  _ = fs.remove("#{h1}/temp1_label")
+  _ = fs.remove("#{h1}/temp1_input")
+  _ = fs.remove("#{h1}/temp3_label")
+  _ = fs.remove("#{h1}/temp3_input")
+  _ = fs.remove("#{h1}/temp4_label")
+  _ = fs.remove("#{h1}/temp4_input")
+  _ = fs.remove("#{h2}/name")
+  _ = fs.remove("#{h2}/temp1_label")
+  _ = fs.remove("#{h2}/temp1_input")
+  _ = fs.remove("#{h2}/temp2_label")
+  _ = fs.remove("#{h2}/temp2_input")
+  _ = fs.remove("#{h3}/name")
+  _ = fs.remove("#{h3}/temp1_label")
+  _ = fs.remove("#{h3}/temp1_input")
+  _ = fs.remove("#{h3}/temp2_label")
+  _ = fs.remove("#{h3}/temp2_input")
+end
+
 def test_pty_nonblock_osc52_theme_sync_and_selection_edges() -> Void
   # 1. pty_write_nonblock returns immediately (0) when PTY buffer is full instead of blocking 250ms
   cfg = cfgmod.Config.new()

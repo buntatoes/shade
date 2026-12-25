@@ -33,6 +33,7 @@ class Telemetry
   gpu_busy_pct: I32
 
   cpu_temp_path: String
+  cpu_temp_paths: Array[String]
   gpu_temp_path: String
   gpu_busy_path: String
   sensors_probed: Bool
@@ -51,6 +52,7 @@ class Telemetry
     @gpu_temp_c = -1
     @gpu_busy_pct = -1
     @cpu_temp_path = ""
+    @cpu_temp_paths = Array[String].new()
     @gpu_temp_path = ""
     @gpu_busy_path = ""
     @sensors_probed = false
@@ -187,25 +189,128 @@ def parse_millideg_c(text: String) -> I32
   v.to_i32
 end
 
-def discover_sensors(tel: Telemetry) -> Void
+def cpu_driver_priority(driver: String) -> I32
+  if driver == "k10temp" or driver == "zenpower" or driver == "coretemp"
+    return 3
+  elsif driver == "cpu_thermal" or driver == "soc_thermal"
+    return 2
+  elsif driver == "acpitz"
+    return 1
+  end
+  0
+end
+
+def select_hwmon_cpu_temp_paths(base: String, driver: String) -> Array[String]
+  tccd_paths = Array[String].new()
+  tdie_path = ""
+  tctl_path = ""
+  pkg_path = ""
+  first_path = ""
+
+  i: I32 = 1
+  while i <= 16
+    inp = "#{base}/temp#{i}_input"
+    if fs.exists(inp)
+      if first_path.len == 0
+        first_path = inp
+      end
+      lbl_path = "#{base}/temp#{i}_label"
+      if fs.exists(lbl_path)
+        lbl_opt = fs.read_file(lbl_path)
+        if lbl_opt != nil
+          lbl = str.to_lower(str.trim(lbl_opt))
+          if str.starts_with(lbl, "tccd")
+            tccd_paths.push(inp)
+          elsif lbl == "tdie" and tdie_path.len == 0
+            tdie_path = inp
+          elsif lbl == "tctl" and tctl_path.len == 0
+            tctl_path = inp
+          elsif str.starts_with(lbl, "package") and pkg_path.len == 0
+            pkg_path = inp
+          end
+        end
+      end
+    end
+    i += 1
+  end
+
+  out = Array[String].new()
+  if driver == "k10temp" or driver == "zenpower"
+    # On AMD Zen CPUs, Tctl tracks the fan-control package/IOD hotspot (~10-12C above idle core dies);
+    # prefer core chiplet dies (Tccd*), then Tdie, then Tctl/first input.
+    if tccd_paths.len > 0
+      return tccd_paths
+    elsif tdie_path.len > 0
+      out.push(tdie_path)
+      return out
+    elsif tctl_path.len > 0
+      out.push(tctl_path)
+      return out
+    end
+  elsif driver == "coretemp"
+    if pkg_path.len > 0
+      out.push(pkg_path)
+      return out
+    end
+  end
+
+  if first_path.len > 0
+    out.push(first_path)
+  end
+  out
+end
+
+def read_cpu_temp_c(tel: Telemetry) -> I32
+  if tel.cpu_temp_paths.len > 0
+    best: I32 = -1
+    i: Usize = 0
+    while i < tel.cpu_temp_paths.len
+      ct_opt = fs.read_file(tel.cpu_temp_paths[i])
+      if ct_opt != nil
+        v = parse_millideg_c(ct_opt)
+        if v > best
+          best = v
+        end
+      end
+      i += 1
+    end
+    return best
+  end
+  if tel.cpu_temp_path.len > 0
+    ct_opt = fs.read_file(tel.cpu_temp_path)
+    if ct_opt != nil
+      return parse_millideg_c(ct_opt)
+    end
+  end
+  -1
+end
+
+def discover_sensors_in_root(tel: Telemetry, hwmon_root: String, allow_thermal_fallback: Bool) -> Void
   tel.sensors_probed = true
+  tel.cpu_temp_path = ""
+  tel.cpu_temp_paths = Array[String].new()
+  tel.gpu_temp_path = ""
+
+  best_cpu_prio: I32 = 0
   idx: I32 = 0
   while idx < 32
-    base = "/sys/class/hwmon/hwmon#{idx}"
+    base = "#{hwmon_root}/hwmon#{idx}"
     name_path = "#{base}/name"
     if fs.exists(name_path)
       n_opt = fs.read_file(name_path)
       if n_opt != nil
         n = str.to_lower(str.trim(n_opt))
-        t1 = "#{base}/temp1_input"
-        t2 = "#{base}/temp2_input"
-        if tel.cpu_temp_path.len == 0 and (n == "k10temp" or n == "coretemp" or n == "zenpower" or n == "cpu_thermal" or n == "acpitz")
-          if fs.exists(t1)
-            tel.cpu_temp_path = t1
-          elsif fs.exists(t2)
-            tel.cpu_temp_path = t2
+        prio = cpu_driver_priority(n)
+        if prio > best_cpu_prio
+          cand = select_hwmon_cpu_temp_paths(base, n)
+          if cand.len > 0
+            best_cpu_prio = prio
+            tel.cpu_temp_paths = cand
+            tel.cpu_temp_path = cand[0]
           end
         elsif tel.gpu_temp_path.len == 0 and (n == "amdgpu" or n == "nouveau" or n == "radeon" or n == "xe" or n == "i915")
+          t1 = "#{base}/temp1_input"
+          t2 = "#{base}/temp2_input"
           if fs.exists(t1)
             tel.gpu_temp_path = t1
           elsif fs.exists(t2)
@@ -217,22 +322,29 @@ def discover_sensors(tel: Telemetry) -> Void
     idx += 1
   end
 
-  if tel.cpu_temp_path.len == 0
+  if allow_thermal_fallback and tel.cpu_temp_paths.len == 0
     tz0 = "/sys/class/thermal/thermal_zone0/temp"
     if fs.exists(tz0)
       tel.cpu_temp_path = tz0
+      tel.cpu_temp_paths.push(tz0)
     end
   end
 
-  c: I32 = 0
-  while c < 8
-    bp = "/sys/class/drm/card#{c}/device/gpu_busy_percent"
-    if fs.exists(bp)
-      tel.gpu_busy_path = bp
-      break
+  if allow_thermal_fallback
+    c: I32 = 0
+    while c < 8
+      bp = "/sys/class/drm/card#{c}/device/gpu_busy_percent"
+      if fs.exists(bp)
+        tel.gpu_busy_path = bp
+        break
+      end
+      c += 1
     end
-    c += 1
   end
+end
+
+def discover_sensors(tel: Telemetry) -> Void
+  discover_sensors_in_root(tel, "/sys/class/hwmon", true)
 end
 
 def push_cpu_sample(tel: Telemetry, pct: I32) -> Void
@@ -307,13 +419,8 @@ def telemetry_refresh(tel: Telemetry) -> Void
   end
 
   # CPU temp
-  if tel.cpu_temp_path.len > 0
-    ct_opt = fs.read_file(tel.cpu_temp_path)
-    if ct_opt != nil
-      tel.cpu_temp_c = parse_millideg_c(ct_opt)
-    else
-      tel.cpu_temp_c = -1
-    end
+  if tel.cpu_temp_paths.len > 0 or tel.cpu_temp_path.len > 0
+    tel.cpu_temp_c = read_cpu_temp_c(tel)
   end
 
   # GPU temp

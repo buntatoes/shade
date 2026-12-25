@@ -16,6 +16,7 @@ All notable changes to `shade` are documented in this file.
 - XFCE-style always-visible top tab bar (`TabBarGeom` / `TabBarHit` in `src/render.hln`, `ws_select_tab` / `ws_step_tab` / `ws_close_tab` in `src/workspace.hln`, `scale_compute_pane_area` in `src/scale.hln`, wired in `src/main.hln`): displays tab title (OSC 2 title, CWD, process name, or `Terminal`), active-tab accent stripe, clickable and hoverable close (`×`) and new-tab (`+`) buttons, middle-click tab close, narrow-window shrinking, pointer cursor updates, `Ctrl+PageDown` / `Ctrl+PageUp` cycling alongside `Ctrl+Tab` / `Ctrl+Shift+Tab`, background/active title refresh, and context-menu top clamping below the tab bar.
 
 ### Fixed
+- Prefer AMD `Tccd*` core chiplet die sensors (max across CCDs) and `Tdie` over `Tctl` on `k10temp`/`zenpower`, prefer `Package id` on Intel `coretemp`, and prioritize CPU hwmon drivers over `acpitz` (`src/telemetry.hln`, `tests/shade_core_bugs_test.hln`).
 - Allow mouse wheel scrolling anywhere in the window when a single pane (or zoomed pane) is shown, instead of dropping wheel events over the status or tab bar (`src/main.hln`).
 - Clear scrollbar hover state when the pointer leaves the window, guard against stuck scrollbar drag on same-frame press/release, and clear top/bottom padding strips along the scrollbar lane during partial redraws (`src/render.hln`, `src/main.hln`).
 
