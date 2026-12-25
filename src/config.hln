@@ -34,6 +34,9 @@ class Config
   padding_y: I32
   scrollback_limit: I32
   scroll_lines: I32
+  scroll_on_output: Bool
+  scroll_on_keystroke: Bool
+  visual_bell: Bool
   cursor_style: I32
   cursor_blink: Bool
   status_bar: I32
@@ -71,6 +74,9 @@ class Config
     @padding_y = 8
     @scrollback_limit = 10000
     @scroll_lines = 3
+    @scroll_on_output = false
+    @scroll_on_keystroke = true
+    @visual_bell = true
     @cursor_style = cursor_block
     @cursor_blink = true
     @status_bar = bar_bottom
@@ -715,6 +721,12 @@ def apply_config_text(cfg: Config, text: String) -> Void
       if n_opt != nil and n_opt >= 1 and n_opt <= 20
         cfg.scroll_lines = n_opt.to_i32
       end
+    elsif k == "scroll-on-output"
+      cfg.scroll_on_output = parse_bool_cfg(v)
+    elsif k == "scroll-on-keystroke"
+      cfg.scroll_on_keystroke = parse_bool_cfg(v)
+    elsif k == "visual-bell"
+      cfg.visual_bell = parse_bool_cfg(v)
     elsif k == "cursor-style"
       low = str.to_lower(v)
       if low == "bar"

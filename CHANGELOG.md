@@ -5,12 +5,19 @@ All notable changes to `shade` are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Right-click **Copy / Paste** context menu (`ContextMenu` in `src/render.hln`, wired in `src/main.hln`) with theme-aware borders, subtle shadow, hover highlight, disabled `Copy` state when no text is selected, edge flipping/clamping, pointer cursor updates, and `Shift+Right-Click` override inside mouse-reporting apps.
-- Interactive scrollback scrollbar (`ScrollbarGeom` in `src/render.hln`, wired in `src/main.hln`): clicking the right-edge track jumps to that scrollback position, dragging the thumb scrubs smoothly through history without starting text selection, hovering the right edge reveals and widens the thumb (even at the bottom prompt when scrollback exists), and 64-bit math prevents overflow on large scrollbacks.
+- Right-click context menu (`ContextMenu` in `src/render.hln`, wired in `src/main.hln`) with Copy, Paste, Find, Clear Scrollback, and New Tab entries, theme-aware borders, subtle shadow, hover highlight, disabled `Copy` state when no text is selected, edge flipping/clamping, pointer cursor updates, and `Shift+Right-Click` override inside mouse-reporting apps.
+- Interactive scrollback scrollbar (`ScrollbarGeom` in `src/render.hln`, wired in `src/main.hln`): visible resting track and thumb whenever scrollback exists, click-on-track page jumps (`scrollbar_track_page_delta`), `Shift+Click` / middle-click direct track jumps, smooth thumb dragging even when the pointer leaves the narrow bar while held, hover widening, search-match ticks along the track, and 64-bit math for large scrollbacks.
+- Keyboard single-line scrollback (`Shift+Up` / `Shift+Down`) alongside `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End`, plus `scroll-on-output`, `scroll-on-keystroke`, and `visual-bell` config options (`src/config.hln`, `src/main.hln`).
+- Interactive scrollback search overlay (`Ctrl+Shift+F`, `SearchState` in `src/term.hln`, `SearchBarGeom` in `src/render.hln`, wired in `src/main.hln`): incremental case-insensitive search with `Alt+C` / `[Aa]` case toggle, `Enter` / `Shift+Enter` / `F3` next/previous match cycling, match counter, current-match and secondary-match cell highlights, clickable navigation/close buttons, and `Esc` close.
+- Double-click word selection, triple-click full-line selection, and word/line drag-extend (`src/term.hln`, `src/main.hln`), plus `Ctrl+Shift+A` select-all and `Ctrl+Shift+K` clear-scrollback shortcuts.
+- URL detection (`term_url_at_cell` in `src/term.hln`) with `Ctrl+Hover` accent underline and pointer cursor, and `Ctrl+Click` opening via `xdg-open` / `open` using double-fork without blocking (`pty_open_url` in `src/pty.hln`).
+- Subtle visual bell flash on standalone BEL (`\x07`) with smooth fade-out on the active pane and an unread bell indicator dot on inactive tabs (`src/term.hln`, `src/workspace.hln`, `src/render.hln`, `src/main.hln`).
+- Numpad zoom shortcuts (`Ctrl+KP_+`, `Ctrl+KP_-`, `Ctrl+KP_0`) and `Ctrl+Shift+0` zoom reset (`src/display.hln`, `src/main.hln`).
 - XFCE-style always-visible top tab bar (`TabBarGeom` / `TabBarHit` in `src/render.hln`, `ws_select_tab` / `ws_step_tab` / `ws_close_tab` in `src/workspace.hln`, `scale_compute_pane_area` in `src/scale.hln`, wired in `src/main.hln`): displays tab title (OSC 2 title, CWD, process name, or `Terminal`), active-tab accent stripe, clickable and hoverable close (`×`) and new-tab (`+`) buttons, middle-click tab close, narrow-window shrinking, pointer cursor updates, `Ctrl+PageDown` / `Ctrl+PageUp` cycling alongside `Ctrl+Tab` / `Ctrl+Shift+Tab`, background/active title refresh, and context-menu top clamping below the tab bar.
 
 ### Fixed
 - Allow mouse wheel scrolling anywhere in the window when a single pane (or zoomed pane) is shown, instead of dropping wheel events over the status or tab bar (`src/main.hln`).
+- Clear scrollbar hover state when the pointer leaves the window, guard against stuck scrollbar drag on same-frame press/release, and clear top/bottom padding strips along the scrollbar lane during partial redraws (`src/render.hln`, `src/main.hln`).
 
 ## [0.1.3] - 2026-12-23
 

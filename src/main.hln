@@ -45,6 +45,16 @@ def print_help() -> Void
   puts("  -h, --help             Show this help")
 end
 
+def rebuild_search_if_open(ws: wsmod.Workspace, ui: UiState) -> Void
+  if !ui.search.open
+    return
+  end
+  sp_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
+  if sp_opt != nil
+    termmod.term_search_rebuild(sp_opt.term, ui.search)
+  end
+end
+
 def relayout_workspace(
   ws: wsmod.Workspace,
   cfg: cfgmod.Config,
@@ -280,6 +290,23 @@ class UiState
   tab_hover_new: Bool
   tab_bar_hover: Bool
   cursor_shape: ev.CursorShape
+  search: termmod.SearchState
+  search_pane_id: I32
+  last_click_ms: I64
+  last_click_x: I32
+  last_click_y: I32
+  last_click_pane_id: I32
+  click_streak: I32
+  sel_mode: I32
+  sel_anchor_x0: I32
+  sel_anchor_x1: I32
+  sel_anchor_y: I32
+  url_hover_pane_id: I32
+  url_hover_row: I32
+  url_hover_x0: I32
+  url_hover_x1: I32
+  url_hover_str: String
+  search_hover_btn: Bool
 
   def initialize()
     @ctx_menu = rnd.ctx_menu_empty()
@@ -292,6 +319,23 @@ class UiState
     @tab_hover_new = false
     @tab_bar_hover = false
     @cursor_shape = ev.CursorShape.text
+    @search = termmod.SearchState.new()
+    @search_pane_id = -1
+    @last_click_ms = 0
+    @last_click_x = -1
+    @last_click_y = -1
+    @last_click_pane_id = -1
+    @click_streak = 0
+    @sel_mode = 0
+    @sel_anchor_x0 = 0
+    @sel_anchor_x1 = 0
+    @sel_anchor_y = 0
+    @url_hover_pane_id = -1
+    @url_hover_row = -1
+    @url_hover_x0 = 0
+    @url_hover_x1 = -1
+    @url_hover_str = ""
+    @search_hover_btn = false
   end
 end
 
@@ -308,13 +352,87 @@ def pane_top_bound(
   ay
 end
 
+def clear_url_hover(ui: UiState, full_mask: Ptr[U8]) -> Bool
+  if ui.url_hover_pane_id < 0
+    return false
+  end
+  ui.url_hover_pane_id = -1
+  ui.url_hover_row = -1
+  ui.url_hover_x0 = 0
+  ui.url_hover_x1 = -1
+  ui.url_hover_str = ""
+  full_mask.* = 3
+  true
+end
+
+def open_search_for_pane(ui: UiState, pane: wsmod.Pane, full_mask: Ptr[U8], chrome_mask: Ptr[U8]) -> Void
+  ui.search.open = true
+  ui.search_pane_id = pane.id
+  ui.search.saved_view_offset = pane.term.view_offset
+  if pane.term.sel_active
+    sel = termmod.term_selected_text(pane.term)
+    if sel.len > 0 and sel.len <= 128 and str.index_of(sel, "\n") == nil
+      ui.search.query = sel
+    end
+  end
+  termmod.term_search_rebuild(pane.term, ui.search)
+  if ui.search.matches.len > 0
+    _ = termmod.term_search_jump_to_current(pane.term, ui.search)
+  end
+  full_mask.* = 3
+  chrome_mask.* = 3
+end
+
+def close_search(ui: UiState, ws: wsmod.Workspace, restore_if_empty: Bool, full_mask: Ptr[U8], chrome_mask: Ptr[U8]) -> Void
+  if !ui.search.open
+    return
+  end
+  p_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
+  if p_opt == nil
+    p_opt = wsmod.ws_active_pane(ws)
+  end
+  if restore_if_empty and ui.search.matches.len == 0 and p_opt != nil
+    p: wsmod.Pane = p_opt
+    if !p.term.in_alt_screen
+      delta = ui.search.saved_view_offset - p.term.view_offset
+      if delta != 0
+        termmod.term_scroll_view(p.term, delta)
+      end
+    end
+  end
+  ui.search.open = false
+  ui.search_pane_id = -1
+  if p_opt != nil
+    termmod.term_mark_all_dirty(p_opt.term)
+  end
+  full_mask.* = 3
+  chrome_mask.* = 3
+end
+
 def clear_tab_interaction(ws: wsmod.Workspace, ui: UiState, mouse_rep_mask: Ptr[U8]) -> Void
   ap_opt = wsmod.ws_active_pane(ws)
   if ap_opt != nil
     ap_opt.term.sel_dragging = false
   end
   ui.sb_hover_pane_id = -1
+  ui.search.open = false
+  ui.search_pane_id = -1
+  ui.url_hover_pane_id = -1
+  ui.url_hover_row = -1
+  ui.url_hover_x0 = 0
+  ui.url_hover_x1 = -1
+  ui.url_hover_str = ""
+  ui.sel_mode = 0
   mouse_rep_mask.* = 0
+end
+
+def clear_active_tab_bell(ws: wsmod.Workspace, chrome_mask: Ptr[U8]) -> Void
+  t_opt = wsmod.ws_active_tab(ws)
+  if t_opt != nil
+    if wsmod.tab_clear_unread_bell(t_opt)
+      chrome_mask.* = 3
+    end
+  end
 end
 
 def tab_titles_sig(ws: wsmod.Workspace) -> U64
@@ -357,13 +475,15 @@ def sync_cursor_shape(w: Ptr[disp.DispWindow], ui: UiState, mx: I32, my: I32) ->
   want = ev.CursorShape.text
   if ui.ctx_menu.open
     item = rnd.ctx_menu_hit_item(&ui.ctx_menu, mx, my)
-    if item == rnd.ctx_item_paste or (item == rnd.ctx_item_copy and ui.ctx_menu.can_copy)
+    if (item == rnd.ctx_item_copy and ui.ctx_menu.can_copy) or item == rnd.ctx_item_paste or item == rnd.ctx_item_find or item == rnd.ctx_item_clear_sb or item == rnd.ctx_item_new_tab
       want = ev.CursorShape.pointer
     else
       want = ev.CursorShape.default
     end
   elsif ui.sb_drag_active or ui.sb_hover_pane_id >= 0
     want = ev.CursorShape.default
+  elsif ui.url_hover_pane_id >= 0 or ui.search_hover_btn
+    want = ev.CursorShape.pointer
   elsif ui.tab_hover_new or ui.tab_hover_close_idx >= 0 or ui.tab_hover_idx >= 0
     want = ev.CursorShape.pointer
   elsif ui.tab_bar_hover
@@ -581,6 +701,53 @@ def handle_input(
           paste_clipboard_to_pane(w, wq, target_opt, chrome_mask)
         end
         return true
+      elsif item == rnd.ctx_item_find
+        target_opt = ws_find_pane_by_id(ws, ui.ctx_menu.pane_id)
+        if target_opt == nil
+          target_opt = wsmod.ws_active_pane(ws)
+        end
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        if target_opt != nil
+          open_search_for_pane(ui, target_opt, full_mask, chrome_mask)
+        else
+          full_mask.* = 3
+          chrome_mask.* = 3
+        end
+        return true
+      elsif item == rnd.ctx_item_clear_sb
+        target_opt = ws_find_pane_by_id(ws, ui.ctx_menu.pane_id)
+        if target_opt == nil
+          target_opt = wsmod.ws_active_pane(ws)
+        end
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        if target_opt != nil
+          termmod.term_clear_scrollback(target_opt.term)
+          if ui.search.open and ui.search_pane_id == target_opt.id
+            termmod.term_search_rebuild(target_opt.term, ui.search)
+          end
+        end
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      elsif item == rnd.ctx_item_new_tab
+        rnd.ctx_menu_close(&ui.ctx_menu)
+        clear_tab_interaction(ws, ui, mouse_rep_mask)
+        cwd_cm = ""
+        ap_cm = wsmod.ws_active_pane(ws)
+        if ap_cm != nil
+          cwd_cm = ap_cm.probe.cwd_full
+        end
+        ay_cm: I32 = 0
+        ah_cm: I32 = buf_h
+        scl.scale_compute_pane_area(buf_w, buf_h, fe.cell_h, scale_x120, ws.tabs.len + 1, cfg.status_bar, &ay_cm, &ah_cm)
+        ic_cm: I32 = 80
+        ir_cm: I32 = 24
+        scl.scale_compute_grid(buf_w, ah_cm, pad_x, pad_y, fe.cell_w, fe.cell_h, &ic_cm, &ir_cm)
+        wsmod.ws_new_tab(ws, cwd_cm, ic_cm, ir_cm, buf_w, ah_cm, false)
+        relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
       elsif !rnd.ctx_menu_contains(&ui.ctx_menu, inp.mouse_x, inp.mouse_y)
         rnd.ctx_menu_close(&ui.ctx_menu)
         full_mask.* = 3
@@ -647,6 +814,7 @@ def handle_input(
       _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       clear_tab_interaction(ws, ui, mouse_rep_mask)
       _ = wsmod.ws_step_tab(ws, -1)
+      clear_active_tab_bell(ws, chrome_mask)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -716,10 +884,64 @@ def handle_input(
         copy_pane_selection(w, ap_opt)
       end
       return true
-    elsif ck == 86 or ck == 118 # Ctrl+Shift+V: paste clipboard
+    elsif ck == 86 or ck == 118 # Ctrl+Shift+V: paste clipboard (into search if open)
+      if ui.search.open
+        clip_s = disp.disp_get_clipboard(w)
+        if clip_s.len > 0
+          nl_opt = str.index_of(clip_s, "\n")
+          add_s = clip_s
+          if nl_opt != nil
+            add_s = clip_s.slice(0, nl_opt).to_string
+          end
+          if add_s.len > 0 and ui.search.query.len + add_s.len <= 128
+            ui.search.query = ui.search.query + add_s
+            sp_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
+            if sp_opt == nil
+              sp_opt = wsmod.ws_active_pane(ws)
+            end
+            if sp_opt != nil
+              termmod.term_search_rebuild(sp_opt.term, ui.search)
+              _ = termmod.term_search_jump_to_current(sp_opt.term, ui.search)
+            end
+            full_mask.* = 3
+            chrome_mask.* = 3
+          end
+        end
+        return true
+      end
       ap_opt = wsmod.ws_active_pane(ws)
       if ap_opt != nil
         paste_clipboard_to_pane(w, wq, ap_opt, chrome_mask)
+      end
+      return true
+    elsif ck == 70 or ck == 102 # Ctrl+Shift+F: toggle interactive scrollback search
+      _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
+      if ui.search.open
+        close_search(ui, ws, false, full_mask, chrome_mask)
+      else
+        ap_f = wsmod.ws_active_pane(ws)
+        if ap_f != nil
+          open_search_for_pane(ui, ap_f, full_mask, chrome_mask)
+        end
+      end
+      return true
+    elsif ck == 75 or ck == 107 # Ctrl+Shift+K: clear scrollback
+      ap_k = wsmod.ws_active_pane(ws)
+      if ap_k != nil
+        termmod.term_clear_scrollback(ap_k.term)
+        if ui.search.open and ui.search_pane_id == ap_k.id
+          termmod.term_search_rebuild(ap_k.term, ui.search)
+        end
+        full_mask.* = 3
+        chrome_mask.* = 3
+      end
+      return true
+    elsif ck == 65 or ck == 97 # Ctrl+Shift+A: select all
+      ap_a = wsmod.ws_active_pane(ws)
+      if ap_a != nil
+        termmod.term_select_all(ap_a.term)
+        full_mask.* = 3
+        chrome_mask.* = 3
       end
       return true
     elsif ck == 44 or ck == 60 # Ctrl+Shift+,: reload config & theme
@@ -753,6 +975,9 @@ def handle_input(
       cfg.os_logo_mode = reloaded.os_logo_mode
       cfg.bg_opacity_pct = reloaded.bg_opacity_pct
       cfg.scroll_lines = reloaded.scroll_lines
+      cfg.scroll_on_output = reloaded.scroll_on_output
+      cfg.scroll_on_keystroke = reloaded.scroll_on_keystroke
+      cfg.visual_bell = reloaded.visual_bell
       cfg.widget_position = reloaded.widget_position
       cfg.widget_cpu = reloaded.widget_cpu
       cfg.widget_ram = reloaded.widget_ram
@@ -789,12 +1014,21 @@ def handle_input(
     elsif ck == 43 or ck == 61 # Ctrl+Shift++: zoom in
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
     elsif ck == 45 or ck == 95 # Ctrl+Shift+-: zoom out
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    elsif ck == 48 or ck == 41 # Ctrl+Shift+0: reset zoom
+      apply_logical_font_size(fe, logical_font_px, cfg.font_size, scale_x120)
+      relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -838,6 +1072,7 @@ def handle_input(
       _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       clear_tab_interaction(ws, ui, mouse_rep_mask)
       _ = wsmod.ws_step_tab(ws, 1)
+      clear_active_tab_bell(ws, chrome_mask)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -845,6 +1080,7 @@ def handle_input(
       _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
       clear_tab_interaction(ws, ui, mouse_rep_mask)
       _ = wsmod.ws_step_tab(ws, -1)
+      clear_active_tab_bell(ws, chrome_mask)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -853,18 +1089,21 @@ def handle_input(
     if ck == 61 or ck == 43 # '=' / '+'
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* + 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
     elsif ck == 45 # '-'
       apply_logical_font_size(fe, logical_font_px, logical_font_px.* - 1, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
     elsif ck == 48 # '0'
       apply_logical_font_size(fe, logical_font_px, cfg.font_size, scale_x120)
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
       full_mask.* = 3
       chrome_mask.* = 3
       return true
@@ -880,6 +1119,7 @@ def handle_input(
         _ = ui_cancel_overlays(ui, full_mask, chrome_mask)
         clear_tab_interaction(ws, ui, mouse_rep_mask)
         _ = wsmod.ws_select_tab(ws, idx)
+        clear_active_tab_bell(ws, chrome_mask)
         full_mask.* = 3
         chrome_mask.* = 3
         return true
@@ -903,7 +1143,7 @@ def handle_input(
     end
   end
 
-  # Keyboard scrollback: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End
+  # Keyboard scrollback: Shift+PageUp / Shift+PageDown / Shift+Up / Shift+Down / Shift+Home / Shift+End
   if inp.shift_down and !inp.ctrl_down and !inp.alt_down and !ap.term.in_alt_screen
     if inp.key_page_up
       page = ap.term.rows - 1
@@ -919,6 +1159,14 @@ def handle_input(
         page = 1
       end
       termmod.term_scroll_view(ap.term, -page)
+      chrome_mask.* = 3
+      return true
+    elsif inp.key_up
+      termmod.term_scroll_view(ap.term, 1)
+      chrome_mask.* = 3
+      return true
+    elsif inp.key_down
+      termmod.term_scroll_view(ap.term, -1)
       chrome_mask.* = 3
       return true
     elsif inp.key_home
@@ -1039,6 +1287,7 @@ def handle_input(
           if phit.tab_idx != ws.active_tab
             clear_tab_interaction(ws, ui, mouse_rep_mask)
             _ = wsmod.ws_select_tab(ws, phit.tab_idx)
+            clear_active_tab_bell(ws, chrome_mask)
             full_mask.* = 3
             chrome_mask.* = 3
           end
@@ -1067,9 +1316,130 @@ def handle_input(
     end
   end
 
-  # Update scrollbar hover state
+  # Interactive search bar mouse & keyboard handling (scroll wheel and scrollbar still work above)
+  ui.search_hover_btn = false
+  if ui.search.open
+    sp_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
+    sp_pane = sp_opt ?? ap
+    ui.search_pane_id = sp_pane.id
+    sbg = rnd.compute_search_bar_geom(fe, sp_pane, scale_x120, buf_w, buf_h)
+    if inp.mouse_inside
+      shov_btn = rnd.search_bar_hit_test(&sbg, inp.mouse_x, inp.mouse_y)
+      if shov_btn == rnd.search_hit_close or shov_btn == rnd.search_hit_prev or shov_btn == rnd.search_hit_next or shov_btn == rnd.search_hit_case
+        ui.search_hover_btn = true
+      end
+    end
+    if inp.mouse_pressed
+      shit = rnd.search_bar_hit_test(&sbg, inp.mouse_x, inp.mouse_y)
+      if shit == rnd.search_hit_close
+        close_search(ui, ws, true, full_mask, chrome_mask)
+        return true
+      elsif shit == rnd.search_hit_next
+        _ = termmod.term_search_step(sp_pane.term, ui.search, 1)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      elsif shit == rnd.search_hit_prev
+        _ = termmod.term_search_step(sp_pane.term, ui.search, -1)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      elsif shit == rnd.search_hit_case
+        ui.search.case_sensitive = !ui.search.case_sensitive
+        termmod.term_search_rebuild(sp_pane.term, ui.search)
+        _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      elsif shit == rnd.search_hit_body
+        return true
+      end
+    end
+
+    if inp.key_escape
+      close_search(ui, ws, true, full_mask, chrome_mask)
+      return true
+    elsif inp.key_enter or inp.key_fn == 3
+      step_dir: I32 = 1
+      if inp.shift_down
+        step_dir = -1
+      end
+      _ = termmod.term_search_step(sp_pane.term, ui.search, step_dir)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    elsif inp.key_backspace
+      if ui.search.query.len > 0
+        ui.search.query = termmod.term_search_pop_char(ui.search.query)
+        termmod.term_search_rebuild(sp_pane.term, ui.search)
+        _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
+        full_mask.* = 3
+        chrome_mask.* = 3
+      end
+      return true
+    elsif inp.ctrl_down and (inp.ctrl_key == 117 or inp.ctrl_key == 85) # Ctrl+U clears query
+      ui.search.query = ""
+      termmod.term_search_rebuild(sp_pane.term, ui.search)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    elsif inp.ctrl_down and (inp.ctrl_key == 118 or inp.ctrl_key == 86) # Ctrl+V pastes into query
+      clip_sv = disp.disp_get_clipboard(w)
+      if clip_sv.len > 0
+        nl_v = str.index_of(clip_sv, "\n")
+        add_v = clip_sv
+        if nl_v != nil
+          add_v = clip_sv.slice(0, nl_v).to_string
+        end
+        if add_v.len > 0 and ui.search.query.len + add_v.len <= 128
+          ui.search.query = ui.search.query + add_v
+          termmod.term_search_rebuild(sp_pane.term, ui.search)
+          _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
+          full_mask.* = 3
+          chrome_mask.* = 3
+        end
+      end
+      return true
+    elsif inp.alt_down and !inp.ctrl_down and inp.key_char_count > 0 and (inp.key_chars[0] == 99 or inp.key_chars[0] == 67) # Alt+C case toggle
+      ui.search.case_sensitive = !ui.search.case_sensitive
+      termmod.term_search_rebuild(sp_pane.term, ui.search)
+      _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
+      full_mask.* = 3
+      chrome_mask.* = 3
+      return true
+    elsif !inp.ctrl_down and !inp.alt_down and (inp.text_len > 0 or inp.key_char_count > 0)
+      added = Array[U8].new()
+      if inp.text_len > 0
+        si_t: Usize = 0
+        while si_t < inp.text_len
+          added.push(inp.text_utf8[si_t])
+          si_t += 1
+        end
+      else
+        si_k: Usize = 0
+        while si_k < inp.key_char_count
+          added.push(inp.key_chars[si_k])
+          si_k += 1
+        end
+      end
+      add_str = added.as_slice.to_string
+      if add_str.len > 0 and ui.search.query.len + add_str.len <= 128
+        ui.search.query = ui.search.query + add_str
+        termmod.term_search_rebuild(sp_pane.term, ui.search)
+        _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
+        full_mask.* = 3
+        chrome_mask.* = 3
+      end
+      return true
+    elsif inp.key_up or inp.key_down or inp.key_left or inp.key_right or inp.key_tab or inp.key_delete or inp.key_home or inp.key_end or inp.key_page_up or inp.key_page_down or inp.key_insert or inp.key_fn != 0 or inp.ctrl_key != 0
+      # Swallow unhandled keyboard keys while search bar has focus
+      return had_activity
+    end
+  end
+
+  # Update scrollbar hover state (only while pointer is inside window)
   new_sb_hover: I32 = -1
-  if at_mp_opt != nil
+  if at_mp_opt != nil and inp.mouse_inside
     hp_sb = wsmod.ws_pane_at_point(ws, inp.mouse_x, inp.mouse_y)
     if hp_sb != nil and !(hp_sb.term.mouse_reporting and !inp.shift_down)
       sh_geom = rnd.compute_scrollbar_geom(hp_sb, multi_pane, buf_w, buf_h, scale_x120, false, false)
@@ -1082,6 +1452,33 @@ def handle_input(
     ui.sb_hover_pane_id = new_sb_hover
     full_mask.* = 3
     chrome_mask.* = 3
+    had_activity = true
+  end
+
+  # Update Ctrl+Hover URL underline & pointer cursor
+  if inp.ctrl_down and !inp.shift_down and !inp.alt_down and inp.mouse_inside and !ui.sb_drag_active and !ap.term.sel_dragging and new_sb_hover < 0
+    hp_u = wsmod.ws_pane_at_point(ws, inp.mouse_x, inp.mouse_y)
+    if hp_u != nil and disp.disp_point_in_rect(inp.mouse_x, inp.mouse_y, hp_u.rect_x, hp_u.rect_y, hp_u.rect_w, hp_u.rect_h)
+      ucx = scl.scale_pixel_to_cell(inp.mouse_x, hp_u.rect_x + pad_x, fe.cell_w)
+      ucy = scl.scale_pixel_to_cell(inp.mouse_y, hp_u.rect_y + pad_y, fe.cell_h)
+      uspan = termmod.term_url_at_cell(hp_u.term, ucx, ucy)
+      if uspan.found
+        if ui.url_hover_pane_id != hp_u.id or ui.url_hover_row != uspan.row or ui.url_hover_x0 != uspan.x0 or ui.url_hover_x1 != uspan.x1
+          ui.url_hover_pane_id = hp_u.id
+          ui.url_hover_row = uspan.row
+          ui.url_hover_x0 = uspan.x0
+          ui.url_hover_x1 = uspan.x1
+          ui.url_hover_str = uspan.url
+          full_mask.* = 3
+          had_activity = true
+        end
+      elsif clear_url_hover(ui, full_mask)
+        had_activity = true
+      end
+    elsif clear_url_hover(ui, full_mask)
+      had_activity = true
+    end
+  elsif clear_url_hover(ui, full_mask)
     had_activity = true
   end
 
@@ -1189,25 +1586,46 @@ def handle_input(
       chrome_mask.* = 3
       return true
     end
-    # Left-click on scrollbar track or thumb starts scrollbar scrubbing
+    # Middle-click on scrollbar track jumps directly to that proportional scrollback position
+    if inp.middle_pressed
+      sg_mid = rnd.compute_scrollbar_geom(ap, multi_pane, buf_w, buf_h, scale_x120, true, true)
+      if rnd.scrollbar_point_in_hit(&sg_mid, inp.mouse_x, inp.mouse_y)
+        mid_vo = rnd.scrollbar_offset_for_y(&sg_mid, inp.mouse_y, sg_mid.thumb_h / 2)
+        mid_delta = mid_vo - ap.term.view_offset
+        if mid_delta != 0
+          termmod.term_scroll_view(ap.term, mid_delta)
+        end
+        full_mask.* = 3
+        chrome_mask.* = 3
+        return true
+      end
+    end
+    # Left-click on scrollbar thumb starts smooth dragging; click on track page-jumps (Shift+Click jumps directly)
     sb_handled = false
     if inp.mouse_pressed
       sg_click = rnd.compute_scrollbar_geom(ap, multi_pane, buf_w, buf_h, scale_x120, true, true)
       if rnd.scrollbar_point_in_hit(&sg_click, inp.mouse_x, inp.mouse_y)
-        grab_y = sg_click.thumb_h / 2
+        ap.term.sel_dragging = false
         if rnd.scrollbar_point_in_thumb(&sg_click, inp.mouse_x, inp.mouse_y)
-          grab_y = inp.mouse_y - sg_click.thumb_y
-        else
+          ui.sb_drag_grab_y = inp.mouse_y - sg_click.thumb_y
+          ui.sb_drag_active = !inp.mouse_released
+          ui.sb_drag_pane_id = ap.id
+        elsif inp.shift_down
+          grab_y = sg_click.thumb_h / 2
           new_vo = rnd.scrollbar_offset_for_y(&sg_click, inp.mouse_y, grab_y)
           delta = new_vo - ap.term.view_offset
           if delta != 0
             termmod.term_scroll_view(ap.term, delta)
           end
+          ui.sb_drag_grab_y = grab_y
+          ui.sb_drag_active = !inp.mouse_released
+          ui.sb_drag_pane_id = ap.id
+        else
+          pdelta = rnd.scrollbar_track_page_delta(&sg_click, inp.mouse_y, ap.term.rows)
+          if pdelta != 0
+            termmod.term_scroll_view(ap.term, pdelta)
+          end
         end
-        ap.term.sel_dragging = false
-        ui.sb_drag_active = true
-        ui.sb_drag_pane_id = ap.id
-        ui.sb_drag_grab_y = grab_y
         ui.sb_hover_pane_id = ap.id
         full_mask.* = 3
         chrome_mask.* = 3
@@ -1215,25 +1633,71 @@ def handle_input(
         sb_handled = true
       end
     end
-    # Local text selection in physical pixel coordinates (evaluate press, drag, release independently)
+    # Ctrl+Left-Click over a detected URL opens it in the system browser/opener
+    if !sb_handled and inp.mouse_pressed and inp.ctrl_down and !inp.shift_down and !inp.alt_down and in_pane
+      ux = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
+      uy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
+      u_click = termmod.term_url_at_cell(ap.term, ux, uy)
+      if u_click.found
+        _ = ptymod.pty_open_url(u_click.url)
+        sb_handled = true
+        had_activity = true
+      end
+    end
+    # Local text selection in physical pixel coordinates (single=char, double=word, triple=line + drag-extend)
     if !sb_handled and inp.mouse_pressed
       was_sel = ap.term.sel_active
       cx = scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w)
       cy = scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h)
       if in_pane and cx >= 0 and cx < ap.term.cols and cy >= 0 and cy < ap.term.rows
-        ap.term.sel_start_x = cx
-        ap.term.sel_start_y = cy
-        ap.term.sel_end_x = cx
-        ap.term.sel_end_y = cy
-        ap.term.sel_dragging = true
-        ap.term.sel_active = false
-        if was_sel
-          termmod.term_mark_all_dirty(ap.term)
+        now_click = time.now_ms()
+        dx_click = cx - ui.last_click_x
+        if dx_click < 0
+          dx_click = -dx_click
+        end
+        if ui.last_click_pane_id == ap.id and cy == ui.last_click_y and dx_click <= 1 and (now_click - ui.last_click_ms) <= 400
+          ui.click_streak = (ui.click_streak % 3) + 1
+        else
+          ui.click_streak = 1
+        end
+        ui.last_click_ms = now_click
+        ui.last_click_x = cx
+        ui.last_click_y = cy
+        ui.last_click_pane_id = ap.id
+
+        if ui.click_streak == 2
+          ui.sel_mode = 1
+          termmod.term_select_word_at(ap.term, cx, cy)
+          ui.sel_anchor_x0 = ap.term.sel_start_x
+          ui.sel_anchor_x1 = ap.term.sel_end_x
+          ui.sel_anchor_y = cy
+          if inp.mouse_released
+            ap.term.sel_dragging = false
+          end
+        elsif ui.click_streak == 3
+          ui.sel_mode = 2
+          termmod.term_select_line_at(ap.term, cy)
+          ui.sel_anchor_y = cy
+          if inp.mouse_released
+            ap.term.sel_dragging = false
+          end
+        else
+          ui.sel_mode = 0
+          ap.term.sel_start_x = cx
+          ap.term.sel_start_y = cy
+          ap.term.sel_end_x = cx
+          ap.term.sel_end_y = cy
+          ap.term.sel_dragging = !inp.mouse_released
+          ap.term.sel_active = false
+          if was_sel
+            termmod.term_mark_all_dirty(ap.term)
+          end
         end
         had_activity = true
       elsif was_sel
         ap.term.sel_active = false
         ap.term.sel_dragging = false
+        ui.sel_mode = 0
         termmod.term_mark_all_dirty(ap.term)
         had_activity = true
       end
@@ -1241,7 +1705,23 @@ def handle_input(
     if inp.mouse_down and ap.term.sel_dragging and !inp.mouse_pressed
       cx = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_x, ap.rect_x + pad_x, fe.cell_w), ap.term.cols)
       cy = scl.scale_clamp_cell(scl.scale_pixel_to_cell(inp.mouse_y, ap.rect_y + pad_y, fe.cell_h), ap.term.rows)
-      if cx != ap.term.sel_end_x or cy != ap.term.sel_end_y
+      if ui.sel_mode == 1
+        old_sx = ap.term.sel_start_x
+        old_sy = ap.term.sel_start_y
+        old_ex = ap.term.sel_end_x
+        old_ey = ap.term.sel_end_y
+        termmod.term_extend_word_selection(ap.term, ui.sel_anchor_x0, ui.sel_anchor_x1, ui.sel_anchor_y, cx, cy)
+        if ap.term.sel_start_x != old_sx or ap.term.sel_start_y != old_sy or ap.term.sel_end_x != old_ex or ap.term.sel_end_y != old_ey
+          had_activity = true
+        end
+      elsif ui.sel_mode == 2
+        old_sy = ap.term.sel_start_y
+        old_ey = ap.term.sel_end_y
+        termmod.term_extend_line_selection(ap.term, ui.sel_anchor_y, cy)
+        if ap.term.sel_start_y != old_sy or ap.term.sel_end_y != old_ey
+          had_activity = true
+        end
+      elsif cx != ap.term.sel_end_x or cy != ap.term.sel_end_y
         ap.term.sel_end_x = cx
         ap.term.sel_end_y = cy
         ap.term.sel_active = true
@@ -1382,8 +1862,10 @@ def handle_input(
   end
 
   if sent_key
-    if ap.term.view_offset > 0 or ap.term.sel_active
-      ap.term.view_offset = 0
+    if (cfg.scroll_on_keystroke and ap.term.view_offset > 0) or ap.term.sel_active
+      if cfg.scroll_on_keystroke
+        ap.term.view_offset = 0
+      end
       ap.term.sel_active = false
       ap.term.sel_dragging = false
       termmod.term_mark_all_dirty(ap.term)
@@ -1650,10 +2132,16 @@ def main() -> I32
   last_tel_ms = time.now_ms()
   sync_hold_since_ms: I64 = 0
   blink_on = true
+  bell_anim_active = false
 
   while !disp.disp_is_closed(&w)
     now_pre = time.now_ms()
     wait_ms: I32 = 1000
+    if bell_anim_active
+      if wait_ms > 16
+        wait_ms = 16
+      end
+    end
     rem_probe = 350 - (now_pre - last_probe_ms)
     if rem_probe < wait_ms.to_i64
       wait_ms = rem_probe.to_i32
@@ -1761,6 +2249,7 @@ def main() -> I32
         last_w = cur_w
         last_h = cur_h
         relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+        rebuild_search_if_open(ws, ui)
         _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
         full_mask = 3
         chrome_mask = 3
@@ -1769,6 +2258,7 @@ def main() -> I32
         last_w = cur_w
         last_h = cur_h
         relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+        rebuild_search_if_open(ws, ui)
         _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
         full_mask = 3
         chrome_mask = 3
@@ -1802,9 +2292,41 @@ def main() -> I32
 
     io_got = wsmod.ws_poll_io(ws)
     if io_got
+      now_io = time.now_ms()
+      ti_b: I32 = 0
+      while ti_b < ws.tabs.len.to_i32
+        tab_b = ws.tabs[ti_b.to_usize]
+        pi_b: Usize = 0
+        while pi_b < tab_b.panes.len
+          pb_pane = tab_b.panes[pi_b]
+          if termmod.term_take_bell(pb_pane.term)
+            if ti_b == ws.active_tab
+              if cfg.visual_bell
+                pb_pane.bell_until_ms = now_io + 140
+                bell_anim_active = true
+                full_mask = 3
+              end
+            else
+              pb_pane.bell_unread = true
+              chrome_mask = 3
+            end
+          end
+          pi_b += 1
+        end
+        ti_b += 1
+      end
       ap_io = wsmod.ws_active_pane(ws)
-      if ap_io != nil and ap_io.term.view_offset > 0
-        chrome_mask = 3
+      if ap_io != nil
+        if cfg.scroll_on_output and ap_io.term.view_offset > 0
+          termmod.term_scroll_to_bottom(ap_io.term)
+          chrome_mask = 3
+        elsif ap_io.term.view_offset > 0
+          chrome_mask = 3
+        end
+        if ui.search.open and ui.search_pane_id == ap_io.id
+          termmod.term_search_rebuild(ap_io.term, ui.search)
+          full_mask = 3
+        end
       end
       need_present = true
     end
@@ -1910,6 +2432,33 @@ def main() -> I32
       sync_hold_since_ms = 0
     end
 
+    # Drive smooth visual bell flash fade-out until all active-tab bell timers expire
+    any_bell_now = false
+    at_bell_opt = wsmod.ws_active_tab(ws)
+    if at_bell_opt != nil
+      at_bell: wsmod.Tab = at_bell_opt
+      pbi: Usize = 0
+      while pbi < at_bell.panes.len
+        if at_bell.panes[pbi].bell_until_ms > now
+          any_bell_now = true
+        elsif at_bell.panes[pbi].bell_until_ms > 0
+          at_bell.panes[pbi].bell_until_ms = 0
+          full_mask = 3
+          need_present = true
+        end
+        pbi += 1
+      end
+    end
+    if any_bell_now
+      bell_anim_active = true
+      full_mask = 3
+      need_present = true
+    elsif bell_anim_active
+      bell_anim_active = false
+      full_mask = 3
+      need_present = true
+    end
+
     # Only render and commit when a free back buffer is available (never overwrite a busy Wayland shm buffer).
     px_opt = pb.pixels
     if px_opt != nil and pb.width > 0 and pb.height > 0 and need_present and !sync_defer
@@ -1931,7 +2480,11 @@ def main() -> I32
         if ui.sb_drag_active
           drag_pid = ui.sb_drag_pane_id
         end
-        dmg = rnd.render_frame_dirty_tabs(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, eff_blink, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome, &ui.ctx_menu, ui.sb_hover_pane_id, drag_pid, ui.tab_hover_idx, ui.tab_hover_close_idx, ui.tab_hover_new)
+        search_arg: termmod.SearchState? = nil
+        if ui.search.open
+          search_arg = ui.search
+        end
+        dmg = rnd.render_frame_dirty_full(&fe, px_ptr, pb.width, pb.height, ws, cfg, bg_a, os_id, tel, eff_blink, pb_scale, logical_font_px, pb.buf_idx, do_full, do_chrome, &ui.ctx_menu, ui.sb_hover_pane_id, drag_pid, ui.tab_hover_idx, ui.tab_hover_close_idx, ui.tab_hover_new, search_arg, ui.search_pane_id, ui.url_hover_pane_id, ui.url_hover_row, ui.url_hover_x0, ui.url_hover_x1, now)
         full_mask = full_mask & clear_mask
         chrome_mask = chrome_mask & clear_mask
         if dmg.valid

@@ -258,7 +258,10 @@ end
 const ctx_item_none: I32 = -1
 const ctx_item_copy: I32 = 0
 const ctx_item_paste: I32 = 1
-const ctx_item_count: I32 = 2
+const ctx_item_find: I32 = 2
+const ctx_item_clear_sb: I32 = 3
+const ctx_item_new_tab: I32 = 4
+const ctx_item_count: I32 = 5
 
 struct ScrollbarGeom
   visible: Bool
@@ -412,6 +415,25 @@ def scrollbar_offset_for_y(g: Ptr[ScrollbarGeom], my: I32, grab_offset_y: I32) -
   g.sb_len - frac_from_top
 end
 
+# Compute scroll delta (in lines) when clicking the scrollbar track above or below the thumb.
+# Above thumb => positive (page up into history); below thumb => negative (page down toward bottom).
+@[nogc]
+def scrollbar_track_page_delta(g: Ptr[ScrollbarGeom], my: I32, rows: I32) -> I32
+  if !g.visible or g.sb_len <= 0
+    return 0
+  end
+  page = rows - 1
+  if page < 1
+    page = 1
+  end
+  if my < g.thumb_y
+    return page
+  elsif my >= g.thumb_y + g.thumb_h
+    return -page
+  end
+  0
+end
+
 struct ContextMenu
   open: Bool
   x: I32
@@ -455,10 +477,10 @@ def ctx_menu_open_in_bounds(
   pad_x = scl.scale_px(12, scale_x120)
   pad_y = scl.scale_px(5, scale_x120)
   item_h = ch + scl.scale_px(10, scale_x120)
-  gap_w = scl.scale_px(20, scale_x120)
-  # Widest row: "Paste" (5) + gap + "Ctrl+Shift+V" (12)
-  menu_w = pad_x * 2 + 5 * cw + gap_w + 12 * cw
-  min_w = scl.scale_px(176, scale_x120)
+  gap_w = scl.scale_px(16, scale_x120)
+  # Widest row: "Clear Scrollback" (16) + gap + "Ctrl+Shift+K" (12)
+  menu_w = pad_x * 2 + 16 * cw + gap_w + 12 * cw
+  min_w = scl.scale_px(210, scale_x120)
   if menu_w < min_w
     menu_w = min_w
   end
@@ -618,6 +640,15 @@ def render_context_menu(
       label = "Copy"
       hint = "Ctrl+Shift+C"
       enabled = m.can_copy
+    elsif idx == ctx_item_find
+      label = "Find"
+      hint = "Ctrl+Shift+F"
+    elsif idx == ctx_item_clear_sb
+      label = "Clear Scrollback"
+      hint = "Ctrl+Shift+K"
+    elsif idx == ctx_item_new_tab
+      label = "New Tab"
+      hint = "Ctrl+Shift+T"
     end
     is_hover = enabled and (m.hover_item == idx)
     row_bg = cfg.bar_pill_bg
@@ -639,7 +670,8 @@ def render_context_menu(
     _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, m.x + pad_x, ty, label.cstr, label.len, lfg, 0, cx0, cy0, cx1, cy1)
     hw = fnt.utf8_display_cols(hint) * cw
     hx = m.x + m.w - pad_x - hw
-    if hx > m.x + pad_x + 6 * cw
+    lw = fnt.utf8_display_cols(label) * cw
+    if hx > m.x + pad_x + lw + cw
       _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, hx, ty, hint.cstr, hint.len, hfg, 0, cx0, cy0, cx1, cy1)
     end
     idx += 1
@@ -648,7 +680,261 @@ def render_context_menu(
   damage_union(dmg, m.x, m.y, m.w + s3, m.h + s3)
 end
 
-def render_pane_ex(
+const search_hit_none: I32 = 0
+const search_hit_body: I32 = 1
+const search_hit_prev: I32 = 2
+const search_hit_next: I32 = 3
+const search_hit_case: I32 = 4
+const search_hit_close: I32 = 5
+
+struct SearchBarGeom
+  visible: Bool
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+  case_x: I32
+  case_w: I32
+  next_x: I32
+  next_w: I32
+  prev_x: I32
+  prev_w: I32
+  close_x: I32
+  close_w: I32
+end
+
+def compute_search_bar_geom(
+  fe: Ptr[fnt.TermFont],
+  pane: wsmod.Pane,
+  scale_x120: I32,
+  buf_w: I32,
+  buf_h: I32
+) -> SearchBarGeom
+  g = SearchBarGeom.zero()
+  if pane.rect_w <= 0 or pane.rect_h <= 0 or buf_w <= 0 or buf_h <= 0
+    return g
+  end
+  cw = fe.cell_w
+  ch = fe.cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+  s4 = scl.scale_px(4, scale_x120)
+  s6 = scl.scale_px(6, scale_x120)
+  s14 = scl.scale_px(14, scale_x120)
+  bar_h = ch + scl.scale_px(10, scale_x120)
+  if bar_h > pane.rect_h - s4 and pane.rect_h > s4
+    bar_h = pane.rect_h - s4
+  end
+  if bar_h < 12
+    return g
+  end
+  want_w = cw * 38 + scl.scale_px(40, scale_x120)
+  max_w = pane.rect_w - s14 - s6
+  if max_w < 80
+    max_w = pane.rect_w - s4
+  end
+  if max_w <= 0
+    return g
+  end
+  bar_w = want_w
+  if bar_w > max_w
+    bar_w = max_w
+  end
+  bx = pane.rect_x + pane.rect_w - s14 - bar_w
+  if bx < pane.rect_x + s4
+    bx = pane.rect_x + s4
+  end
+  if bx + bar_w > buf_w
+    bx = buf_w - bar_w
+  end
+  if bx < 0
+    bx = 0
+  end
+  by = pane.rect_y + s6
+  if by + bar_h > buf_h
+    by = buf_h - bar_h
+  end
+  if by < 0
+    by = 0
+  end
+
+  btn_w = ch + s4
+  if btn_w < scl.scale_px(20, scale_x120)
+    btn_w = scl.scale_px(20, scale_x120)
+  end
+  case_w = cw * 2 + scl.scale_px(8, scale_x120)
+  close_x = bx + bar_w - s4 - btn_w
+  prev_x = close_x - s4 - btn_w
+  next_x = prev_x - s4 - btn_w
+  case_x = next_x - s4 - case_w
+
+  g.visible = true
+  g.x = bx
+  g.y = by
+  g.w = bar_w
+  g.h = bar_h
+  g.case_x = case_x
+  g.case_w = case_w
+  g.next_x = next_x
+  g.next_w = btn_w
+  g.prev_x = prev_x
+  g.prev_w = btn_w
+  g.close_x = close_x
+  g.close_w = btn_w
+  g
+end
+
+@[nogc]
+def search_bar_hit_test(g: Ptr[SearchBarGeom], mx: I32, my: I32) -> I32
+  if !g.visible or mx < g.x or mx >= g.x + g.w or my < g.y or my >= g.y + g.h
+    return search_hit_none
+  end
+  if mx >= g.close_x and mx < g.close_x + g.close_w
+    return search_hit_close
+  elsif mx >= g.prev_x and mx < g.prev_x + g.prev_w
+    return search_hit_prev
+  elsif mx >= g.next_x and mx < g.next_x + g.next_w
+    return search_hit_next
+  elsif mx >= g.case_x and mx < g.case_x + g.case_w
+    return search_hit_case
+  end
+  search_hit_body
+end
+
+def render_search_bar(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  pane: wsmod.Pane,
+  st: termmod.SearchState,
+  cfg: cfgmod.Config,
+  scale_x120: I32,
+  dmg: Ptr[DamageRect]
+) -> Void
+  if !st.open
+    return
+  end
+  g = compute_search_bar_geom(fe, pane, scale_x120, buf_w, buf_h)
+  if !g.visible
+    return
+  end
+  s1 = scl.scale_px(1, scale_x120)
+  s2 = scl.scale_px(2, scale_x120)
+  s3 = scl.scale_px(3, scale_x120)
+  s6 = scl.scale_px(6, scale_x120)
+  cw = fe.cell_w
+  ch = fe.cell_h
+  if cw < 4
+    cw = 8
+  end
+  if ch < 6
+    ch = 16
+  end
+
+  # Shadow + elevated container
+  fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, g.x + s3, g.y + s3, g.w, g.h, 0x000000, 128, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.x, g.y, g.w, g.h, cfg.bar_pill_bg, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.x, g.y, g.w, s2, cfg.accent, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.x, g.y + g.h - s1, g.w, s1, cfg.border_color, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.x, g.y, s1, g.h, cfg.border_color, 0, 0, buf_w, buf_h)
+  fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.x + g.w - s1, g.y, s1, g.h, cfg.border_color, 0, 0, buf_w, buf_h)
+
+  cx0 = g.x + s1
+  cy0 = g.y + s2
+  cx1 = g.x + g.w - s1
+  cy1 = g.y + g.h - s1
+  ty = g.y + (g.h - ch) / 2
+  btn_y = g.y + s3
+  btn_h = g.h - s6
+  if btn_h < 4
+    btn_y = g.y + s1
+    btn_h = g.h - s2
+  end
+
+  # Match count badge placed right before [Aa] button
+  cnt_str = ""
+  cnt_fg = ensure_fg_contrast(cfg.palette[8], cfg.bar_pill_bg, 380)
+  if st.query.len > 0
+    if st.matches.len > 0 and st.current >= 0
+      cnt_str = "#{st.current + 1}/#{st.matches.len}"
+      cnt_fg = ensure_fg_contrast(cfg.fg, cfg.bar_pill_bg, 450)
+    else
+      cnt_str = "0/0"
+      cnt_fg = ensure_fg_contrast(cfg.palette[1], cfg.bar_pill_bg, 400)
+    end
+  end
+  cnt_w = fnt.utf8_display_cols(cnt_str) * cw
+  cnt_x = g.case_x - s6 - cnt_w
+
+  # Prefix + query + caret
+  tx = g.x + scl.scale_px(8, scale_x120)
+  prefix = "Find: "
+  pfg = ensure_fg_contrast(cfg.accent, cfg.bar_pill_bg, 400)
+  _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, tx, ty, prefix.cstr, prefix.len, pfg, 1, cx0, cy0, cx1, cy1)
+  qx = tx + fnt.utf8_display_cols(prefix) * cw
+  q_max_x = cnt_x - s6
+  if q_max_x > qx + cw
+    q_cols = (q_max_x - qx) / cw
+    if q_cols > 1
+      q_cols -= 1
+    end
+    q_disp = st.query
+    if fnt.utf8_display_cols(q_disp) > q_cols
+      q_disp = fnt.utf8_truncate_cols(q_disp, q_cols)
+    end
+    qfg = ensure_fg_contrast(cfg.fg, cfg.bar_pill_bg, 450)
+    if q_disp.len > 0
+      _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, qx, ty, q_disp.cstr, q_disp.len, qfg, 0, qx, cy0, q_max_x, cy1)
+    end
+    caret_x = qx + fnt.utf8_display_cols(q_disp) * cw
+    if caret_x + s2 <= q_max_x
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, caret_x, ty + s1, s2, ch - s2, cfg.accent, cx0, cy0, cx1, cy1)
+    end
+  end
+  if cnt_str.len > 0 and cnt_x > qx
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, cnt_x, ty, cnt_str.cstr, cnt_str.len, cnt_fg, 0, cx0, cy0, g.case_x - s2, cy1)
+  end
+
+  # Buttons: [Aa] [↑] [↓] [x]
+  btn_bg = blend_rgb_255(cfg.bar_pill_bg, cfg.bg, 90)
+  if g.case_x > qx
+    cbg = btn_bg
+    cfg_col = ensure_fg_contrast(cfg.palette[8], cbg, 380)
+    if st.case_sensitive
+      cbg = cfg.accent
+      cfg_col = ensure_fg_contrast(0x111218, cbg, 500)
+    end
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.case_x, btn_y, g.case_w, btn_h, cbg, cx0, cy0, cx1, cy1)
+    aa = "Aa"
+    aax = g.case_x + (g.case_w - 2 * cw) / 2
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, aax, ty, aa.cstr, aa.len, cfg_col, 0, g.case_x, cy0, g.case_x + g.case_w, cy1)
+  end
+
+  nav_fg = ensure_fg_contrast(cfg.fg, btn_bg, 450)
+  if g.next_x > cx0
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.next_x, btn_y, g.next_w, btn_h, btn_bg, cx0, cy0, cx1, cy1)
+    up_s = "^"
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, g.next_x + (g.next_w - cw) / 2, ty, up_s.cstr, up_s.len, nav_fg, 1, g.next_x, cy0, g.next_x + g.next_w, cy1)
+  end
+  if g.prev_x > cx0
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.prev_x, btn_y, g.prev_w, btn_h, btn_bg, cx0, cy0, cx1, cy1)
+    dn_s = "v"
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, g.prev_x + (g.prev_w - cw) / 2, ty, dn_s.cstr, dn_s.len, nav_fg, 1, g.prev_x, cy0, g.prev_x + g.prev_w, cy1)
+  end
+  if g.close_x > cx0
+    fnt.fill_rect_clipped(pixels, buf_w, buf_h, g.close_x, btn_y, g.close_w, btn_h, btn_bg, cx0, cy0, cx1, cy1)
+    draw_close_icon_clipped(pixels, buf_w, buf_h, g.close_x, btn_y, g.close_w, btn_h, nav_fg, s1, g.close_x, cy0, g.close_x + g.close_w, cy1)
+  end
+
+  damage_union(dmg, g.x, g.y, g.w + s3, g.h + s3)
+end
+
+def render_pane_full(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
@@ -664,6 +950,11 @@ def render_pane_ex(
   force_full: Bool,
   sb_hovered: Bool,
   sb_dragging: Bool,
+  search: termmod.SearchState?,
+  url_row: I32,
+  url_x0: I32,
+  url_x1: I32,
+  bell_alpha: U32,
   dmg: Ptr[DamageRect]
 ) -> Bool
   px = pane.rect_x
@@ -843,6 +1134,16 @@ def render_pane_ex(
       if termmod.term_is_selected(t, x, y)
         bg = cfg.sel_bg
         bg_explicit = true
+      elsif search != nil
+        ss: termmod.SearchState = search
+        sh = termmod.term_search_cell_highlight(t, ss, x, y)
+        if sh == 2
+          bg = cfg.palette[3]
+          bg_explicit = true
+        elsif sh == 1
+          bg = blend_rgb_255(cfg.bg, cfg.palette[3], 105)
+          bg_explicit = true
+        end
       end
       is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
       is_wide_cont = (cell.cp == 0 or (cell.flags & termmod.attr_wide_cont) != 0)
@@ -879,6 +1180,16 @@ def render_pane_ex(
       if termmod.term_is_selected(t, x, y)
         fg = cfg.sel_fg
         bg = cfg.sel_bg
+      elsif search != nil
+        ss2: termmod.SearchState = search
+        sh2 = termmod.term_search_cell_highlight(t, ss2, x, y)
+        if sh2 == 2
+          bg = cfg.palette[3]
+          fg = ensure_fg_contrast(0x111218, bg, 600)
+        elsif sh2 == 1
+          bg = blend_rgb_255(cfg.bg, cfg.palette[3], 105)
+          fg = ensure_fg_contrast(cfg.fg, bg, 450)
+        end
       end
 
       is_cursor_cell = t.cursor_visible and t.view_offset == 0 and x == t.cur_x and y == t.cur_y
@@ -954,6 +1265,12 @@ def render_pane_ex(
           uy = cy
         end
         fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, uy, cw, s1, fg, inner_x0, row_cy0, inner_x1, row_cy1)
+      elsif !is_hidden and y == url_row and x >= url_x0 and x <= url_x1
+        uy_u = cy + ch - s2
+        if uy_u < cy
+          uy_u = cy
+        end
+        fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, uy_u, cw, s1, cfg.accent, inner_x0, row_cy0, inner_x1, row_cy1)
       end
       if !is_hidden and (cell.flags & termmod.attr_strike) != 0
         fnt.fill_rect_clipped(pixels, buf_w, buf_h, cx, cy + ch / 2, cw, s1, fg, inner_x0, row_cy0, inner_x1, row_cy1)
@@ -994,28 +1311,99 @@ def render_pane_ex(
     t.full_dirty_mask = t.full_dirty_mask & clear_mask
   end
 
-  # Scrollbar thumb when viewing scrollback or hovering/dragging scrollbar edge, clipped strictly to pane interior.
+  # Scrollbar track & thumb whenever scrollback exists, clipped strictly to pane interior.
   sb = compute_scrollbar_geom(pane, multi_pane, buf_w, buf_h, scale_x120, sb_hovered, sb_dragging)
-  if (do_full or any_row_drawn or sb_hovered or sb_dragging) and sb.visible and (t.view_offset > 0 or sb_hovered or sb_dragging)
-    if sb_hovered or sb_dragging
-      fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot, cfg.border_color, 150, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
+  if (do_full or any_row_drawn or sb_hovered or sb_dragging) and sb.visible
+    if !do_full
+      # Clear top/bottom padding strips along the scrollbar lane so shrinking thumbs leave no trails.
+      if oy > sb.inner_y0
+        fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.inner_y0, sb.thumb_w, oy - sb.inner_y0, pane_bg, bg_alpha, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
+      end
+      rows_end_y = oy + t.rows * ch
+      if rows_end_y < sb.inner_y1
+        fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, sb.thumb_x, rows_end_y, sb.thumb_w, sb.inner_y1 - rows_end_y, pane_bg, bg_alpha, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
+      end
     end
+    track_alpha: U32 = 55
+    if sb_hovered or sb_dragging
+      track_alpha = 150
+    end
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot, cfg.border_color, track_alpha, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
+
+    # Subtle search match ticks along the scrollbar track when search overlay is active
+    if search != nil
+      ss_sb: termmod.SearchState = search
+      if ss_sb.open and ss_sb.matches.len > 0
+        tot_l = termmod.term_total_lines(t)
+        if tot_l > 0
+          mi: Usize = 0
+          while mi < ss_sb.matches.len and mi < 256
+            my_tick = sb.inner_y0 + ((ss_sb.matches[mi].abs_row.to_i64 * sb.track_h_tot.to_i64) / tot_l.to_i64).to_i32
+            tick_col = cfg.palette[3]
+            fnt.fill_rect_clipped(pixels, buf_w, buf_h, sb.thumb_x, my_tick, sb.thumb_w, s2, tick_col, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
+            mi += 1
+          end
+        end
+      end
+    end
+
     thumb_col = cfg.accent
     if sb_dragging
       thumb_col = blend_rgb_255(cfg.accent, 0xFFFFFF, 60)
     elsif sb_hovered
       thumb_col = blend_rgb_255(cfg.accent, 0xFFFFFF, 30)
+    elsif t.view_offset == 0
+      thumb_col = blend_rgb_255(cfg.border_color, cfg.fg, 105)
     end
     fnt.fill_rect_clipped(pixels, buf_w, buf_h, sb.thumb_x, sb.thumb_y, sb.thumb_w, sb.thumb_h, thumb_col, sb.inner_x0, sb.inner_y0, sb.inner_x1, sb.inner_y1)
     if !do_full
-      if sb_hovered or sb_dragging
-        damage_union(dmg, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot)
-      else
-        damage_union(dmg, sb.thumb_x, sb.thumb_y, sb.thumb_w, sb.thumb_h)
-      end
+      damage_union(dmg, sb.thumb_x, sb.inner_y0, sb.thumb_w, sb.track_h_tot)
     end
   end
+
+  # Visual bell subtle border & faint tint flash (clipped to pane interior)
+  if bell_alpha > 0 and inner_x1 > inner_x0 and inner_y1 > inner_y0
+    iw = inner_x1 - inner_x0
+    ih = inner_y1 - inner_y0
+    b_thick = scl.scale_px(3, scale_x120)
+    border_a = bell_alpha * 4
+    if border_a > 190
+      border_a = 190
+    end
+    tint_a = bell_alpha
+    if tint_a > 28
+      tint_a = 28
+    end
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x0, inner_y0, iw, ih, cfg.accent, tint_a, inner_x0, inner_y0, inner_x1, inner_y1)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x0, inner_y0, iw, b_thick, cfg.accent, border_a, inner_x0, inner_y0, inner_x1, inner_y1)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x0, inner_y1 - b_thick, iw, b_thick, cfg.accent, border_a, inner_x0, inner_y0, inner_x1, inner_y1)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x0, inner_y0, b_thick, ih, cfg.accent, border_a, inner_x0, inner_y0, inner_x1, inner_y1)
+    fnt.fill_rect_alpha_clipped(pixels, buf_w, buf_h, inner_x1 - b_thick, inner_y0, b_thick, ih, cfg.accent, border_a, inner_x0, inner_y0, inner_x1, inner_y1)
+    damage_union(dmg, inner_x0, inner_y0, iw, ih)
+  end
+
   drew_cursor_row
+end
+
+def render_pane_ex(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  pane: wsmod.Pane,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  scale_x120: I32,
+  is_active: Bool,
+  multi_pane: Bool,
+  cursor_blink_on: Bool,
+  buf_idx: I32,
+  force_full: Bool,
+  sb_hovered: Bool,
+  sb_dragging: Bool,
+  dmg: Ptr[DamageRect]
+) -> Bool
+  render_pane_full(fe, pixels, buf_w, buf_h, pane, cfg, bg_alpha, scale_x120, is_active, multi_pane, cursor_blink_on, buf_idx, force_full, sb_hovered, sb_dragging, nil, -1, 0, -1, 0, dmg)
 end
 
 def render_pane(
@@ -1575,8 +1963,15 @@ def render_tab_bar_ex(
       end
     end
 
-    # Draw label strictly to the left of the close button.
+    # Draw unread bell indicator dot on inactive tabs
     text_x0 = slot.x + s8
+    if !active and wsmod.tab_has_unread_bell(tab) and slot.w > s8 * 3
+      dot_sz = scl.scale_px(5, scale_x120)
+      dot_y = (eff_h - dot_sz) / 2
+      fnt.fill_rect_clipped(pixels, buf_w, buf_h, slot.x + s4, dot_y, dot_sz, dot_sz, cfg.accent, slot.x, 0, tab_x1, eff_h)
+      text_x0 = slot.x + s4 + dot_sz + s4
+    end
+    # Draw label strictly to the left of the close button.
     text_x1 = slot.close_x - s4
     if text_x1 > tab_x1
       text_x1 = tab_x1
@@ -2156,7 +2551,7 @@ def render_status_bar(
   end
 end
 
-def render_frame_dirty_tabs(
+def render_frame_dirty_full(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
   buf_w: I32,
@@ -2177,7 +2572,14 @@ def render_frame_dirty_tabs(
   sb_drag_pane_id: I32,
   tab_hover_idx: I32,
   tab_hover_close_idx: I32,
-  tab_hover_new: Bool
+  tab_hover_new: Bool,
+  search: termmod.SearchState?,
+  search_pane_id: I32,
+  url_pane_id: I32,
+  url_row: I32,
+  url_x0: I32,
+  url_x1: I32,
+  now_ms: I64
 ) -> DamageRect
   dmg = damage_empty()
   if buf_w <= 0 or buf_h <= 0
@@ -2217,6 +2619,7 @@ def render_frame_dirty_tabs(
     end
   end
 
+  search_target_pane: wsmod.Pane? = nil
   t_opt = wsmod.ws_active_tab(ws)
   if t_opt != nil
     t: wsmod.Tab = t_opt
@@ -2225,7 +2628,28 @@ def render_frame_dirty_tabs(
       ap = t.panes[t.active_idx.to_usize]
       shov = (sb_hover_pane_id == ap.id)
       sdrag = (sb_drag_pane_id == ap.id)
-      drew_cur = render_pane_ex(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, shov, sdrag, &dmg)
+      p_search: termmod.SearchState? = nil
+      if search != nil and (search_pane_id < 0 or search_pane_id == ap.id)
+        p_search = search
+        search_target_pane = ap
+      end
+      u_row: I32 = -1
+      u_x0: I32 = 0
+      u_x1: I32 = -1
+      if url_pane_id == ap.id
+        u_row = url_row
+        u_x0 = url_x0
+        u_x1 = url_x1
+      end
+      bell_a: U32 = 0
+      if cfg.visual_bell and now_ms > 0 and ap.bell_until_ms > now_ms
+        rem_b = ap.bell_until_ms - now_ms
+        if rem_b > 140
+          rem_b = 140
+        end
+        bell_a = ((rem_b * 28) / 140).to_u32
+      end
+      drew_cur = render_pane_full(fe, pixels, buf_w, buf_h, ap, cfg, bg_alpha, scale_x120, true, false, cursor_blink_on, buf_idx, force_full, shov, sdrag, p_search, u_row, u_x0, u_x1, bell_a, &dmg)
       if drew_cur or force_full
         render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, ap, cfg, tel, scale_x120, false, &dmg)
       end
@@ -2236,7 +2660,28 @@ def render_frame_dirty_tabs(
         act = (i == t.active_idx)
         shov = (sb_hover_pane_id == p.id)
         sdrag = (sb_drag_pane_id == p.id)
-        drew_cur = render_pane_ex(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, shov, sdrag, &dmg)
+        p_search: termmod.SearchState? = nil
+        if search != nil and ((search_pane_id >= 0 and search_pane_id == p.id) or (search_pane_id < 0 and act))
+          p_search = search
+          search_target_pane = p
+        end
+        u_row: I32 = -1
+        u_x0: I32 = 0
+        u_x1: I32 = -1
+        if url_pane_id == p.id
+          u_row = url_row
+          u_x0 = url_x0
+          u_x1 = url_x1
+        end
+        bell_a: U32 = 0
+        if cfg.visual_bell and now_ms > 0 and p.bell_until_ms > now_ms
+          rem_b = p.bell_until_ms - now_ms
+          if rem_b > 140
+            rem_b = 140
+          end
+          bell_a = ((rem_b * 28) / 140).to_u32
+        end
+        drew_cur = render_pane_full(fe, pixels, buf_w, buf_h, p, cfg, bg_alpha, scale_x120, act, multi, cursor_blink_on, buf_idx, force_full, shov, sdrag, p_search, u_row, u_x0, u_x1, bell_a, &dmg)
         if act and (drew_cur or force_full)
           render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, p, cfg, tel, scale_x120, multi, &dmg)
         end
@@ -2250,6 +2695,13 @@ def render_frame_dirty_tabs(
     damage_union(&dmg, 0, status_y, buf_w, status_h)
   end
 
+  if search != nil and search_target_pane != nil
+    ss_bar: termmod.SearchState = search
+    if ss_bar.open
+      render_search_bar(fe, pixels, buf_w, buf_h, search_target_pane, ss_bar, cfg, scale_x120, &dmg)
+    end
+  end
+
   if ctx_menu != nil
     cm: Ptr[ContextMenu] = ctx_menu
     if cm.open
@@ -2259,6 +2711,32 @@ def render_frame_dirty_tabs(
 
   damage_clamp(&dmg, buf_w, buf_h)
   dmg
+end
+
+def render_frame_dirty_tabs(
+  fe: Ptr[fnt.TermFont],
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  ws: wsmod.Workspace,
+  cfg: cfgmod.Config,
+  bg_alpha: U32,
+  os_id: sp.OsIdentity,
+  tel: telmod.Telemetry,
+  cursor_blink_on: Bool,
+  scale_x120: I32,
+  logical_font_px: I32,
+  buf_idx: I32,
+  force_full: Bool,
+  redraw_chrome: Bool,
+  ctx_menu: Ptr[ContextMenu]?,
+  sb_hover_pane_id: I32,
+  sb_drag_pane_id: I32,
+  tab_hover_idx: I32,
+  tab_hover_close_idx: I32,
+  tab_hover_new: Bool
+) -> DamageRect
+  render_frame_dirty_full(fe, pixels, buf_w, buf_h, ws, cfg, bg_alpha, os_id, tel, cursor_blink_on, scale_x120, logical_font_px, buf_idx, force_full, redraw_chrome, ctx_menu, sb_hover_pane_id, sb_drag_pane_id, tab_hover_idx, tab_hover_close_idx, tab_hover_new, nil, -1, -1, -1, 0, -1, 0)
 end
 
 def render_frame_dirty_ex(

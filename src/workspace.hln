@@ -28,6 +28,8 @@ class Pane
   mouse_wheel_accum: scl.ScrollAccum
   last_mouse_cell_x: I32
   last_mouse_cell_y: I32
+  bell_until_ms: I64
+  bell_unread: Bool
 
   def initialize(id: I32, cols: I32, rows: I32, px_w: I32, px_h: I32, sb_limit: I32, p: ptymod.Pty)
     @id = id
@@ -44,6 +46,8 @@ class Pane
     @mouse_wheel_accum = scl.scroll_accum_zero()
     @last_mouse_cell_x = -1
     @last_mouse_cell_y = -1
+    @bell_until_ms = 0
+    @bell_unread = false
   end
 end
 
@@ -59,6 +63,30 @@ class Tab
     @split_mode = split_horizontal
     @zoomed = false
   end
+end
+
+def tab_has_unread_bell(tab: Tab) -> Bool
+  i: Usize = 0
+  while i < tab.panes.len
+    if tab.panes[i].bell_unread
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def tab_clear_unread_bell(tab: Tab) -> Bool
+  cleared = false
+  i: Usize = 0
+  while i < tab.panes.len
+    if tab.panes[i].bell_unread
+      tab.panes[i].bell_unread = false
+      cleared = true
+    end
+    i += 1
+  end
+  cleared
 end
 
 class Workspace

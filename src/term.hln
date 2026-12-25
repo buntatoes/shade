@@ -281,6 +281,7 @@ class Terminal
   has_prompt_marker: Bool
   reply_queue: Array[U8]
   dirty: Bool
+  bell_pending: Bool
   row_dirty: Array[U8]
   full_dirty_mask: U8
 
@@ -386,6 +387,7 @@ class Terminal
     @has_prompt_marker = false
     @reply_queue = Array[U8].new()
     @dirty = true
+    @bell_pending = false
 
     @sel_active = false
     @sel_dragging = false
@@ -1010,6 +1012,7 @@ def term_reset(t: Terminal) -> Void
   t.current_hyperlink = ""
   t.osc52_clipboard = ""
   t.osc52_pending = false
+  t.bell_pending = false
   t.view_offset = 0
   t.sel_active = false
   t.sel_dragging = false
@@ -1795,18 +1798,7 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
       term_mark_all_dirty(t)
     elsif mode == 3
       # Erase scrollback buffer only (preserving visible screen per xterm spec)
-      old_vo = t.view_offset
-      t.scrollback = Array[Array[Cell]].new()
-      t.view_offset = 0
-      if t.sel_active or t.sel_dragging
-        t.sel_start_y -= old_vo
-        t.sel_end_y -= old_vo
-        if t.sel_start_y < 0 or t.sel_end_y < 0
-          t.sel_active = false
-          t.sel_dragging = false
-        end
-      end
-      term_mark_all_dirty(t)
+      term_clear_scrollback(t)
     end
   elsif final == 75 # 'K' EL
     mode = csi_param_raw(params, 0, 0)
@@ -2077,7 +2069,9 @@ def term_dispatch_osc(t: Terminal) -> Void
 end
 
 def term_exec_c0(t: Terminal, b: U8) -> Void
-  if b == 13 # CR
+  if b == 7 # BEL
+    t.bell_pending = true
+  elsif b == 13 # CR
     t.cur_x = 0
     t.pending_wrap = false
   elsif b == 10 or b == 11 or b == 12 # LF / VT / FF
@@ -2726,4 +2720,623 @@ def term_selected_text(t: Terminal) -> String
     y += 1
   end
   out.as_slice.to_string
+end
+
+def term_take_bell(t: Terminal) -> Bool
+  if !t.bell_pending
+    return false
+  end
+  t.bell_pending = false
+  true
+end
+
+def term_clear_scrollback(t: Terminal) -> Void
+  old_vo = t.view_offset
+  t.scrollback = Array[Array[Cell]].new()
+  t.view_offset = 0
+  if t.sel_active or t.sel_dragging
+    t.sel_start_y -= old_vo
+    t.sel_end_y -= old_vo
+    if t.sel_start_y < 0 or t.sel_end_y < 0
+      t.sel_active = false
+      t.sel_dragging = false
+    end
+  end
+  term_mark_all_dirty(t)
+end
+
+def term_select_all(t: Terminal) -> Void
+  if t.cols <= 0 or t.rows <= 0
+    return
+  end
+  if t.in_alt_screen
+    t.sel_start_x = 0
+    t.sel_start_y = 0
+    t.sel_end_x = t.cols - 1
+    t.sel_end_y = t.rows - 1
+  else
+    sb_len = t.scrollback.len.to_i32
+    t.sel_start_x = 0
+    t.sel_start_y = t.view_offset - sb_len
+    t.sel_end_x = t.cols - 1
+    t.sel_end_y = t.rows - 1 + t.view_offset
+  end
+  t.sel_active = true
+  t.sel_dragging = false
+  term_mark_all_dirty(t)
+end
+
+# ---------------------------------------------------------------------------
+# Word / Line Selection (double-click, triple-click, drag-extend)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def term_char_class(cp: U32) -> I32
+  if cp <= 32
+    return 0
+  end
+  if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+    return 1
+  end
+  if cp == 95 or cp == 45 or cp == 46 or cp == 47 or cp == 126 # _ - . / ~
+    return 1
+  end
+  if cp >= 0x80
+    if (cp >= 0x2500 and cp <= 0x259F) or (cp >= 0xE0B0 and cp <= 0xE0D7)
+      return 2
+    end
+    return 1
+  end
+  2
+end
+
+def term_word_bounds_at(t: Terminal, x: I32, y: I32, out_x0: Ptr[I32], out_x1: Ptr[I32]) -> Void
+  if t.cols <= 0
+    out_x0.* = 0
+    out_x1.* = 0
+    return
+  end
+  row = term_visible_row(t, y)
+  rlen = row.len.to_i32
+  if rlen > t.cols
+    rlen = t.cols
+  end
+  if rlen <= 0
+    out_x0.* = 0
+    out_x1.* = 0
+    return
+  end
+  cx = x
+  if cx < 0
+    cx = 0
+  elsif cx >= rlen
+    cx = rlen - 1
+  end
+  if cx > 0 and (row[cx.to_usize].flags & attr_wide_cont) != 0
+    cx -= 1
+  end
+  cls = term_char_class(row[cx.to_usize].cp)
+
+  x0 = cx
+  while x0 > 0
+    prev = x0 - 1
+    if (row[prev.to_usize].flags & attr_wide_cont) != 0 and prev > 0
+      lead = prev - 1
+      if term_char_class(row[lead.to_usize].cp) == cls
+        x0 = lead
+      else
+        break
+      end
+    elsif term_char_class(row[prev.to_usize].cp) == cls
+      x0 = prev
+    else
+      break
+    end
+  end
+
+  x1 = cx
+  if x1 + 1 < rlen and (row[(x1 + 1).to_usize].flags & attr_wide_cont) != 0
+    x1 += 1
+  end
+  while x1 + 1 < rlen
+    nxt = x1 + 1
+    if (row[nxt.to_usize].flags & attr_wide_cont) != 0
+      x1 = nxt
+    elsif term_char_class(row[nxt.to_usize].cp) == cls
+      x1 = nxt
+      if x1 + 1 < rlen and (row[(x1 + 1).to_usize].flags & attr_wide_cont) != 0
+        x1 += 1
+      end
+    else
+      break
+    end
+  end
+
+  out_x0.* = x0
+  out_x1.* = x1
+end
+
+def term_select_word_at(t: Terminal, x: I32, y: I32) -> Void
+  wx0: I32 = 0
+  wx1: I32 = 0
+  term_word_bounds_at(t, x, y, &wx0, &wx1)
+  t.sel_start_x = wx0
+  t.sel_start_y = y
+  t.sel_end_x = wx1
+  t.sel_end_y = y
+  t.sel_active = true
+  t.sel_dragging = true
+  term_mark_all_dirty(t)
+end
+
+def term_select_line_at(t: Terminal, y: I32) -> Void
+  t.sel_start_x = 0
+  t.sel_start_y = y
+  last_x = t.cols - 1
+  if last_x < 0
+    last_x = 0
+  end
+  t.sel_end_x = last_x
+  t.sel_end_y = y
+  t.sel_active = true
+  t.sel_dragging = true
+  term_mark_all_dirty(t)
+end
+
+def term_extend_word_selection(t: Terminal, anchor_x0: I32, anchor_x1: I32, anchor_y: I32, cur_x: I32, cur_y: I32) -> Void
+  wx0: I32 = 0
+  wx1: I32 = 0
+  term_word_bounds_at(t, cur_x, cur_y, &wx0, &wx1)
+  if cur_y < anchor_y or (cur_y == anchor_y and wx0 < anchor_x0)
+    t.sel_start_x = wx0
+    t.sel_start_y = cur_y
+    t.sel_end_x = anchor_x1
+    t.sel_end_y = anchor_y
+  else
+    t.sel_start_x = anchor_x0
+    t.sel_start_y = anchor_y
+    t.sel_end_x = wx1
+    t.sel_end_y = cur_y
+  end
+  t.sel_active = true
+  term_mark_all_dirty(t)
+end
+
+def term_extend_line_selection(t: Terminal, anchor_y: I32, cur_y: I32) -> Void
+  last_x = t.cols - 1
+  if last_x < 0
+    last_x = 0
+  end
+  if cur_y < anchor_y
+    t.sel_start_x = 0
+    t.sel_start_y = cur_y
+    t.sel_end_x = last_x
+    t.sel_end_y = anchor_y
+  else
+    t.sel_start_x = 0
+    t.sel_start_y = anchor_y
+    t.sel_end_x = last_x
+    t.sel_end_y = cur_y
+  end
+  t.sel_active = true
+  term_mark_all_dirty(t)
+end
+
+# ---------------------------------------------------------------------------
+# URL Detection (hover underline + Ctrl+Click open)
+# ---------------------------------------------------------------------------
+
+class UrlSpan
+  found: Bool
+  row: I32
+  x0: I32
+  x1: I32
+  url: String
+
+  def initialize()
+    @found = false
+    @row = -1
+    @x0 = 0
+    @x1 = 0
+    @url = ""
+  end
+end
+
+@[nogc]
+def term_is_url_char(cp: U32) -> Bool
+  if cp <= 32 or cp >= 127
+    return false
+  end
+  # Reject quotes, angle brackets, backtick, backslash, pipe, caret
+  if cp == 34 or cp == 39 or cp == 60 or cp == 62 or cp == 96 or cp == 92 or cp == 124 or cp == 94
+    return false
+  end
+  true
+end
+
+def term_row_matches_scheme(row: Array[Cell], rlen: I32, start: I32, scheme: String) -> Bool
+  if start + scheme.len.to_i32 >= rlen
+    return false
+  end
+  i: Usize = 0
+  while i < scheme.len
+    cp = row[(start + i.to_i32).to_usize].cp
+    if cp >= 65 and cp <= 90
+      cp = cp + 32
+    end
+    if cp != scheme[i].to_u32
+      return false
+    end
+    i += 1
+  end
+  # Must have at least one valid URL char immediately after scheme
+  term_is_url_char(row[(start + scheme.len.to_i32).to_usize].cp)
+end
+
+def term_url_at_cell(t: Terminal, cx: I32, cy: I32) -> UrlSpan
+  res = UrlSpan.new()
+  if cx < 0 or cx >= t.cols or cy < 0 or cy >= t.rows
+    return res
+  end
+  row = term_visible_row(t, cy)
+  rlen = row.len.to_i32
+  if rlen > t.cols
+    rlen = t.cols
+  end
+  if cx >= rlen
+    return res
+  end
+
+  i: I32 = 0
+  while i < rlen
+    slen: I32 = 0
+    if term_row_matches_scheme(row, rlen, i, "https://")
+      slen = 8
+    elsif term_row_matches_scheme(row, rlen, i, "http://")
+      slen = 7
+    elsif term_row_matches_scheme(row, rlen, i, "file://")
+      slen = 7
+    elsif term_row_matches_scheme(row, rlen, i, "ftp://")
+      slen = 6
+    end
+    if slen > 0
+      # Ensure scheme isn't glued inside an identifier (allow whitespace or opening brackets/quotes)
+      if i > 0
+        prev_cp = row[(i - 1).to_usize].cp
+        if (prev_cp >= 48 and prev_cp <= 57) or (prev_cp >= 65 and prev_cp <= 90) or (prev_cp >= 97 and prev_cp <= 122) or prev_cp == 95
+          i += 1
+          next
+        end
+      end
+      j = i + slen
+      while j < rlen and term_is_url_char(row[j.to_usize].cp)
+        j += 1
+      end
+      end_x = j - 1
+      # Strip trailing punctuation and unbalanced closing brackets
+      while end_x >= i + slen
+        ecp = row[end_x.to_usize].cp
+        if ecp == 46 or ecp == 44 or ecp == 59 or ecp == 58 or ecp == 33 or ecp == 63 # . , ; : ! ?
+          end_x -= 1
+        elsif ecp == 41 or ecp == 93 or ecp == 125 # ) ] }
+          open_cp: U32 = 40
+          if ecp == 93
+            open_cp = 91
+          elsif ecp == 125
+            open_cp = 123
+          end
+          opens: I32 = 0
+          closes: I32 = 0
+          k = i
+          while k <= end_x
+            kcp = row[k.to_usize].cp
+            if kcp == open_cp
+              opens += 1
+            elsif kcp == ecp
+              closes += 1
+            end
+            k += 1
+          end
+          if closes > opens
+            end_x -= 1
+          else
+            break
+          end
+        else
+          break
+        end
+      end
+      if end_x >= i + slen and cx >= i and cx <= end_x
+        out = Array[U8].new()
+        k = i
+        while k <= end_x
+          encode_cp_utf8(out, row[k.to_usize].cp)
+          k += 1
+        end
+        res.found = true
+        res.row = cy
+        res.x0 = i
+        res.x1 = end_x
+        res.url = out.as_slice.to_string
+        return res
+      end
+      i = j
+    else
+      i += 1
+    end
+  end
+  res
+end
+
+# ---------------------------------------------------------------------------
+# Scrollback Incremental Search (Ctrl+Shift+F)
+# ---------------------------------------------------------------------------
+
+const search_max_matches: Usize = 4096
+
+struct SearchMatch
+  abs_row: I32
+  col_start: I32
+  col_end: I32
+end
+
+class SearchState
+  open: Bool
+  query: String
+  case_sensitive: Bool
+  matches: Array[SearchMatch]
+  current: I32
+  saved_view_offset: I32
+
+  def initialize()
+    @open = false
+    @query = ""
+    @case_sensitive = false
+    @matches = Array[SearchMatch].new()
+    @current = -1
+    @saved_view_offset = 0
+  end
+end
+
+def term_total_lines(t: Terminal) -> I32
+  if t.in_alt_screen
+    return t.rows
+  end
+  t.scrollback.len.to_i32 + t.rows
+end
+
+def term_abs_row(t: Terminal, abs_y: I32) -> Array[Cell]
+  if t.in_alt_screen
+    y = abs_y
+    if y < 0
+      y = 0
+    elsif y >= t.rows
+      y = t.rows - 1
+    end
+    return t.alt_grid[y.to_usize]
+  end
+  sb_len = t.scrollback.len.to_i32
+  if abs_y < sb_len
+    y = abs_y
+    if y < 0
+      y = 0
+    end
+    return t.scrollback[y.to_usize]
+  end
+  gy = abs_y - sb_len
+  if gy < 0
+    gy = 0
+  elsif gy >= t.rows
+    gy = t.rows - 1
+  end
+  t.grid[gy.to_usize]
+end
+
+def term_viewport_to_abs_row(t: Terminal, vy: I32) -> I32
+  if t.in_alt_screen
+    return vy
+  end
+  sb_len = t.scrollback.len.to_i32
+  vo = t.view_offset
+  if vo > sb_len
+    vo = sb_len
+  elsif vo < 0
+    vo = 0
+  end
+  sb_len - vo + vy
+end
+
+@[nogc]
+def term_fold_cp(cp: U32, case_sensitive: Bool) -> U32
+  if !case_sensitive and cp >= 65 and cp <= 90
+    return cp + 32
+  end
+  cp
+end
+
+def term_decode_query_cps(q: String, case_sensitive: Bool) -> Array[U32]
+  out = Array[U32].new()
+  i: Usize = 0
+  while i < q.len
+    b0 = q[i]
+    cp: U32 = b0.to_u32
+    adv: Usize = 1
+    if b0 >= 0xC2 and b0 <= 0xDF and i + 1 < q.len
+      cp = ((b0 & 0x1F).to_u32 << 6) | (q[i + 1] & 0x3F).to_u32
+      adv = 2
+    elsif b0 >= 0xE0 and b0 <= 0xEF and i + 2 < q.len
+      cp = ((b0 & 0x0F).to_u32 << 12) | ((q[i + 1] & 0x3F).to_u32 << 6) | (q[i + 2] & 0x3F).to_u32
+      adv = 3
+    elsif b0 >= 0xF0 and b0 <= 0xF4 and i + 3 < q.len
+      cp = ((b0 & 0x07).to_u32 << 18) | ((q[i + 1] & 0x3F).to_u32 << 12) | ((q[i + 2] & 0x3F).to_u32 << 6) | (q[i + 3] & 0x3F).to_u32
+      adv = 4
+    end
+    out.push(term_fold_cp(cp, case_sensitive))
+    i += adv
+  end
+  out
+end
+
+def term_search_pop_char(q: String) -> String
+  if q.len == 0
+    return ""
+  end
+  cut = q.len - 1
+  while cut > 0 and (q[cut] & 0xC0) == 0x80
+    cut -= 1
+  end
+  q.slice(0, cut).to_string
+end
+
+def term_search_rebuild(t: Terminal, st: SearchState) -> Void
+  st.matches = Array[SearchMatch].new()
+  st.current = -1
+  if st.query.len == 0
+    term_mark_all_dirty(t)
+    return
+  end
+  q_cps = term_decode_query_cps(st.query, st.case_sensitive)
+  qlen = q_cps.len
+  if qlen == 0
+    term_mark_all_dirty(t)
+    return
+  end
+
+  total = term_total_lines(t)
+  y = total - 1
+  while y >= 0 and st.matches.len < search_max_matches
+    row = term_abs_row(t, y)
+    rlen = row.len.to_i32
+    if rlen > 0
+      # Trim trailing blanks to skip empty rows quickly
+      last_nb = rlen - 1
+      while last_nb >= 0 and row[last_nb.to_usize].cp <= 32 and (row[last_nb.to_usize].flags & attr_wide_cont) == 0
+        last_nb -= 1
+      end
+      if last_nb >= 0
+        row_cps = Array[U32].new()
+        row_cols = Array[I32].new()
+        row_ends = Array[I32].new()
+        x: I32 = 0
+        while x <= last_nb
+          cell = row[x.to_usize]
+          if (cell.flags & attr_wide_cont) != 0 or cell.cp == 0
+            x += 1
+            next
+          end
+          ec = x
+          if x + 1 < rlen and (row[(x + 1).to_usize].flags & attr_wide_cont) != 0
+            ec = x + 1
+          end
+          row_cps.push(term_fold_cp(cell.cp, st.case_sensitive))
+          row_cols.push(x)
+          row_ends.push(ec)
+          x += 1
+        end
+        if row_cps.len >= qlen
+          si: Usize = 0
+          limit = row_cps.len - qlen
+          while si <= limit and st.matches.len < search_max_matches
+            ok = true
+            qi: Usize = 0
+            while qi < qlen
+              if row_cps[si + qi] != q_cps[qi]
+                ok = false
+                break
+              end
+              qi += 1
+            end
+            if ok
+              st.matches.push(SearchMatch.new(y, row_cols[si], row_ends[si + qlen - 1]))
+              si += qlen
+            else
+              si += 1
+            end
+          end
+        end
+      end
+    end
+    y -= 1
+  end
+
+  if st.matches.len > 0
+    st.current = 0
+  end
+  term_mark_all_dirty(t)
+end
+
+def term_search_jump_to_current(t: Terminal, st: SearchState) -> Bool
+  if st.current < 0 or st.current >= st.matches.len.to_i32
+    return false
+  end
+  if t.in_alt_screen
+    term_mark_all_dirty(t)
+    return true
+  end
+  m = st.matches[st.current.to_usize]
+  sb_len = t.scrollback.len.to_i32
+  # Place matched row near vertical center of viewport
+  target_vy = t.rows / 2
+  want_vo = sb_len + target_vy - m.abs_row
+  if want_vo < 0
+    want_vo = 0
+  elsif want_vo > sb_len
+    want_vo = sb_len
+  end
+  if want_vo != t.view_offset
+    term_scroll_view(t, want_vo - t.view_offset)
+  else
+    term_mark_all_dirty(t)
+  end
+  true
+end
+
+def term_search_step(t: Terminal, st: SearchState, delta: I32) -> Bool
+  n = st.matches.len.to_i32
+  if n == 0
+    st.current = -1
+    return false
+  end
+  if st.current < 0 or st.current >= n
+    st.current = 0
+  else
+    step = delta % n
+    if step < 0
+      step += n
+    end
+    st.current = (st.current + step) % n
+  end
+  term_search_jump_to_current(t, st)
+end
+
+# Returns 0 = no match, 1 = match, 2 = active/current match at viewport (vx, vy).
+def term_search_cell_highlight(t: Terminal, st: SearchState, vx: I32, vy: I32) -> I32
+  if !st.open or st.matches.len == 0
+    return 0
+  end
+  abs_y = term_viewport_to_abs_row(t, vy)
+  # st.matches is sorted by abs_row descending; binary search for first entry with abs_row <= target.
+  lo: I32 = 0
+  hi: I32 = st.matches.len.to_i32
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    if st.matches[mid.to_usize].abs_row > abs_y
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  idx = lo
+  n = st.matches.len.to_i32
+  while idx < n and st.matches[idx.to_usize].abs_row == abs_y
+    m = st.matches[idx.to_usize]
+    if vx >= m.col_start and vx <= m.col_end
+      if idx == st.current
+        return 2
+      end
+      return 1
+    end
+    idx += 1
+  end
+  0
 end

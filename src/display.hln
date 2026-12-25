@@ -478,9 +478,40 @@ def disp_press_evdev(inp: Ptr[DispInput], code: U32) -> Bool
 end
 
 @[nogc]
+def disp_kp_zoom_ascii(ksym: U64) -> U8
+  if ksym == 0xFFAB # XK_KP_Add
+    return 43
+  elsif ksym == 0xFFAD # XK_KP_Subtract
+    return 45
+  elsif ksym == 0xFFB0 # XK_KP_0
+    return 48
+  end
+  0
+end
+
+@[nogc]
+def disp_evdev_kp_zoom_ascii(code: U32) -> U8
+  if code == 78 # KEY_KPPLUS
+    return 43
+  elsif code == 74 # KEY_KPMINUS
+    return 45
+  elsif code == 82 # KEY_KP0
+    return 48
+  end
+  0
+end
+
+@[nogc]
 def disp_emit_evdev_key_caps(inp: Ptr[DispInput], code: U32, caps_lock: Bool) -> Void
   if disp_press_evdev(inp, code)
     return
+  end
+  if inp.ctrl_down
+    kp_ch = disp_evdev_kp_zoom_ascii(code)
+    if kp_ch != 0
+      disp_record_ctrl_key(inp, kp_ch)
+      return
+    end
   end
   ch = hlev.win_evdev_to_ascii(code, inp.shift_down)
   if ch == 0
@@ -1276,6 +1307,11 @@ def wl_disp_emit_key(w: Ptr[WlDisp], evdev_code: U32) -> Void
   if w.input.ctrl_down
     if ksym >= 32 and ksym <= 126
       disp_record_ctrl_key(&w.input, ksym.to_u8)
+      return
+    end
+    kp_ch = disp_kp_zoom_ascii(ksym)
+    if kp_ch != 0
+      disp_record_ctrl_key(&w.input, kp_ch)
       return
     end
     fb = hlev.win_evdev_to_ascii(evdev_code, w.input.shift_down)
@@ -4271,8 +4307,13 @@ def x11_disp_pump_events(w: Ptr[X11Disp], timeout_ms: I32) -> Bool
           if w.input.ctrl_down
             if ksym >= 32 and ksym <= 126
               disp_record_ctrl_key(&w.input, ksym.to_u8)
-            elsif kn > 0 and kbuf[0] >= 1 and kbuf[0] <= 26
-              disp_record_ctrl_key(&w.input, kbuf[0] + 96)
+            else
+              kp_ch = disp_kp_zoom_ascii(ksym)
+              if kp_ch != 0
+                disp_record_ctrl_key(&w.input, kp_ch)
+              elsif kn > 0 and kbuf[0] >= 1 and kbuf[0] <= 26
+                disp_record_ctrl_key(&w.input, kbuf[0] + 96)
+              end
             end
           else
             cp = x11_keysym_to_codepoint(w, ksym)

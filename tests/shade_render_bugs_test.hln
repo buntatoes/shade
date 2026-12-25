@@ -1764,3 +1764,142 @@ def test_top_tabs_layout_hit_lifecycle_and_render() -> Void
 
   fnt.sf_free(px_opt)
 end
+
+def test_scrollbar_track_search_overlay_context_qol_bell_and_zoom() -> Void
+  cfg = cfgmod.Config.new()
+  cfg.bg = 0x101218
+  cfg.fg = 0xE6E9F2
+  cfg.accent = 0x7AA2F7
+  cfg.border_color = 0x3B4261
+  cfg.bar_bg = 0x0C0E14
+  cfg.bar_pill_bg = 0x1F2335
+  cfg.sel_bg = 0x33467C
+  cfg.palette[3] = 0xE0AF68
+  cfg.padding_x = 0
+  cfg.padding_y = 0
+  cfg.status_bar = cfgmod.bar_none
+  cfg.visual_bell = true
+
+  fe = fnt.TermFont.zero()
+  fnt.sf_apply_pixel_size(&fe, 14)
+
+  bw: I32 = 480
+  bh: I32 = 260
+  tab_h = rnd.tab_bar_height(fe.cell_h, scl.scale_base, 1, bh)
+  p = make_dummy_pane(50, 12, 0, tab_h, bw, bh - tab_h)
+  ws = make_dummy_ws(cfg, p)
+  os_id = sp.parse_os_release_identity("linux", "ID=arch\n")
+  tel = telmod.Telemetry.new()
+
+  i: I32 = 0
+  while i < 40
+    if i == 10 or i == 35
+      termmod.term_feed_str(p.term, "needle match line https://example.com\r\n")
+    else
+      termmod.term_feed_str(p.term, "regular history line\r\n")
+    end
+    i += 1
+  end
+
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "alloc qol render fb")
+  if px_opt == nil
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+
+  # 1. Scrollbar is visibly rendered at rest (view_offset == 0, not hovered) when scrollback exists
+  sb_rest = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, false, false)
+  test.assert(sb_rest.visible, "scrollbar geometry visible with scrollback")
+  _ = rnd.render_frame_dirty_full(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, nil, -1, -1, -1, -1, false, nil, -1, -1, -1, 0, -1, 0)
+  saw_rest_thumb = false
+  sy: I32 = sb_rest.thumb_y
+  while sy < sb_rest.thumb_y + sb_rest.thumb_h
+    pv = pixels[(sy * bw + sb_rest.thumb_x + 1).to_usize] & 0x00FFFFFF
+    if pv != cfg.bg
+      saw_rest_thumb = true
+      break
+    end
+    sy += 1
+  end
+  test.assert(saw_rest_thumb, "resting scrollbar thumb is visible at view_offset=0 without hovering")
+
+  # 2. Track click page jump math: above thumb => +page, below thumb => -page, on thumb => 0
+  p_up = rnd.scrollbar_track_page_delta(&sb_rest, sb_rest.inner_y0 + 2, p.term.rows)
+  test.assert_eq_i64(p_up.to_i64, (p.term.rows - 1).to_i64, "clicking track above thumb yields +page")
+  p_on = rnd.scrollbar_track_page_delta(&sb_rest, sb_rest.thumb_y + 2, p.term.rows)
+  test.assert_eq_i64(p_on.to_i64, 0, "clicking thumb yields 0 track page delta")
+  termmod.term_scroll_to_top(p.term)
+  sb_top = rnd.compute_scrollbar_geom(p, false, bw, bh, scl.scale_base, false, false)
+  p_dn = rnd.scrollbar_track_page_delta(&sb_top, sb_top.inner_y1 - 2, p.term.rows)
+  test.assert_eq_i64(p_dn.to_i64, (-(p.term.rows - 1)).to_i64, "clicking track below thumb yields -page")
+  # Smooth drag offset works regardless of horizontal mouse position (out-of-bar dragging)
+  drag_mid = rnd.scrollbar_offset_for_y(&sb_top, sb_top.inner_y0 + (sb_top.track_h_tot - sb_top.thumb_h) / 2, 0)
+  test.assert(drag_mid > 0 and drag_mid < sb_top.sb_len, "drag offset maps midpoint accurately")
+  termmod.term_scroll_to_bottom(p.term)
+
+  # 3. Context menu exposes all 5 QOL entries (Copy, Paste, Find, Clear Scrollback, New Tab)
+  cm = rnd.ctx_menu_empty()
+  rnd.ctx_menu_open_in_bounds(&cm, &fe, 40, tab_h + 10, bw, bh, tab_h, scl.scale_base, true, p.id)
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + cm.pad_y + 2 * cm.item_h + 2).to_i64, rnd.ctx_item_find.to_i64, "row 2 hits Find")
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + cm.pad_y + 3 * cm.item_h + 2).to_i64, rnd.ctx_item_clear_sb.to_i64, "row 3 hits Clear Scrollback")
+  test.assert_eq_i64(rnd.ctx_menu_hit_item(&cm, cm.x + 12, cm.y + cm.pad_y + 4 * cm.item_h + 2).to_i64, rnd.ctx_item_new_tab.to_i64, "row 4 hits New Tab")
+
+  # 4. Search bar geometry, hit-testing, match highlight, and URL hover underline rendering
+  st = termmod.SearchState.new()
+  st.open = true
+  st.query = "needle"
+  termmod.term_search_rebuild(p.term, st)
+  test.assert_eq_i64(st.matches.len.to_i64, 2, "found 2 needle matches")
+  _ = termmod.term_search_jump_to_current(p.term, st)
+  sbg = rnd.compute_search_bar_geom(&fe, p, scl.scale_base, bw, bh)
+  test.assert(sbg.visible and sbg.x >= p.rect_x and sbg.x + sbg.w <= bw, "search bar fits cleanly inside pane")
+  test.assert_eq_i64(rnd.search_bar_hit_test(&sbg, sbg.case_x + 2, sbg.y + 4).to_i64, rnd.search_hit_case.to_i64, "case toggle hit")
+  test.assert_eq_i64(rnd.search_bar_hit_test(&sbg, sbg.next_x + 2, sbg.y + 4).to_i64, rnd.search_hit_next.to_i64, "next match button hit")
+  test.assert_eq_i64(rnd.search_bar_hit_test(&sbg, sbg.prev_x + 2, sbg.y + 4).to_i64, rnd.search_hit_prev.to_i64, "prev match button hit")
+  test.assert_eq_i64(rnd.search_bar_hit_test(&sbg, sbg.close_x + 2, sbg.y + 4).to_i64, rnd.search_hit_close.to_i64, "close button hit")
+  test.assert_eq_i64(rnd.search_bar_hit_test(&sbg, sbg.x + 10, sbg.y + 4).to_i64, rnd.search_hit_body.to_i64, "search bar body hit")
+
+  m0 = st.matches[0]
+  vy0 = m0.abs_row - (p.term.scrollback.len.to_i32 - p.term.view_offset)
+  _ = rnd.render_frame_dirty_full(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, nil, -1, -1, -1, -1, false, st, p.id, p.id, vy0, 18, 36, 0)
+  # Current search match cell background uses cfg.palette[3]
+  match_px = pixels[((p.rect_y + vy0 * fe.cell_h) * bw + m0.col_start * fe.cell_w).to_usize] & 0x00FFFFFF
+  test.assert_eq_i64(match_px.to_i64, cfg.palette[3].to_i64, "current search match painted with highlight bg")
+  # Search bar top accent stripe rendered
+  sb_acc = pixels[(sbg.y * bw + sbg.x + 4).to_usize] & 0x00FFFFFF
+  test.assert_eq_i64(sb_acc.to_i64, cfg.accent.to_i64, "search bar renders accent top stripe")
+  # Hovered URL accent underline rendered on row vy0
+  uy_px = p.rect_y + vy0 * fe.cell_h + fe.cell_h - 2
+  url_px = pixels[(uy_px * bw + 20 * fe.cell_w).to_usize] & 0x00FFFFFF
+  test.assert_eq_i64(url_px.to_i64, cfg.accent.to_i64, "hovered URL draws accent underline")
+
+  # 5. Visual bell flash tints pane border without spilling into tab bar + inactive tab bell dot
+  p.bell_until_ms = 2000
+  t2 = make_tab_with_pane(99, "bg-bell", 50, 12, 0, tab_h, bw, bh - tab_h)
+  t2.panes[0].bell_unread = true
+  ws.tabs.push(t2)
+  test.assert(wsmod.tab_has_unread_bell(t2), "inactive tab tracks unread bell")
+  _ = rnd.render_frame_dirty_full(&fe, pixels, bw, bh, ws, cfg, 255, os_id, tel, false, scl.scale_base, 14, 0, true, true, nil, -1, -1, -1, -1, false, nil, -1, -1, -1, 0, -1, 1900)
+  bell_edge = pixels[(tab_h * bw + 1).to_usize] & 0x00FFFFFF
+  test.assert(bell_edge != cfg.bg, "visual bell flashes pane border edge")
+  # Unread bell dot painted in accent color on inactive tab 1
+  g_tabs = rnd.compute_tab_bar_geom(&fe, ws, bw, bh, scl.scale_base)
+  dot_y = (tab_h - 5) / 2
+  dot_px = pixels[(dot_y * bw + g_tabs.slots[1].x + 5).to_usize] & 0x00FFFFFF
+  test.assert_eq_i64(dot_px.to_i64, cfg.accent.to_i64, "inactive tab renders unread bell dot")
+  test.assert(wsmod.tab_clear_unread_bell(t2) and !wsmod.tab_has_unread_bell(t2), "clearing tab bell resets unread state")
+
+  # 6. Font zoom live grid resize + keypad zoom keysym helpers
+  cols_before = p.term.cols
+  rows_before = p.term.rows
+  fnt.sf_apply_pixel_size(&fe, 24)
+  wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, tab_h, bw, bh - tab_h, 0, 0, scl.scale_base)
+  test.assert(p.term.cols < cols_before and p.term.rows < rows_before, "zooming font in shrinks terminal grid cols and rows")
+  test.assert_eq_i64(disp.disp_kp_zoom_ascii(0xFFAB).to_i64, 43, "XK_KP_Add maps to '+'")
+  test.assert_eq_i64(disp.disp_kp_zoom_ascii(0xFFAD).to_i64, 45, "XK_KP_Subtract maps to '-'")
+  test.assert_eq_i64(disp.disp_kp_zoom_ascii(0xFFB0).to_i64, 48, "XK_KP_0 maps to '0'")
+  test.assert_eq_i64(disp.disp_evdev_kp_zoom_ascii(78).to_i64, 43, "KEY_KPPLUS maps to '+'")
+
+  fnt.sf_free(px_opt)
+end

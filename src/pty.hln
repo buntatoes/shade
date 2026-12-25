@@ -466,3 +466,88 @@ def pty_close(p: Pty) -> Void
   end
   p.alive = false
 end
+
+def pty_url_scheme_match(url: String, prefix: String) -> Bool
+  if url.len <= prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    ch = url[i]
+    if ch >= 65 and ch <= 90
+      ch = ch + 32
+    end
+    if ch != prefix[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def pty_is_safe_url(url: String) -> Bool
+  if url.len < 8 or url.len > 4096
+    return false
+  end
+  has_scheme = pty_url_scheme_match(url, "https://") or pty_url_scheme_match(url, "http://") or pty_url_scheme_match(url, "ftp://") or pty_url_scheme_match(url, "file://")
+  if !has_scheme
+    return false
+  end
+  i: Usize = 0
+  while i < url.len
+    b = url[i]
+    if b <= 32 or b == 127
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Open a validated URL in the system handler without blocking or leaving zombies.
+def pty_open_url(url: String) -> Bool
+  if !pty_is_safe_url(url)
+    return false
+  end
+  opener = "xdg-open"
+  if env.os_name() == "macos"
+    opener = "open"
+  end
+  pid1 = c_fork()
+  if pid1 < 0
+    return false
+  end
+  if pid1 == 0
+    _ = c_setsid()
+    pid2 = c_fork()
+    if pid2 < 0
+      c__exit(1)
+    end
+    if pid2 > 0
+      c__exit(0)
+    end
+    _ = c_signal(sighup, 0)
+    _ = c_signal(sigint, 0)
+    _ = c_signal(sigquit, 0)
+    _ = c_signal(sigpipe, 0)
+    _ = c_signal(sigterm, 0)
+    devnull = c_open("/dev/null".cstr, o_rdwr)
+    if devnull >= 0
+      _ = c_dup2(devnull, 0)
+      _ = c_dup2(devnull, 1)
+      _ = c_dup2(devnull, 2)
+      if devnull > 2
+        _ = c_close(devnull)
+      end
+    end
+    argv = StaticArray[Ptr[U8]?, 3].zero()
+    argv[0] = opener.cstr
+    argv[1] = url.cstr
+    argv[2] = nil
+    _ = c_execvp(opener.cstr, &argv[0])
+    c__exit(127)
+  end
+  st: I32 = 0
+  _ = c_waitpid(pid1, &st, 0)
+  true
+end
