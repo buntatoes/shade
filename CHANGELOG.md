@@ -4,6 +4,8 @@ All notable changes to `shade` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-24
+
 ### Added
 - Right-click context menu (`ContextMenu` in `src/render.hln`, wired in `src/main.hln`) with Copy, Paste, Find, Clear Scrollback, and New Tab entries, theme-aware borders, subtle shadow, hover highlight, disabled `Copy` state when no text is selected, edge flipping/clamping, pointer cursor updates, and `Shift+Right-Click` override inside mouse-reporting apps.
 - Interactive scrollback scrollbar (`ScrollbarGeom` in `src/render.hln`, wired in `src/main.hln`): visible resting track and thumb whenever scrollback exists, click-on-track page jumps (`scrollbar_track_page_delta`), `Shift+Click` / middle-click direct track jumps, smooth thumb dragging even when the pointer leaves the narrow bar while held, hover widening, search-match ticks along the track, and 64-bit math for large scrollbacks.

@@ -241,7 +241,7 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
     _ = c_setenv("TERM".cstr, "xterm-256color".cstr, 1)
     _ = c_setenv("COLORTERM".cstr, "truecolor".cstr, 1)
     _ = c_setenv("TERM_PROGRAM".cstr, "shade".cstr, 1)
-    _ = c_setenv("TERM_PROGRAM_VERSION".cstr, "0.1.3".cstr, 1)
+    _ = c_setenv("TERM_PROGRAM_VERSION".cstr, "0.1.4".cstr, 1)
     if zsh_zdir.len > 0
       if orig_zdotdir.len > 0
         _ = c_setenv("SHADE_ORIG_ZDOTDIR".cstr, orig_zdotdir.cstr, 1)
