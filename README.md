@@ -28,7 +28,7 @@ brew install hlangdev/hlang/shade
 With `hlpkg` (binary + Linux desktop entry):
 
 ```sh
-hlpkg install buntatoes/shade
+hlpkg install hlangdev/shade
 ```
 
 Or build from source (requires [`hlc`](https://github.com/hlangdev/h-lang)):
@@ -55,18 +55,19 @@ Launch **Shade** from your Applications menu, or run `shade` in a terminal (`noh
 - Fontconfig and Nerd Font auto-detection (`JetBrainsMono NF`, `Maple Mono NF`, generic `monospace`, etc.) with bold, italic, symbol, and wide/combining Unicode support
 - Ghostty-style config at `~/.config/shade/config` with live reload (`Ctrl+Shift+,`), built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `dracula`, `nord`, `h-crimson`), and Omarchy theme auto-sync
 - Automatic WCAG contrast protection for highlighted text (`minimum-contrast`)
-- Tabs, horizontal/vertical splits with pane zoom, 24-bit truecolor, scrollback, mouse reporting and selection, OSC 52 clipboard, and standard terminal CLI flags (`-e`/`-x`/`--`, `--dir`, `-T`/`--title`, `--app-id`)
+- Always-visible top tab bar (clickable tabs, `+`/`×` buttons, middle-click close, inactive-tab bell dot), horizontal/vertical splits with pane zoom, interactive scrollback scrollbar with search-match ticks, right-click context menu (`Shift+Right-Click` in mouse-reporting apps), incremental scrollback search (`Ctrl+Shift+F`), double/triple-click word and line selection, `Ctrl+Click` URL opening, subtle visual bell, 24-bit truecolor, OSC 52 clipboard, and standard terminal CLI flags (`-e`/`-x`/`--`, `--dir`, `-T`/`--title`, `--app-id`)
 
 ## Shortcuts
 
 - `Ctrl+Shift+T` / `Ctrl+Shift+W` — New tab / close active pane
-- `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Alt+1`–`9` — Switch tabs
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+PageDown` / `Ctrl+PageUp` / `Alt+1`–`9` — Switch tabs
 - `Ctrl+Shift+D` / `Ctrl+Shift+E` — Split right / split down
 - `Ctrl+Shift+Arrow` — Switch focus between split panes
 - `Ctrl+Shift+Z` — Zoom active split
-- `Ctrl+Shift+C` / `Ctrl+Shift+V` — Copy / paste
-- `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End` — Scroll history
-- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` — Font size zoom in / out / reset
+- `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Ctrl+Shift+A` — Copy / paste / select all
+- `Ctrl+Shift+F` / `Ctrl+Shift+K` — Search scrollback (`Alt+C` case toggle, `Enter`/`Shift+Enter`/`F3`) / clear scrollback
+- `Shift+Up` / `Shift+Down` / `Shift+PageUp` / `Shift+PageDown` / `Shift+Home` / `Shift+End` — Scroll history
+- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (or numpad `Ctrl+KP_+` / `Ctrl+KP_-` / `Ctrl+KP_0`, `Ctrl+Shift+0`) — Font size zoom in / out / reset
 - `Ctrl+Shift+H` — Cycle hardware widgets (`inline` / `right` / `bar` / `none`)
 - `Ctrl+Shift+,` — Reload config and theme
 - `F11` — Fullscreen
@@ -95,7 +96,7 @@ Common options:
 - `background-opacity` (`0.0`–`1.0` or `0%`–`100%`)
 - `minimum-contrast` (`1`–`21`; defaults to `5.0` on highlighted/colored-background cells; setting a value explicitly applies it to all text, and `1` disables contrast adjustment)
 - `widget-position` (`inline`, `right`, `bar`, `none`), `widgets` (`cpu`, `ram`, `temp`, `gpu`, `no-spark`), `shell-integration` (`true`/`false`)
-- `scrollback-limit`, `scroll-lines`, `shell`
+- `scrollback-limit`, `scroll-lines`, `scroll-on-output`, `scroll-on-keystroke`, `visual-bell`, `shell`
 - Color overrides: `background`, `foreground`, `accent`, `cursor-color`, `cursor-text`, `selection-background`, `selection-foreground`, and `palette = <0-15>=#RRGGBB`
 
 ## Testing
