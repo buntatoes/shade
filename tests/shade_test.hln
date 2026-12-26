@@ -458,6 +458,26 @@ def test_h_crimson_theme_and_fontconfig() -> Void
   test.assert_eq_i64(cfg.accent.to_i64, 0xD61B48, "h-crimson accent")
   test.assert_eq_i64(cfg.cursor_bg.to_i64, 0xFF4774, "h-crimson cursor")
 
+  cfg_ho = cfgmod.Config.new()
+  cfgmod.apply_config_text(cfg_ho, "theme = h-obsidian\n")
+  test.assert_eq_i64(cfg_ho.bg.to_i64, 0x0F1117, "h-obsidian bg")
+  test.assert_eq_i64(cfg_ho.accent.to_i64, 0xEA4335, "h-obsidian coral accent")
+
+  cfg_hd = cfgmod.Config.new()
+  cfgmod.apply_config_text(cfg_hd, "theme = h-daylight\n")
+  test.assert_eq_i64(cfg_hd.bg.to_i64, 0xFFFBF8, "h-daylight bg")
+  test.assert_eq_i64(cfg_hd.accent.to_i64, 0xEA4335, "h-daylight coral accent")
+
+  cfg_hvm = cfgmod.Config.new()
+  cfgmod.apply_config_text(cfg_hvm, "theme = hv-midnight\n")
+  test.assert_eq_i64(cfg_hvm.bg.to_i64, 0x0B0F1A, "hv-midnight bg")
+  test.assert_eq_i64(cfg_hvm.accent.to_i64, 0x1A73E8, "hv-midnight royal blue accent")
+
+  cfg_hvd = cfgmod.Config.new()
+  cfgmod.apply_config_text(cfg_hvd, "theme = hv-daylight\n")
+  test.assert_eq_i64(cfg_hvd.bg.to_i64, 0xF6F9FF, "hv-daylight bg")
+  test.assert_eq_i64(cfg_hvd.accent.to_i64, 0x1A73E8, "hv-daylight royal blue accent")
+
   fc_mono = fnt.sf_fontconfig_match("monospace:style=Regular", "")
   test.assert(fc_mono != nil, "fontconfig resolves monospace")
 end

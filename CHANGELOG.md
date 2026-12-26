@@ -4,6 +4,9 @@ All notable changes to `shade` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Built-in Material 3 Expressive H & HV terminal themes (`h-obsidian` / `h-expressive-dark` / `h-dark` / `h`, `h-daylight` / `h-expressive-light` / `h-light`, `hv-midnight` / `hv-dark` / `hv`, and `hv-daylight` / `hv-light`) in `src/config.hln` while keeping `h-crimson` intact, with unit coverage in `tests/shade_test.hln`.
+
 ## [0.1.4] - 2026-12-24
 
 ### Added
